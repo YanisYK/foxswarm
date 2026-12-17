@@ -1,0 +1,102 @@
+# Troubleshooting & FAQ
+
+This guide covers the most common setup, runtime, and UI issues when installing or developing FoxSwarm for Google Antigravity.
+
+---
+
+## 1. FoxSwarm Does Not Appear in Antigravity
+
+1. Confirm the repository is cloned directly inside Antigravity's plugins directory so `plugin.json` is at the root of the plugin folder:
+
+```bash
+~/.gemini/config/plugins/foxswarm/plugin.json
+```
+
+2. Install the MCP server dependencies from inside the plugin folder:
+
+```bash
+cd ~/.gemini/config/plugins/foxswarm
+npm install
+```
+
+3. Open **Plugins Manager** in Antigravity, reload plugins (or restart Antigravity), and verify **FoxSwarm** is enabled.
+
+---
+
+## 2. Node.js or Python Version Errors
+
+FoxSwarm requires:
+
+- **Node.js `>= 20`** (powers the Sidecar Aux Pane and MCP App server, including `node:sqlite` support on Node 22+)
+- **Python `>= 3.10`** (powers `skills/foxswarm/scripts/foxswarm_workflow.py` and the 0-token preflight probes)
+
+Check your active versions:
+
+```bash
+node -v
+python --version
+```
+
+If you run the full local test suite, install the two optional Python test packages used by visual and YAML checks:
+
+```bash
+python -m pip install pyyaml pillow
+```
+
+---
+
+## 3. Side Panel or Full-Screen Monitor Looks Blank or Stale
+
+- **Reload the Aux Pane**: close and reopen the **FoxSwarm** side panel after updating files or pulling a new release.
+- **Test the standalone local preview** to isolate UI rendering from Antigravity host transport:
+
+```bash
+node sidecars/foxswarm/main.mjs --standalone --port 4389
+```
+
+Then open `http://127.0.0.1:4389` in your browser. If port `4389` is already in use, pick any free port with `--port <number>`.
+
+- **Rebuild the single-file offline bundle** whenever you modify `ui/shell.html`, `ui/styles.css`, `ui/app.js`, or `ui/graph.js`:
+
+```bash
+node ui/build_ui.mjs
+```
+
+---
+
+## 4. Resetting Local Run History or Learned Domain Memory
+
+FoxSwarm stores all run snapshots, event logs, and domain lessons locally under `~/.gemini/foxswarm/`:
+
+```text
+~/.gemini/foxswarm/
+├── runs/              # Per-run snapshots, live_events.jsonl, and latest_run.json
+└── memory/            # Persisted domain lessons (lessons_learned.md)
+```
+
+To start with a completely clean monitor state without affecting your repository code, remove the `runs/` folder under `~/.gemini/foxswarm/` and reopen the FoxSwarm side panel.
+
+---
+
+## 5. Optional Skills or MCP Servers Are Not Auto-Detected
+
+FoxSwarm works out of the box with zero external dependencies. Optional accelerators (such as `playwright`, `context7`, `mobbin`, `60fps`, `remotion`, `blender`, or `sonarqube`) are discovered dynamically in Stage 0 from:
+
+1. Project-local skills (`<workspace>/.agent/skills` or `<workspace>/.gemini/skills`)
+2. Enabled Antigravity plugins (`~/.gemini/config/plugins/<plugin>/skills`)
+3. Global skills (`~/.gemini/config/skills`) and configured MCP servers (`~/.gemini/config/mcp_config.json`)
+
+If an installed skill or MCP server is not picked up, check that its parent plugin is enabled (not marked `disabled: true` in `plugin.json`) and that its `SKILL.md` file has valid YAML frontmatter.
+
+---
+
+## 6. Verifying Your Local Installation
+
+Run both automated suites from the repository root:
+
+```bash
+node --test tests/backend_core.test.mjs
+python skills/foxswarm/scripts/test_foxswarm.py
+```
+
+If a test fails or you hit an unexpected issue, open a report using the [Bug Report template](../.github/ISSUE_TEMPLATE/bug_report.yml) or ask a question in [GitHub Discussions](https://github.com/YanisYK/foxswarm/discussions).

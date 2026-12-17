@@ -172,6 +172,7 @@ FoxSwarm runs out of the box with **zero external dependencies**. When any of th
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Plugin topology, Sidecar and MCP App data flow, shared read-only engine, and runtime state layout |
 | [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md) | Stage 1 Reframe & Sharpen, Stage 2 Parallel Specialists, Stage 3 Preflight Probes & Independent Jury |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common setup, runtime, monitor reload, and local run-state troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Versioned release history in Keep a Changelog format |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, coding standards, and pull request checklist |
 | [SECURITY.md](SECURITY.md) | Read-only monitor boundaries, secret hygiene, and vulnerability reporting |
