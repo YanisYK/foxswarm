@@ -24,8 +24,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __coreDir = dirname(fileURLToPath(import.meta.url));
@@ -135,9 +135,103 @@ export const APP_DATA_DIR = resolve(BRAIN_DIR, '..');
 export const ANNOTATIONS_DIR = join(APP_DATA_DIR, 'annotations');
 export const SUMMARIES_DB_PATH = join(APP_DATA_DIR, 'conversation_summaries.db');
 
-const _convTitleCache = new Map();
+export class LruCache extends Map {
+  constructor(maxEntries = 256) {
+    super();
+    this.maxEntries = Math.max(1, Number(maxEntries) || 256);
+  }
+
+  get(key) {
+    if (!super.has(key)) return undefined;
+    const val = super.get(key);
+    super.delete(key);
+    super.set(key, val);
+    return val;
+  }
+
+  set(key, value) {
+    if (super.has(key)) {
+      super.delete(key);
+    }
+    super.set(key, value);
+    while (this.size > this.maxEntries) {
+      const oldestKey = this.keys().next().value;
+      super.delete(oldestKey);
+    }
+    return this;
+  }
+}
+
+export const VALID_MASCOT_KEYS = Object.freeze(
+  new Set([
+    'directeur',
+    'studios',
+    'ancrage',
+    'codeur',
+    'designer',
+    'visuel_ab',
+    'fusionneur',
+    'juge_tech',
+    'juge_mondial',
+    'juge_design',
+    'avocat_diable',
+    'repos',
+  ])
+);
+
+export function sanitizeMascotKey(rawKey, fallback = 'directeur') {
+  const safeFallback = VALID_MASCOT_KEYS.has(fallback) ? fallback : 'directeur';
+  if (typeof rawKey !== 'string') return safeFallback;
+  const trimmed = rawKey.trim();
+  return VALID_MASCOT_KEYS.has(trimmed) ? trimmed : safeFallback;
+}
+
+const SQLITE_BUSY_TIMEOUT_MS = 2000;
+const _convTitleCache = new LruCache(512);
 let _sqliteModule = undefined;
 let _summariesDb = null;
+
+export function closeSummariesDb() {
+  if (!_summariesDb) return;
+  const handle = _summariesDb;
+  _summariesDb = null;
+  try {
+    handle.close();
+  } catch {
+    // ignore close error on broken handle
+  }
+}
+
+function getSummariesDb() {
+  if (!_sqliteModule?.DatabaseSync || !existsSync(SUMMARIES_DB_PATH)) return null;
+  if (_summariesDb) return _summariesDb;
+  let db = null;
+  try {
+    db = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, {
+      readOnly: true,
+      timeout: SQLITE_BUSY_TIMEOUT_MS,
+    });
+    try {
+      db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+    } catch {
+      // ignore if pragma is unavailable
+    }
+    _summariesDb = db;
+    return _summariesDb;
+  } catch {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    _summariesDb = null;
+    return null;
+  }
+}
+
+process.once('exit', closeSummariesDb);
 
 function decodePbtxtString(raw) {
   if (!raw) return '';
@@ -215,19 +309,19 @@ export function getConversationTitle(convId) {
   }
 
   // 2. Fallback to Antigravity conversation_summaries.db (auto-generated sidebar titles)
-  if (!title && dbKey && _sqliteModule?.DatabaseSync) {
-    try {
-      if (!_summariesDb) {
-        _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+  if (!title && dbKey) {
+    const db = getSummariesDb();
+    if (db) {
+      try {
+        const row = db
+          .prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+          .get(convId);
+        if (row && typeof row.title === 'string' && row.title.trim()) {
+          title = stripLongDashes(row.title.trim());
+        }
+      } catch {
+        closeSummariesDb();
       }
-      const row = _summariesDb
-        .prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
-        .get(convId);
-      if (row && typeof row.title === 'string' && row.title.trim()) {
-        title = stripLongDashes(row.title.trim());
-      }
-    } catch {
-      _summariesDb = null;
     }
   }
 
@@ -238,27 +332,30 @@ export function getConversationTitle(convId) {
 const RUN_ID_RE = /^[A-Za-z0-9_.-]{3,160}$/;
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif']);
+// Untrusted run artifacts strictly allow safe raster formats only (never active .svg)
+const SAFE_ARTIFACT_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const MAX_SAFE_ARTIFACT_BYTES = 8 * 1024 * 1024;
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
   '.gif': 'image/gif',
 };
 
-const _liveEventsCache = new Map();
-const _arenaStateCache = new Map();
-const _transcriptCache = new Map();
-const _snapshotCache = new Map();
-const _liveChatCache = new Map();
-const _continuousChatCache = new Map();
-const _brainHeadCache = new Map(); // convId -> { k, meta }
-const _parentRunsCache = new Map(); // convId -> { k, runIds }
-const _parentCancelCache = new Map(); // key -> { k, result }
-const _parentQueueCache = new Map(); // key -> { k, queued }
-const _foxswarmTriggerCache = new Map(); // convId -> { k, hasTrigger }
+const _liveEventsCache = new LruCache(64);
+const _arenaStateCache = new LruCache(64);
+const _transcriptCache = new LruCache(64);
+const _snapshotCache = new LruCache(64);
+const _liveChatCache = new LruCache(64);
+const _continuousChatCache = new LruCache(32);
+const _brainHeadCache = new LruCache(1024); // convId -> { k, meta }
+const _parentRunsCache = new LruCache(256); // convId -> { k, runIds }
+const _parentCancelCache = new LruCache(256); // key -> { k, result }
+const _parentQueueCache = new LruCache(256); // key -> { k, queued }
+const _foxswarmTriggerCache = new LruCache(512); // convId -> { k, hasTrigger }
+const _latestUserTurnCache = new LruCache(256); // convId -> { k, val }
 let _brainScanAt = 0;
 let _brainDirKey = '';
 let _brainDirCount = -1;
@@ -606,15 +703,192 @@ export function isValidConvId(id) {
   return typeof id === 'string' && CONV_ID_RE.test(id) && !id.includes('..');
 }
 
-function isInsideDir(baseDir, candidatePath) {
+function isCaseInsensitivePlatform(platform = process.platform) {
+  return platform === 'win32' || platform === 'darwin';
+}
+
+function isWindowsUncPath(p) {
+  if (process.platform !== 'win32' || typeof p !== 'string') return false;
+  if (!p.startsWith('\\\\') && !p.startsWith('//')) return false;
+  return !/^\\\\\?\\[A-Za-z]:[\\/]/.test(p);
+}
+
+function normalizePathForCompare(p, platform = process.platform) {
+  if (!p || typeof p !== 'string') return '';
+  const rootLen = parse(p).root.length;
+  const cleaned = p.endsWith(sep) && p.length > rootLen ? p.slice(0, -1) : p;
+  return isCaseInsensitivePlatform(platform) ? cleaned.toLowerCase() : cleaned;
+}
+
+function sameRealPath(a, b, platform = process.platform) {
+  if (!a || !b) return false;
+  return normalizePathForCompare(a, platform) === normalizePathForCompare(b, platform);
+}
+
+export function isInsideDir(baseDir, candidatePath, platform = process.platform) {
+  if (!baseDir || !candidatePath || typeof baseDir !== 'string' || typeof candidatePath !== 'string') {
+    return false;
+  }
+  if (baseDir.includes('\0') || candidatePath.includes('\0')) return false;
+  if (isWindowsUncPath(baseDir) || isWindowsUncPath(candidatePath)) return false;
   try {
     const realBase = realpathSync(baseDir);
     const realTarget = realpathSync(candidatePath);
     const normBase = realBase.endsWith(sep) ? realBase : realBase + sep;
-    return realTarget.toLowerCase().startsWith(normBase.toLowerCase());
+    if (isCaseInsensitivePlatform(platform)) {
+      return realTarget.toLowerCase().startsWith(normBase.toLowerCase());
+    }
+    return realTarget.startsWith(normBase);
   } catch {
     return false;
   }
+}
+
+export function validateWorkspaceDir(candidateDir) {
+  if (!candidateDir || typeof candidateDir !== 'string') return null;
+  const trimmed = candidateDir.trim();
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed) || isWindowsUncPath(trimmed)) {
+    return null;
+  }
+  let real;
+  try {
+    real = realpathSync(trimmed);
+    if (!statSync(real).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  if (sameRealPath(real, parse(real).root)) return null;
+
+  try {
+    const realHome = realpathSync(HOME_DIR);
+    if (sameRealPath(real, realHome) || isInsideDir(real, realHome)) return null;
+    for (const sensitive of ['.ssh', '.aws', '.gnupg']) {
+      const sPath = join(realHome, sensitive);
+      if (existsSync(sPath)) {
+        const realSens = realpathSync(sPath);
+        if (sameRealPath(real, realSens) || isInsideDir(realSens, real)) return null;
+      }
+    }
+    const geminiDir = join(realHome, '.gemini');
+    if (existsSync(geminiDir) && sameRealPath(real, realpathSync(geminiDir))) return null;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const realTmp = realpathSync(tmpdir());
+    if (sameRealPath(real, realTmp)) return null;
+  } catch {
+    // ignore
+  }
+
+  try {
+    if (existsSync(APP_DATA_DIR) && sameRealPath(real, realpathSync(APP_DATA_DIR))) return null;
+  } catch {
+    // ignore
+  }
+  try {
+    if (existsSync(BRAIN_DIR)) {
+      const realBrain = realpathSync(BRAIN_DIR);
+      if (sameRealPath(real, realBrain) || isInsideDir(realBrain, real)) return null;
+    }
+  } catch {
+    // ignore
+  }
+  for (const rRoot of RUNS_DIRS) {
+    try {
+      if (existsSync(rRoot)) {
+        const realRunsRoot = realpathSync(rRoot);
+        if (sameRealPath(real, realRunsRoot) || isInsideDir(realRunsRoot, real)) return null;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const norm = normalizePathForCompare(real);
+  if (process.platform === 'win32') {
+    const sysRoot = normalizePathForCompare(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows');
+    const winBlockedExact = new Set([
+      sysRoot,
+      'c:\\windows',
+      'c:\\program files',
+      'c:\\program files (x86)',
+      'c:\\programdata',
+    ]);
+    if (winBlockedExact.has(norm) || norm.startsWith(`${sysRoot}\\`) || norm.startsWith('c:\\windows\\')) {
+      return null;
+    }
+  } else {
+    const posixBlockedExact = new Set([
+      '/etc',
+      '/var',
+      '/usr',
+      '/bin',
+      '/sbin',
+      '/proc',
+      '/sys',
+      '/dev',
+      '/opt',
+      '/system',
+      '/library',
+      '/private',
+      '/private/etc',
+      '/private/var',
+      '/private/tmp',
+    ]);
+    const posixBlockedPrefix = ['/etc/', '/proc/', '/sys/', '/dev/', '/system/', '/private/etc/'];
+    if (posixBlockedExact.has(norm) || posixBlockedPrefix.some((pref) => norm.startsWith(pref))) {
+      return null;
+    }
+  }
+
+  return real;
+}
+
+function extractValidatedWorkspaceDir(state, events) {
+  const startEv = Array.isArray(events) ? events.find((e) => e?.type === 'run_started')?.data : null;
+  const rawCandidates = [
+    startEv?.workspace_dir,
+    state?.workspace_dir,
+    state?.final_summary?.workspace_dir,
+    state?.director_pack?.workspace_dir,
+    startEv?.cwd,
+    state?.cwd,
+  ];
+  for (const cand of rawCandidates) {
+    const valid = validateWorkspaceDir(cand);
+    if (valid) return valid;
+  }
+  return null;
+}
+
+function resolveRunArtifactAllowedDirs(runId, state = null, events = null, runDirOverride = null) {
+  const dirs = [];
+  const seen = new Set();
+  const addDir = (d) => {
+    if (!d || typeof d !== 'string') return;
+    try {
+      const real = realpathSync(d);
+      if (!statSync(real).isDirectory()) return;
+      const key = normalizePathForCompare(real);
+      if (seen.has(key)) return;
+      seen.add(key);
+      dirs.push(real);
+    } catch {
+      // ignore missing directory
+    }
+  };
+
+  const resolvedRunDir = runDirOverride || (isValidRunId(runId) ? findRunDir(runId) : null);
+  if (resolvedRunDir) {
+    addDir(resolvedRunDir);
+    const st = state ?? readArenaStateFile(resolvedRunDir) ?? {};
+    const evs = events ?? readLiveEventsFile(resolvedRunDir) ?? [];
+    const ws = extractValidatedWorkspaceDir(st, evs);
+    if (ws) addDir(ws);
+  }
+  return dirs;
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,6 +1742,12 @@ export function translateToolCall(toolName, rawArgs = {}) {
   if (low === 'update_focus' || low === 'update_steps') {
     return { category: 'meta', icon: 'activity', text: 'Updating live task progress' };
   }
+  if (low === 'ask_question' || low === 'ask_user' || low === 'ask_user_question' || low === 'request_user_input') {
+    return { category: 'prompt', icon: 'help-circle', text: 'Waiting for your answer' };
+  }
+  if (low === 'request_approval' || low === 'request_permission' || low === 'confirm_action' || low === 'user_approval') {
+    return { category: 'prompt', icon: 'shield', text: 'Awaiting your approval' };
+  }
 
   return {
     category: 'tool',
@@ -1482,12 +1762,30 @@ export const translateToolCallFr = translateToolCall;
 // ---------------------------------------------------------------------------
 export function readAgentTranscript(convId, maxEvents = 80) {
   if (!isValidConvId(convId)) {
-    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+    return {
+      exists: false,
+      convId,
+      events: [],
+      currentActivity: null,
+      stepCount: 0,
+      needs_user: false,
+      needs_user_reason: '',
+      turnEnded: true,
+    };
   }
   const transcriptPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
   const tk = statKey(transcriptPath);
   if (!tk || !isInsideDir(BRAIN_DIR, transcriptPath)) {
-    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+    return {
+      exists: false,
+      convId,
+      events: [],
+      currentActivity: null,
+      stepCount: 0,
+      needs_user: false,
+      needs_user_reason: '',
+      turnEnded: true,
+    };
   }
   const tHit = _transcriptCache.get(convId);
   if (tHit && tHit.k === tk) {
@@ -1503,11 +1801,21 @@ export function readAgentTranscript(convId, maxEvents = 80) {
       raw = readFileSync(transcriptPath, 'utf8');
     }
   } catch {
-    return { exists: false, convId, events: [], currentActivity: null, stepCount: 0 };
+    return {
+      exists: false,
+      convId,
+      events: [],
+      currentActivity: null,
+      stepCount: 0,
+      needs_user: false,
+      needs_user_reason: '',
+      turnEnded: true,
+    };
   }
 
   const lines = raw.split(/\r?\n/).filter(Boolean);
   const events = [];
+  const rawStepsTail = [];
   let latestActivity = null;
   let lastModel = '';
   let lastStatus = 'DONE';
@@ -1516,6 +1824,8 @@ export function readAgentTranscript(convId, maxEvents = 80) {
   for (const ln of lines) {
     const step = safeJsonParse(ln);
     if (!step || typeof step !== 'object') continue;
+    rawStepsTail.push(step);
+    if (rawStepsTail.length > 80) rawStepsTail.shift();
     if (step.model) lastModel = step.model;
     if (step.status) lastStatus = step.status;
     const ts = step.created_at || '';
@@ -1600,12 +1910,25 @@ export function readAgentTranscript(convId, maxEvents = 80) {
     }
   }
 
+  const turnEnded = transcriptTurnEnded(rawStepsTail);
+  const transcriptStatusForNeeds = classifyNeedsUserStatus(lastStatus)
+    ? lastStatus
+    : isCancelStatus(lastStatus)
+      ? 'cancelled'
+      : turnEnded
+        ? 'done'
+        : 'running';
+  const trNeeds = detectAgentNeedsUser(rawStepsTail, transcriptStatusForNeeds, latestActivity?.text || '');
+
   const fullParsed = {
     exists: true,
     source: 'transcript_jsonl',
     convId,
     model: lastModel,
     lastStatus,
+    turnEnded,
+    needs_user: trNeeds.needs_user,
+    needs_user_reason: trNeeds.needs_user_reason,
     stepCount: lines.length,
     currentActivity: latestActivity,
     finalAnswer,
@@ -1734,17 +2057,15 @@ function cleanQueuedPrompt(raw) {
  */
 export function resolveRootConversationId(convId) {
   if (!convId || !isValidConvId(convId)) return convId || '';
-  if (!_sqliteModule?.DatabaseSync || !existsSync(SUMMARIES_DB_PATH)) return convId;
+  const db = getSummariesDb();
+  if (!db) return convId;
   let cur = convId;
   const seen = new Set([cur]);
   try {
-    if (!_summariesDb) {
-      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
-    }
-    const stmtSum = _summariesDb.prepare(
+    const stmtSum = db.prepare(
       'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'
     );
-    const stmtPar = _summariesDb.prepare(
+    const stmtPar = db.prepare(
       'SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1'
     );
     for (let hop = 0; hop < 6; hop++) {
@@ -1759,7 +2080,7 @@ export function resolveRootConversationId(convId) {
       cur = parent;
     }
   } catch {
-    _summariesDb = null;
+    closeSummariesDb();
   }
   return cur;
 }
@@ -1793,20 +2114,18 @@ function extractSubagentRoleFromRawSummary(rawBuf, agentName) {
 }
 
 function getRecentChildSubagentsFromDb(parentConvId, limit = 6) {
-  if (!parentConvId || !isValidConvId(parentConvId) || !_sqliteModule?.DatabaseSync) return [];
-  if (!existsSync(SUMMARIES_DB_PATH)) return [];
+  if (!parentConvId || !isValidConvId(parentConvId)) return [];
+  const db = getSummariesDb();
+  if (!db) return [];
   try {
-    if (!_summariesDb) {
-      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
-    }
-    const rows = _summariesDb
+    const rows = db
       .prepare(
         'SELECT conversation_id, title, step_count, last_modified_time, status, agent_name, not_fully_idle, raw_summary FROM conversation_summaries WHERE parent_conversation_id = ? AND killed = 0 ORDER BY last_modified_time DESC LIMIT ?'
       )
       .all(parentConvId, limit);
     return Array.isArray(rows) ? rows : [];
   } catch {
-    _summariesDb = null;
+    closeSummariesDb();
     return [];
   }
 }
@@ -1816,18 +2135,16 @@ function getRecentChildSubagentsFromDb(parentConvId, limit = 6) {
  * Antigravity's local read-only SQLite summary DB (same truth as the Antigravity UI!).
  */
 function getConversationDbStatus(convId) {
-  if (!convId || !isValidConvId(convId) || !_sqliteModule?.DatabaseSync) return null;
-  if (!existsSync(SUMMARIES_DB_PATH)) return null;
+  if (!convId || !isValidConvId(convId)) return null;
+  const db = getSummariesDb();
+  if (!db) return null;
   try {
-    if (!_summariesDb) {
-      _summariesDb = new _sqliteModule.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
-    }
-    const row = _summariesDb
+    const row = db
       .prepare('SELECT title, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
       .get(convId);
     return row || null;
   } catch {
-    _summariesDb = null;
+    closeSummariesDb();
     return null;
   }
 }
@@ -1935,21 +2252,27 @@ function normalizeTaskStatus(raw) {
 
 function inspectChildSubagent(childCid, dbRow = null) {
   const row = dbRow || getConversationDbStatus(childCid);
+  const dbStatusRaw = String(row?.status || '');
+  const dbWaitingUser = Boolean(classifyNeedsUserStatus(dbStatusRaw));
   const dbRunning = Boolean(
-    row && (String(row.status || '').includes('RUNNING') || Number(row.not_fully_idle || 0) === 1)
+    row && (dbStatusRaw.includes('RUNNING') || Number(row.not_fully_idle || 0) === 1)
   );
   const childTr = join(BRAIN_DIR, childCid, '.system_generated', 'logs', 'transcript.jsonl');
   const tk = isInsideDir(BRAIN_DIR, childTr) ? statKey(childTr) : '';
   if (!tk) {
+    const nu = detectAgentNeedsUser([], dbWaitingUser ? dbStatusRaw : (dbRunning ? 'running' : 'done'), '');
     return {
-      running: dbRunning,
+      running: dbRunning || nu.needs_user,
       mtimeMs: 0,
       tk: '',
       stepCount: Number(row?.step_count || 1),
       latestActivityFr: '',
+      finalSnippetFr: '',
       startedIso: '',
       lastStepIso: '',
       firstPrompt: '',
+      needsUser: nu.needs_user,
+      needsUserReason: nu.needs_user_reason,
     };
   }
   const mtimeMs = Number(tk.split(':')[0]) || 0;
@@ -1969,7 +2292,7 @@ function inspectChildSubagent(childCid, dbRow = null) {
     .filter(Boolean);
 
   const ended = tailParsed.length ? transcriptTurnEnded(tailParsed) : true;
-  const running = dbRunning || (!ended && Date.now() - mtimeMs < 10 * 60 * 1000);
+  const rawRunning = dbRunning || (!ended && Date.now() - mtimeMs < 10 * 60 * 1000);
   let latestActivityFr = '';
   let finalSnippetFr = '';
   for (let i = tailParsed.length - 1; i >= 0; i--) {
@@ -1986,8 +2309,14 @@ function inspectChildSubagent(childCid, dbRow = null) {
         }
       }
     }
-    if (latestActivityFr && (running || finalSnippetFr)) break;
+    if (latestActivityFr && (rawRunning || finalSnippetFr)) break;
   }
+  const childNeeds = detectAgentNeedsUser(
+    tailParsed,
+    dbWaitingUser ? dbStatusRaw : (rawRunning ? 'running' : (ended ? 'done' : 'paused')),
+    latestActivityFr
+  );
+  const running = rawRunning || childNeeds.needs_user;
   const lastStep = tailParsed[tailParsed.length - 1];
   const stepCount = Number(lastStep?.step_index || tailParsed.length || row?.step_count || 1);
   const lastStepIso = typeof lastStep?.created_at === 'string' ? lastStep.created_at : '';
@@ -2001,6 +2330,8 @@ function inspectChildSubagent(childCid, dbRow = null) {
     startedIso,
     lastStepIso,
     firstPrompt,
+    needsUser: childNeeds.needs_user,
+    needsUserReason: childNeeds.needs_user_reason,
   };
 }
 
@@ -2463,6 +2794,8 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           final_snippet_fr: childInfo.finalSnippetFr || '',
           step_count: childInfo.stepCount || 1,
           exchange_count: exchCount,
+          needs_user: Boolean(childInfo.needsUser),
+          needs_user_reason: childInfo.needsUser ? childInfo.needsUserReason : '',
         });
         liveBoardRaw.push({
           ts: subUpdatedAt || subStartedAt,
@@ -2534,6 +2867,551 @@ export function transcriptTurnEnded(parsed) {
   return true;
 }
 
+const MAX_NEEDS_USER_REASON_LEN = 64;
+
+const TERMINAL_AGENT_STATUS_RE = /^(?:done|completed|complete|approved|skipped|pending|cancell?ed)$/i;
+const EXPLICIT_WAITING_USER_STATUS_RE =
+  /(?:waiting_for_user|waiting[-_\s]*for[-_\s]*user|awaiting[-_\s]*user|user[-_\s]*input[-_\s]*required|waiting[-_\s]*input|needs[-_\s]*user)/i;
+const EXPLICIT_APPROVAL_STATUS_RE =
+  /(?:awaiting[-_\s]*approval|pending[-_\s]*approval|needs[-_\s]*approval|waiting[-_\s]*approval|approval[-_\s]*required)/i;
+const EXPLICIT_PERMISSION_STATUS_RE =
+  /(?:permission[-_\s]*required|awaiting[-_\s]*permission|pending[-_\s]*permission|needs[-_\s]*permission|waiting[-_\s]*permission)/i;
+const EXPLICIT_PAYMENT_STATUS_RE = /(?:payment[-_\s]*required)/i;
+const EXPLICIT_BLOCKED_STATUS_RE = /(?:^blocked$|blocked[-_\s]*on[-_\s]*user|blocked[-_\s]*user)/i;
+
+const WAITING_STEP_TYPE_RE =
+  /^(?:WAITING_FOR_USER|AWAITING_USER|USER_INPUT_REQUIRED|ASK_USER|ASK_QUESTION|USER_QUESTION|QUESTION|NEEDS_USER)$/i;
+const APPROVAL_STEP_TYPE_RE =
+  /^(?:APPROVAL_REQUEST|USER_APPROVAL|AWAITING_APPROVAL|PENDING_APPROVAL|CONFIRM_ACTION|CONFIRMATION_REQUEST)$/i;
+const PERMISSION_STEP_TYPE_RE = /^(?:PERMISSION_REQUEST|PERMISSION_REQUIRED)$/i;
+const PAYMENT_STEP_TYPE_RE = /^(?:PAYMENT_REQUIRED)$/i;
+const BLOCKED_STEP_TYPE_RE = /^(?:BLOCKED|BLOCKED_ON_USER)$/i;
+
+const ASK_USER_TOOL_RE = /^(?:ask_question|ask_user|ask_user_question|request_user_input|prompt_user|wait_for_user)$/i;
+const APPROVAL_TOOL_RE =
+  /^(?:request_approval|user_approval|confirm_action|approve_command|request_confirmation)$/i;
+const PERMISSION_TOOL_RE = /^(?:request_permission)$/i;
+const READ_LIKE_TOOL_RE =
+  /^(?:read_file|view_file|search_web|list_dir|find_by_name|grep_search|read_resource|list_resources)$/i;
+
+const IDLE_OR_CANCEL_TEXT_RE =
+  /^(?:ready\b|idle\b|waiting for your next request\b|stopped when run was cancelled\b|run cancelled\b|working\b|analyzing request\b|starting sub-agent\b|completed\b|isolated error\b|stalled and timed out\b)/i;
+
+const APPROVAL_TEXT_RE =
+  /\b(?:awaiting (?:your |the |user )?(?:approval|confirmation)|pending (?:user )?(?:approval|confirmation)|requires? (?:your |user )?(?:approval|confirmation)|needs? (?:your |user )?(?:approval|confirmation)|(?:user |manual )?(?:approval|confirmation) (?:required|needed)|waiting for (?:your |the |user )?(?:approval|confirmation)|approve (?:this )?(?:command|action|tool|request|execution|change)|approval_required|awaiting_approval|pending_approval)\b/i;
+
+const PERMISSION_TEXT_RE =
+  /\b(?:permission (?:required|needed|prompt|request)|awaiting (?:your |user )?permission|pending (?:user )?permission|requires? (?:your |user )?permission|needs? (?:your |user )?permission|grant permission|permission_required|browser access prompt)\b/i;
+
+const WAITING_USER_TEXT_RE =
+  /\b(?:waiting_for_user|waiting for (?:your |the )?(?:user|answer|input|response|reply|feedback|decision)|awaiting (?:your |the |user )?(?:input|answer|response|reply|feedback|decision)|needs? (?:your |user )?(?:input|answer|response|feedback|decision|attention)|requires? (?:your |user )?(?:input|answer|response|feedback|decision)|blocked_on_user|blocked on user|unanswered question|asking (?:you|the user|user) a question)\b/i;
+
+const BLOCKED_GATE_TEXT_RE =
+  /(?:^\[?BLOCKED(?:\s*\/\s*[A-Z_]+)?\]?\s*[:\-]|\b(?:blocked\s*\/\s*payment_required|payment_required|complete the payment|captcha|verify you are human|anti-bot challenge|please (?:sign in|log in|authenticate|complete login)|(?:login|sign[- ]in|authentication) required|re-?authenticate|reconnect (?:in|your) (?:plugins? manager|account)|missing (?:api key|credentials|auth token)|user declined|user intervention|manual (?:action|intervention) required|(?:requires?|needs?) (?:your |user |manual )?(?:action|intervention))\b)/i;
+
+const BLOCKED_ERROR_TEXT_RE =
+  /\b(?:blocked|user intervention|manual (?:action|intervention|fix|step) required|requires? (?:your |user |manual )?(?:action|intervention)|needs? (?:your |user |manual )?(?:action|intervention)|cannot proceed without|unable to proceed|permission denied|access denied|EACCES|EPERM|unauthorized|401 unauthorized|403 forbidden|invalid (?:api key|credentials|token)|expired (?:token|credentials)|quota (?:exhausted|exceeded))\b/i;
+
+const DONE_GENERIC_SENTINEL_RE =
+  /^(?:\[?(?:WAITING_FOR_USER|AWAITING_APPROVAL|APPROVAL_REQUIRED|PERMISSION_REQUIRED|BLOCKED(?:\s*\/\s*PAYMENT_REQUIRED)?|PAYMENT_REQUIRED|NEEDS_USER)\]?(?:\s*[:\-]|\s|$)|Awaiting (?:your |the |user )?(?:approval|permission|input|confirmation)\b|Waiting for (?:your |the )?(?:user|answer|input|approval)\b|Permission required\b)/i;
+
+function formatNeedsUserReason(raw, fallback = 'Needs your input') {
+  let s = stripLongDashes(String(raw || ''))
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*/gi, '')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\r?\n[\s\S]*/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s:;,\-|·]+|[\s:;,|·]+$/g, '')
+    .trim();
+  if (!s) s = stripLongDashes(String(fallback || 'Needs your input')).trim();
+  if (s.length <= MAX_NEEDS_USER_REASON_LEN) return s;
+  let cut = s.slice(0, MAX_NEEDS_USER_REASON_LEN - 1);
+  const sp = cut.lastIndexOf(' ');
+  if (sp >= Math.floor(MAX_NEEDS_USER_REASON_LEN * 0.5)) {
+    cut = cut.slice(0, sp);
+  }
+  cut = cut.replace(/[\s,;:\-(["']+$/, '').trim();
+  return cut ? `${cut}…` : `${s.slice(0, MAX_NEEDS_USER_REASON_LEN - 1).trim()}…`;
+}
+
+function classifyNeedsUserStatus(rawStatus) {
+  const st = String(rawStatus || '').trim();
+  if (!st) return null;
+  if (EXPLICIT_PAYMENT_STATUS_RE.test(st)) return 'Payment confirmation required';
+  if (EXPLICIT_PERMISSION_STATUS_RE.test(st)) return 'Permission required to continue';
+  if (EXPLICIT_APPROVAL_STATUS_RE.test(st)) return 'Awaiting your approval';
+  if (EXPLICIT_WAITING_USER_STATUS_RE.test(st)) return 'Waiting for your input';
+  if (EXPLICIT_BLOCKED_STATUS_RE.test(st)) return 'Blocked and needs your action';
+  return null;
+}
+
+function classifyNeedsUserText(rawText, includeBlockedErrors = false) {
+  const txt = stripLongDashes(String(rawText || '')).replace(/\s+/g, ' ').trim();
+  if (!txt || IDLE_OR_CANCEL_TEXT_RE.test(txt)) return null;
+  if (EXPLICIT_PAYMENT_STATUS_RE.test(txt) || /\b(?:payment_required|complete the payment)\b/i.test(txt)) {
+    return formatNeedsUserReason('Payment confirmation required');
+  }
+  if (/\b(?:captcha|verify you are human|anti-bot challenge)\b/i.test(txt)) {
+    return formatNeedsUserReason('Human verification (CAPTCHA) required');
+  }
+  if (
+    /\b(?:please (?:sign in|log in|authenticate|complete login)|(?:login|sign[- ]in|authentication) required|re-?authenticate|reconnect (?:in|your) (?:plugins? manager|account))\b/i.test(
+      txt
+    )
+  ) {
+    return formatNeedsUserReason('Sign-in required to continue');
+  }
+  if (PERMISSION_TEXT_RE.test(txt)) {
+    return formatNeedsUserReason(
+      txt.length <= MAX_NEEDS_USER_REASON_LEN ? txt : 'Permission required to continue',
+      'Permission required to continue'
+    );
+  }
+  if (APPROVAL_TEXT_RE.test(txt)) {
+    return formatNeedsUserReason(
+      txt.length <= MAX_NEEDS_USER_REASON_LEN ? txt : 'Awaiting your approval',
+      'Awaiting your approval'
+    );
+  }
+  if (WAITING_USER_TEXT_RE.test(txt)) {
+    return formatNeedsUserReason(
+      txt.length <= MAX_NEEDS_USER_REASON_LEN ? txt : 'Waiting for your input',
+      'Waiting for your input'
+    );
+  }
+  if (BLOCKED_GATE_TEXT_RE.test(txt)) {
+    return formatNeedsUserReason(txt, 'Blocked and needs your action');
+  }
+  if (includeBlockedErrors && BLOCKED_ERROR_TEXT_RE.test(txt)) {
+    if (/\b(?:permission denied|access denied|EACCES|EPERM|403 forbidden)\b/i.test(txt)) {
+      return formatNeedsUserReason('Permission denied, needs your action');
+    }
+    if (
+      /\b(?:unauthorized|401 unauthorized|invalid (?:api key|credentials|token)|expired (?:token|credentials)|missing (?:api key|credentials|auth token))\b/i.test(
+        txt
+      )
+    ) {
+      return formatNeedsUserReason('Authentication or credentials required');
+    }
+    if (/\bquota (?:exhausted|exceeded)\b/i.test(txt)) {
+      return formatNeedsUserReason('Quota exhausted, needs your action');
+    }
+    return formatNeedsUserReason(txt, 'Blocked and needs your intervention');
+  }
+  return null;
+}
+
+function resolveEffectiveToolName(tc) {
+  if (!tc || typeof tc !== 'object') return '';
+  let name = String(tc.name || '').trim();
+  if (name === 'call_mcp_tool') {
+    const args = parseToolArg(tc.args, {}) || {};
+    if (args.ToolName) {
+      name = String(args.ToolName).replace(/^"+|"+$/g, '').trim();
+    }
+  }
+  return name.replace(/^"+|"+$/g, '').trim().toLowerCase();
+}
+
+function extractQuestionReasonFromTool(tc) {
+  const args = parseToolArg(tc?.args, {}) || {};
+  const questions = parseToolArg(args.questions, null);
+  if (Array.isArray(questions) && questions.length > 0) {
+    const firstQ = questions[0];
+    const qText =
+      typeof firstQ === 'string'
+        ? firstQ
+        : String(firstQ?.question || firstQ?.prompt || firstQ?.title || '');
+    if (qText.trim()) {
+      return formatNeedsUserReason(`Answer needed: ${qText.trim()}`, 'Waiting for your answer');
+    }
+  }
+  const direct = String(args.question || args.prompt || args.message || args.Message || args.title || '').trim();
+  if (direct) {
+    return formatNeedsUserReason(`Answer needed: ${direct}`, 'Waiting for your answer');
+  }
+  return 'Waiting for your answer';
+}
+
+function detectStepExplicitNeedsUser(step) {
+  if (!step || typeof step !== 'object') return null;
+  const stepType = String(step.type || '').trim();
+  const stepStatus = String(step.status || '').trim();
+  const rawContent = stripLongDashes(
+    String(step.needs_user_reason || step.reason || step.content || step.message || '').trim()
+  );
+  const shortContent = rawContent && !IDLE_OR_CANCEL_TEXT_RE.test(rawContent) ? rawContent : '';
+
+  if (step.needs_user === true) {
+    return { needs_user: true, needs_user_reason: formatNeedsUserReason(shortContent, 'Needs your input') };
+  }
+  if (
+    step.permission_required === true ||
+    step.requires_permission === true ||
+    PERMISSION_STEP_TYPE_RE.test(stepType)
+  ) {
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent, 'Permission required to continue'),
+    };
+  }
+  if (
+    step.awaiting_approval === true ||
+    step.requires_approval === true ||
+    step.pending_approval === true ||
+    APPROVAL_STEP_TYPE_RE.test(stepType)
+  ) {
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent, 'Awaiting your approval'),
+    };
+  }
+  if (PAYMENT_STEP_TYPE_RE.test(stepType)) {
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent, 'Payment confirmation required'),
+    };
+  }
+  if (
+    step.waiting_for_user === true ||
+    step.blocked_on_user === true ||
+    WAITING_STEP_TYPE_RE.test(stepType)
+  ) {
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent, 'Waiting for your input'),
+    };
+  }
+  if (BLOCKED_STEP_TYPE_RE.test(stepType)) {
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent, 'Blocked and needs your action'),
+    };
+  }
+
+  const statusReason = classifyNeedsUserStatus(stepStatus);
+  if (statusReason) {
+    if (stepType === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+      const lastTc = step.tool_calls[step.tool_calls.length - 1];
+      const toolName = resolveEffectiveToolName(lastTc);
+      if (ASK_USER_TOOL_RE.test(toolName)) {
+        return { needs_user: true, needs_user_reason: extractQuestionReasonFromTool(lastTc) };
+      }
+      if (toolName === 'run_command') {
+        const args = parseToolArg(lastTc?.args, {}) || {};
+        const summary = stripLongDashes(String(args.toolSummary || '').trim());
+        return {
+          needs_user: true,
+          needs_user_reason: summary
+            ? formatNeedsUserReason(`Approve: ${summary}`, 'Awaiting command approval')
+            : 'Awaiting command approval',
+        };
+      }
+    }
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(shortContent.length <= 120 ? shortContent : '', statusReason),
+    };
+  }
+  return null;
+}
+
+function findPendingToolCalls(lastPlanner, trailingSteps) {
+  const calls = Array.isArray(lastPlanner?.tool_calls) ? lastPlanner.tool_calls : [];
+  if (calls.length === 0) return [];
+  const genericResults = trailingSteps.filter((s) => s.type === 'GENERIC');
+  if (genericResults.length === 0) return calls;
+
+  const answeredIds = new Set();
+  for (const g of genericResults) {
+    const cid = g.tool_call_id || g.call_id || g.toolCallId || g.callId;
+    if (typeof cid === 'string' && cid.trim()) answeredIds.add(cid.trim());
+  }
+  if (answeredIds.size > 0) {
+    const remaining = calls.filter((tc) => {
+      const tid = String(tc?.id || tc?.tool_call_id || tc?.call_id || '').trim();
+      return !tid || !answeredIds.has(tid);
+    });
+    if (remaining.length > 0 || genericResults.length < calls.length) {
+      return remaining;
+    }
+    return [];
+  }
+
+  if (genericResults.length >= calls.length) return [];
+  return calls;
+}
+
+function detectPendingToolCallNeedsUser(tc) {
+  if (!tc || typeof tc !== 'object') return null;
+  const toolName = resolveEffectiveToolName(tc);
+  const args = parseToolArg(tc.args, {}) || {};
+
+  if (ASK_USER_TOOL_RE.test(toolName)) {
+    return { needs_user: true, needs_user_reason: extractQuestionReasonFromTool(tc) };
+  }
+  if (PERMISSION_TOOL_RE.test(toolName)) {
+    const detail = String(args.reason || args.message || args.permission || '').trim();
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(detail, 'Permission required to continue'),
+    };
+  }
+  if (APPROVAL_TOOL_RE.test(toolName)) {
+    const detail = String(args.reason || args.message || args.title || args.action || '').trim();
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(detail, 'Awaiting your approval'),
+    };
+  }
+
+  const tcStatusReason = classifyNeedsUserStatus(tc.status);
+  const hasFlag =
+    tc.needs_user === true ||
+    tc.waiting_for_user === true ||
+    tc.awaiting_approval === true ||
+    tc.requires_approval === true ||
+    tc.permission_required === true ||
+    tc.blocked_on_user === true ||
+    args.BlockedOnUser === true ||
+    args.blocked_on_user === true ||
+    args.requires_approval === true ||
+    args.awaiting_approval === true;
+
+  if (tcStatusReason || hasFlag) {
+    if (toolName === 'run_command') {
+      const summary = stripLongDashes(String(args.toolSummary || '').trim());
+      return {
+        needs_user: true,
+        needs_user_reason: summary
+          ? formatNeedsUserReason(`Approve: ${summary}`, 'Awaiting command approval')
+          : 'Awaiting command approval',
+      };
+    }
+    const detail = String(
+      tc.needs_user_reason || args.Message || args.message || args.reason || args.prompt || ''
+    ).trim();
+    const fallback =
+      tc.permission_required === true
+        ? 'Permission required to continue'
+        : tc.awaiting_approval === true ||
+            tc.requires_approval === true ||
+            args.requires_approval === true ||
+            args.awaiting_approval === true
+          ? 'Awaiting your approval'
+          : tcStatusReason || 'Waiting for your input';
+    return {
+      needs_user: true,
+      needs_user_reason: formatNeedsUserReason(detail.length <= 120 ? detail : '', fallback),
+    };
+  }
+  return null;
+}
+
+function countNeedsUserAgents(agents) {
+  if (!Array.isArray(agents)) return 0;
+  let count = 0;
+  for (const ag of agents) {
+    if (ag && ag.needs_user === true) count += 1;
+  }
+  return count;
+}
+
+function needsUserFingerprint(agents) {
+  if (!Array.isArray(agents) || agents.length === 0) return '0:';
+  const flagged = [];
+  for (const ag of agents) {
+    if (ag && ag.needs_user === true) {
+      flagged.push(`${ag.id || ''}=${ag.needs_user_reason || ''}`);
+    }
+  }
+  return `${flagged.length}:${flagged.join('|')}`;
+}
+
+/**
+ * Pure detector determining whether an agent currently needs user input, approval,
+ * permission, or manual intervention on a blocked error.
+ * Strictly avoids false positives on finished turns, cancelled runs, and normal
+ * in-flight non-blocking tool calls.
+ */
+export function detectAgentNeedsUser(steps, status = '', lastAction = '') {
+  const none = { needs_user: false, needs_user_reason: '' };
+  const rawStatus = String(status || '').trim();
+  const statusLow = rawStatus.toLowerCase();
+
+  if (TERMINAL_AGENT_STATUS_RE.test(statusLow) || isCancelStatus(statusLow)) {
+    return none;
+  }
+
+  const isErrorLikeStatus = statusLow === 'error' || statusLow === 'failed';
+  const explicitStatusReason = classifyNeedsUserStatus(rawStatus);
+  const stepList = Array.isArray(steps) ? steps.filter((s) => s && typeof s === 'object') : [];
+
+  if (stepList.length > 0) {
+    const hasRawTypes = stepList.some((s) => typeof s.type === 'string' && s.type.length > 0);
+    if (!hasRawTypes) {
+      const lastEv = stepList[stepList.length - 1];
+      if (lastEv.kind === 'message') {
+        return explicitStatusReason
+          ? { needs_user: true, needs_user_reason: formatNeedsUserReason(explicitStatusReason) }
+          : none;
+      }
+      if (lastEv.kind === 'tool') {
+        const toolLow = String(lastEv.rawTool || '').trim().toLowerCase();
+        if (ASK_USER_TOOL_RE.test(toolLow)) {
+          return { needs_user: true, needs_user_reason: formatNeedsUserReason(lastEv.title, 'Waiting for your answer') };
+        }
+        if (APPROVAL_TOOL_RE.test(toolLow)) {
+          return { needs_user: true, needs_user_reason: formatNeedsUserReason(lastEv.title, 'Awaiting your approval') };
+        }
+        if (PERMISSION_TOOL_RE.test(toolLow)) {
+          return {
+            needs_user: true,
+            needs_user_reason: formatNeedsUserReason(lastEv.title, 'Permission required to continue'),
+          };
+        }
+      }
+      if (lastEv.kind === 'tool_error') {
+        const errReason = classifyNeedsUserText(lastEv.text || lastEv.title, isErrorLikeStatus);
+        if (errReason) return { needs_user: true, needs_user_reason: errReason };
+      }
+      if (explicitStatusReason) {
+        return {
+          needs_user: true,
+          needs_user_reason: formatNeedsUserReason(lastAction || explicitStatusReason, explicitStatusReason),
+        };
+      }
+      const actReason = classifyNeedsUserText(lastAction, isErrorLikeStatus);
+      if (actReason) return { needs_user: true, needs_user_reason: actReason };
+      return none;
+    }
+
+    let turnStartIdx = 0;
+    for (let i = stepList.length - 1; i >= 0; i--) {
+      if (stepList[i].type === 'USER_INPUT') {
+        turnStartIdx = i;
+        break;
+      }
+    }
+    const turnSteps = stepList.slice(turnStartIdx);
+    const lastStep = turnSteps[turnSteps.length - 1];
+
+    if (
+      lastStep.type === 'GOAL_CANCELLED' ||
+      isCancelStatus(lastStep.status) ||
+      ((lastStep.type === 'GENERIC' || lastStep.type === 'SYSTEM_MESSAGE' || lastStep.type === 'ERROR') &&
+        /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(String(lastStep.content || '')))
+    ) {
+      return none;
+    }
+
+    const lastStepSignal = detectStepExplicitNeedsUser(lastStep);
+    if (lastStepSignal) return lastStepSignal;
+
+    const turnEnded = transcriptTurnEnded(turnSteps);
+    if (turnEnded) {
+      if (explicitStatusReason) {
+        return {
+          needs_user: true,
+          needs_user_reason: formatNeedsUserReason(lastAction || explicitStatusReason, explicitStatusReason),
+        };
+      }
+      if (isErrorLikeStatus) {
+        const errAct = classifyNeedsUserText(lastAction, true);
+        if (errAct) return { needs_user: true, needs_user_reason: errAct };
+      }
+      return none;
+    }
+
+    let lastPlannerIdx = -1;
+    for (let i = turnSteps.length - 1; i >= 0; i--) {
+      if (turnSteps[i].type === 'PLANNER_RESPONSE') {
+        lastPlannerIdx = i;
+        break;
+      }
+    }
+    const lastPlanner = lastPlannerIdx >= 0 ? turnSteps[lastPlannerIdx] : null;
+    const trailingSteps =
+      lastPlannerIdx >= 0
+        ? turnSteps.slice(lastPlannerIdx + 1)
+        : turnSteps.filter((s) => s.type !== 'USER_INPUT');
+
+    let lastToolName = '';
+    if (lastPlanner && Array.isArray(lastPlanner.tool_calls) && lastPlanner.tool_calls.length === 1) {
+      lastToolName = resolveEffectiveToolName(lastPlanner.tool_calls[0]);
+    }
+    const isReadLikeTool = READ_LIKE_TOOL_RE.test(lastToolName);
+
+    for (let i = trailingSteps.length - 1; i >= 0; i--) {
+      const st = trailingSteps[i];
+      const explicit = detectStepExplicitNeedsUser(st);
+      if (explicit) return explicit;
+
+      const content = stripLongDashes(String(st.content || st.message || st.error || '').trim());
+      if (!content) continue;
+
+      if (st.type === 'ERROR' || st.type === 'SYSTEM_MESSAGE') {
+        const reason = classifyNeedsUserText(content.slice(0, 500), st.type === 'ERROR' || isErrorLikeStatus);
+        if (reason) return { needs_user: true, needs_user_reason: reason };
+      } else if (st.type === 'GENERIC') {
+        const stStat = String(st.status || '').trim();
+        const isGenericError = st.is_error === true || /^error$/i.test(stStat);
+        const isGenericDone = /^done$/i.test(stStat);
+        if (isGenericError) {
+          const reason = classifyNeedsUserText(content.slice(0, 500), isErrorLikeStatus);
+          if (reason) return { needs_user: true, needs_user_reason: reason };
+        } else if (!isReadLikeTool && content.length <= 400 && !/^(?:Showing lines \d|1:\s)/.test(content)) {
+          if (!isGenericDone) {
+            const reason = classifyNeedsUserText(content, false);
+            if (reason) return { needs_user: true, needs_user_reason: reason };
+          } else if (DONE_GENERIC_SENTINEL_RE.test(content)) {
+            const reason = classifyNeedsUserText(content, true);
+            if (reason) return { needs_user: true, needs_user_reason: reason };
+          }
+        }
+      }
+
+      if (st.type === 'GENERIC' && /^done$/i.test(String(st.status || '').trim())) break;
+    }
+
+    const pendingCalls = lastPlanner ? findPendingToolCalls(lastPlanner, trailingSteps) : [];
+    for (const tc of pendingCalls) {
+      const tcSignal = detectPendingToolCallNeedsUser(tc);
+      if (tcSignal) return tcSignal;
+    }
+
+    if (explicitStatusReason) {
+      return {
+        needs_user: true,
+        needs_user_reason: formatNeedsUserReason(
+          pendingCalls.length > 0 ? lastAction || explicitStatusReason : explicitStatusReason,
+          explicitStatusReason
+        ),
+      };
+    }
+
+    if (pendingCalls.length > 0 || isErrorLikeStatus) {
+      const actReason = classifyNeedsUserText(lastAction, isErrorLikeStatus);
+      if (actReason) return { needs_user: true, needs_user_reason: actReason };
+    }
+
+    return none;
+  }
+
+  if (explicitStatusReason) {
+    const actReason = classifyNeedsUserText(lastAction, true);
+    return {
+      needs_user: true,
+      needs_user_reason: actReason || formatNeedsUserReason(explicitStatusReason),
+    };
+  }
+  const actReason = classifyNeedsUserText(lastAction, isErrorLikeStatus);
+  if (actReason) {
+    return { needs_user: true, needs_user_reason: actReason };
+  }
+  return none;
+}
+
 /**
  * Builds an instant live snapshot directly from the active conversation's own
  * transcript.jsonl + Antigravity live DB status (100 % Swarm-grade real-time detection!),
@@ -2544,9 +3422,11 @@ export function buildLiveConversationSnapshot(convId) {
   const trPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
   const tk = isInsideDir(BRAIN_DIR, trPath) ? statKey(trPath) : '';
   const dbRow = getConversationDbStatus(convId);
+  const dbStatusRaw = String(dbRow?.status || '');
+  const dbWaitingUser = Boolean(classifyNeedsUserStatus(dbStatusRaw));
   const dbRunning = Boolean(
     dbRow &&
-      (String(dbRow.status || '').includes('RUNNING') || Number(dbRow.not_fully_idle || 0) === 1)
+      (dbStatusRaw.includes('RUNNING') || Number(dbRow.not_fully_idle || 0) === 1)
   );
   const chatTitle = getConversationTitle(convId);
   const dbKey = existsSync(SUMMARIES_DB_PATH) ? statKey(SUMMARIES_DB_PATH) : '';
@@ -2568,7 +3448,7 @@ export function buildLiveConversationSnapshot(convId) {
     childSigParts.push(`${cid}=${cTk}|${cDb}`);
   }
   const childSig = childSigParts.join(',');
-  const cacheKey = `${tk}|${dbRunning ? 'R' : 'I'}|${chatTitle}|${dbKey}|${childSig}`;
+  const cacheKey = `${tk}|${dbRunning ? 'R' : 'I'}|${dbStatusRaw}|${chatTitle}|${dbKey}|${childSig}`;
   if (prevHit && prevHit.key === cacheKey) return prevHit.snap;
 
   let mtimeMs = 0;
@@ -2579,7 +3459,7 @@ export function buildLiveConversationSnapshot(convId) {
   let workflowGoalSubtitle = '';
   let latestActivityFr = '';
   let latestFocusFr = '';
-  let isRunning = dbRunning;
+  let isRunning = dbRunning || dbWaitingUser;
   let isCancelled = false;
   let turnEnded = true;
   let stepCount = 0;
@@ -2595,6 +3475,9 @@ export function buildLiveConversationSnapshot(convId) {
   let liveBoardRaw = [];
   let subRoleByCid = new Map();
   let briefedCids = new Set();
+  let leadNeeds = dbWaitingUser
+    ? detectAgentNeedsUser([], dbStatusRaw, '')
+    : { needs_user: false, needs_user_reason: '' };
 
   if (tk) {
     mtimeMs = Number(tk.split(':')[0]) || 0;
@@ -2619,7 +3502,7 @@ export function buildLiveConversationSnapshot(convId) {
       const recentAgeMs = Date.now() - mtimeMs;
       turnEnded = transcriptTurnEnded(parsed);
       // Match Swarm identically: active if DB says RUNNING OR transcript turn hasn't ended (within 10 min safety window)
-      isRunning = dbRunning || (!turnEnded && recentAgeMs < 10 * 60 * 1000);
+      isRunning = dbRunning || dbWaitingUser || (!turnEnded && recentAgeMs < 10 * 60 * 1000);
 
       const tel = extractLiveTranscriptTelemetry(parsed, {
         convId,
@@ -2647,6 +3530,13 @@ export function buildLiveConversationSnapshot(convId) {
       if (isCancelled) {
         isRunning = false;
       }
+      leadNeeds = isCancelled
+        ? { needs_user: false, needs_user_reason: '' }
+        : detectAgentNeedsUser(
+            parsed,
+            dbWaitingUser ? dbStatusRaw : (isRunning ? 'running' : 'paused'),
+            latestActivityFr || latestFocusFr
+          );
 
       // Immediate lookahead: materialize in-flight invoke_subagent calls before GENERIC confirmation arrives
       if (!isCancelled && tel.pendingSubRoles.length > 0 && (isRunning || !turnEnded)) {
@@ -2670,6 +3560,8 @@ export function buildLiveConversationSnapshot(convId) {
             step_count: 1,
             exchange_count: 1,
             is_pending_launch: true,
+            needs_user: false,
+            needs_user_reason: '',
           });
         });
       }
@@ -2741,6 +3633,7 @@ export function buildLiveConversationSnapshot(convId) {
           : 'Task completed and results handed off to Orchestrator.'
       ),
     });
+    const childNeedsUser = !isCancelled && Boolean(childInfo.needsUser);
     subagents.push({
       id: `sub_${childCid.slice(0, 8)}`,
       stage_id: 's2_tournoi',
@@ -2758,6 +3651,8 @@ export function buildLiveConversationSnapshot(convId) {
       summary_fr: missionFr,
       step_count: childInfo.stepCount || Number(row.step_count || 1),
       exchange_count: exchCount,
+      needs_user: childNeedsUser,
+      needs_user_reason: childNeedsUser ? childInfo.needsUserReason : '',
     });
   }
 
@@ -2808,6 +3703,7 @@ export function buildLiveConversationSnapshot(convId) {
           : 'Task completed and results handed off to Orchestrator.'
       ),
     });
+    const childNeedsUser = !isCancelled && Boolean(childInfo.needsUser);
     subagents.push({
       id: `sub_${recCid.slice(0, 8)}`,
       stage_id: 's2_tournoi',
@@ -2827,6 +3723,8 @@ export function buildLiveConversationSnapshot(convId) {
       final_snippet_fr: childInfo.finalSnippetFr || '',
       step_count: childInfo.stepCount || 1,
       exchange_count: exchCount,
+      needs_user: childNeedsUser,
+      needs_user_reason: childNeedsUser ? childInfo.needsUserReason : '',
     });
   }
 
@@ -2838,6 +3736,8 @@ export function buildLiveConversationSnapshot(convId) {
         s.live_action_fr = '';
         if (!s.detail_fr) s.detail_fr = 'Stopped when run was cancelled';
       }
+      s.needs_user = false;
+      s.needs_user_reason = '';
     }
   }
 
@@ -2851,11 +3751,12 @@ export function buildLiveConversationSnapshot(convId) {
     }
   }
 
-  // Never drop active running subagents when trimming history
+  // Never drop active running or needs_user subagents when trimming history
   const runningSubs = subagents.filter((s) => s.status === 'running');
-  const otherSubs = subagents.filter((s) => s.status !== 'running');
-  const keepInactiveCount = Math.max(0, 12 - runningSubs.length);
-  const recentSubs = [...runningSubs, ...otherSubs.slice(-keepInactiveCount)];
+  const activeSubs = subagents.filter((s) => s.status === 'running' || s.needs_user === true);
+  const otherSubs = subagents.filter((s) => s.status !== 'running' && s.needs_user !== true);
+  const keepInactiveCount = Math.max(0, 12 - activeSubs.length);
+  const recentSubs = [...activeSubs, ...otherSubs.slice(-keepInactiveCount)];
 
   const anySubRunning = !isCancelled && runningSubs.length > 0;
   const effectiveRunning = !isCancelled && (isRunning || anySubRunning);
@@ -2885,6 +3786,8 @@ export function buildLiveConversationSnapshot(convId) {
     summary_fr: latestFocusFr || latestActivityFr || 'Orchestrator active in this conversation',
     step_count: stepCount || 1,
     exchange_count: Math.max(1, recentSubs.reduce((acc, s) => acc + (s.exchange_count || 1), 0)),
+    needs_user: Boolean(!isCancelled && leadNeeds.needs_user),
+    needs_user_reason: !isCancelled && leadNeeds.needs_user ? leadNeeds.needs_user_reason : '',
   };
 
   const agents = [leadAgent, ...recentSubs];
@@ -2961,7 +3864,7 @@ export function buildLiveConversationSnapshot(convId) {
         }
       }
       const inferred = inferTaskRoleAndMascot(tTitle, assignedRole);
-      const mKey = String(item?.mascot_key || '').trim() || inferred.key;
+      const mKey = sanitizeMascotKey(item?.mascot_key, inferred.key);
       return {
         id: `step_${idx}`,
         title: tTitle,
@@ -2999,6 +3902,7 @@ export function buildLiveConversationSnapshot(convId) {
   }
   const board_posts = finalizeBoardPosts(liveBoardRaw);
 
+  const needsUserCount = countNeedsUserAgents(agents);
   const subConvIds = [...new Set(recentSubs.map((s) => s.conversation_id).filter(Boolean))];
   const liveEtag = createHash('sha256')
     .update(
@@ -3011,10 +3915,13 @@ export function buildLiveConversationSnapshot(convId) {
         childSig,
         goal_card,
         tasks.map((t) => `${t.title}:${t.status}:${t.mascot_key}`),
-        recentSubs.map((s) => `${s.id}:${s.status}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}`),
+        recentSubs.map(
+          (s) =>
+            `${s.id}:${s.status}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}:${s.needs_user ? 1 : 0}:${s.needs_user_reason || ''}`
+        ),
         boardPostsFingerprint(board_posts),
-        0,
-        0,
+        needsUserCount,
+        needsUserFingerprint(agents),
       ])
     )
     .digest('hex')
@@ -3057,6 +3964,7 @@ export function buildLiveConversationSnapshot(convId) {
     },
     stages: buildStageDefinitions(false),
     agents,
+    needs_user_count: needsUserCount,
     phase_timings: [],
     verdicts: [],
     experiment_log: [],
@@ -3263,6 +4171,7 @@ export function resolveRunsForConversation(rawConvId) {
         active_studios: [],
         active_studio_names: [],
         best_min_score: null,
+        needs_user_count: Number(snap.needs_user_count || 0),
         updated_at: snap.live_bar.started_at,
         mtimeMs: Date.now(),
         has_live_stream: true,
@@ -3292,6 +4201,7 @@ export function resolveRunsForConversation(rawConvId) {
     active_studios: contSnap?.active_studios || runsWithTitle[0].active_studios || [],
     active_studio_names: contSnap?.active_studio_names || runsWithTitle[0].active_studio_names || [],
     best_min_score: contSnap ? contSnap.best_min_score : (runsWithTitle[0].best_min_score ?? null),
+    needs_user_count: Number(contSnap?.needs_user_count || 0),
     updated_at: contSnap?.live_bar?.updated_at || runsWithTitle[0].updated_at,
     mtimeMs: maxMtime,
     has_live_stream: true,
@@ -3739,45 +4649,79 @@ function buildStageDefinitions(isLegacyV4) {
 }
 
 function collectRunArtifacts(runId, state, events, runDirOverride = null) {
+  const resolvedRunDir = runDirOverride || findRunDir(runId);
+  const allowedDirs = resolveRunArtifactAllowedDirs(runId, state, events, resolvedRunDir);
+  if (allowedDirs.length === 0) return [];
+
   const candidates = [];
-  const pushArt = (p, label, source) => {
-    if (!p || typeof p !== 'string') return;
-    const trimmed = p.trim();
-    if (!trimmed) return;
+  const seenRealPaths = new Set();
+
+  const resolveContainedArtifact = (rawPath) => {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes('\0') || isWindowsUncPath(trimmed)) return null;
     const ext = extname(trimmed).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) return;
-    if (!existsSync(trimmed)) return;
-    if (candidates.some((c) => c.path.toLowerCase() === trimmed.toLowerCase())) return;
+    if (!SAFE_ARTIFACT_EXTS.has(ext)) return null;
+
+    const pathsToTry = isAbsolute(trimmed)
+      ? [trimmed]
+      : allowedDirs.map((base) => join(base, trimmed));
+
+    for (const cand of pathsToTry) {
+      if (!existsSync(cand)) continue;
+      if (!allowedDirs.some((baseDir) => isInsideDir(baseDir, cand))) continue;
+      try {
+        const real = realpathSync(cand);
+        const realExt = extname(real).toLowerCase();
+        if (!SAFE_ARTIFACT_EXTS.has(realExt)) continue;
+        if (!statSync(real).isFile()) continue;
+        return { path: cand, real };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  };
+
+  const pushArt = (p, label, source) => {
+    const resolved = resolveContainedArtifact(p);
+    if (!resolved) return;
+    const dedupKey = normalizePathForCompare(resolved.real);
+    if (seenRealPaths.has(dedupKey)) return;
+    seenRealPaths.add(dedupKey);
     candidates.push({
       id: `art_${candidates.length}`,
-      label: stripLongDashes(label || basename(trimmed)),
-      filename: basename(trimmed),
+      label: stripLongDashes(label || basename(resolved.path)),
+      filename: basename(resolved.path),
       source,
-      path: trimmed,
+      path: resolved.path,
     });
   };
 
   for (const p of state?.best_champion?.rendered_artifacts || []) {
-    pushArt(p, basename(p), 'Final Champion');
+    pushArt(p, basename(String(p || '')), 'Final Champion');
   }
   for (const p of state?.champion_v1?.rendered_artifacts || []) {
-    pushArt(p, basename(p), 'Champion v1');
+    pushArt(p, basename(String(p || '')), 'Champion v1');
   }
   for (const ab of state?.best_champion?.ab_variants || state?.champion_v1?.ab_variants || []) {
     if (ab?.artifact_path) pushArt(ab.artifact_path, `Variant ${ab.label || ''}: ${ab.concept || ''}`, 'A/B Compare');
   }
   for (const ev of events) {
     if (ev.type === 'round_judged' && Array.isArray(ev.data?.rendered_artifacts)) {
-      for (const p of ev.data.rendered_artifacts) pushArt(p, `Round ${ev.data.round}: ${basename(p)}`, `Round ${ev.data.round}`);
+      for (const p of ev.data.rendered_artifacts) {
+        pushArt(p, `Round ${ev.data.round}: ${basename(String(p || ''))}`, `Round ${ev.data.round}`);
+      }
     }
     if (ev.type === 'ab_decision' && Array.isArray(ev.data?.variants)) {
-      for (const v of ev.data.variants) pushArt(v.artifact_path, `Variant ${v.label}: ${v.concept}`, 'A/B Compare');
+      for (const v of ev.data.variants) {
+        if (v?.artifact_path) pushArt(v.artifact_path, `Variant ${v.label || ''}: ${v.concept || ''}`, 'A/B Compare');
+      }
     }
   }
 
-  const resolvedRunDir = runDirOverride || findRunDir(runId);
   const abDir = resolvedRunDir ? join(resolvedRunDir, 'visual_ab') : '';
-  if (abDir && existsSync(abDir)) {
+  if (abDir && existsSync(abDir) && isInsideDir(resolvedRunDir, abDir)) {
     try {
       for (const f of readdirSync(abDir)) {
         pushArt(join(abDir, f), f, 'Visual A/B');
@@ -4052,11 +4996,20 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   const cleanedAgents = (snap.agents || [])
     .filter((a) => a && !a.is_planned)
     .map((a) => {
-      if (a.status !== 'running') return a;
+      if (a.status !== 'running') {
+        if (!a.needs_user && a.needs_user_reason === '') return a;
+        return {
+          ...a,
+          needs_user: false,
+          needs_user_reason: '',
+        };
+      }
       return {
         ...a,
         status: 'paused',
         live_action_fr: '',
+        needs_user: false,
+        needs_user_reason: '',
         detail_fr:
           a.detail_fr && !/^(Working|En cours)$/i.test(String(a.detail_fr).trim())
             ? a.detail_fr
@@ -4082,6 +5035,7 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
     hide_overview_score: true,
     goal_card: nextGoalCard,
     agents: cleanedAgents,
+    needs_user_count: 0,
     tasks: cleanedTasks,
     live_bar: {
       ...snap.live_bar,
@@ -4093,7 +5047,7 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   };
 
   nextSnap.etag = createHash('sha256')
-    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}`)
+    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}|0`)
     .digest('hex')
     .slice(0, 20);
   return nextSnap;
@@ -4122,7 +5076,7 @@ function buildRawRunSnapshot(runId) {
 
   const snapKey = `${evK}|${stK}|${parentTk}`;
   const cached = _snapshotCache.get(runId);
-  if (cached && cached.key === snapKey && cached.snap.status !== 'running') {
+  if (cached && cached.key === snapKey && cached.snap.status !== 'running' && !cached.snap.needs_user_count) {
     return cached.snap;
   }
 
@@ -4149,7 +5103,7 @@ function buildRawRunSnapshot(runId) {
         started_at: ev.ts,
         finished_at: null,
         duration_s: null,
-        conversation_id: null,
+        conversation_id: d.conversation_id || null,
         detail_fr: stripLongDashes(d.detail_fr || 'Working'),
         summary_fr: '',
         error: null,
@@ -4157,7 +5111,20 @@ function buildRawRunSnapshot(runId) {
         last_stall_kind: null,
         recovered_from_stall: false,
         stalled: false,
+        needs_user: Boolean(d.needs_user),
+        needs_user_reason: d.needs_user ? formatNeedsUserReason(d.needs_user_reason, 'Needs your input') : '',
       });
+    } else if (ev.type === 'agent_needs_user' && ev.data) {
+      const d = ev.data;
+      const existing = agentsMap.get(d.agent_key);
+      if (existing) {
+        const flag = d.needs_user !== false;
+        existing.needs_user = flag;
+        existing.needs_user_reason = flag
+          ? formatNeedsUserReason(d.needs_user_reason || d.reason, 'Needs your input')
+          : '';
+        agentsMap.set(d.agent_key, existing);
+      }
     } else if (ev.type === 'agent_stalled' && ev.data) {
       const d = ev.data;
       const existing = agentsMap.get(d.agent_key) || {
@@ -4171,7 +5138,7 @@ function buildRawRunSnapshot(runId) {
         started_at: ev.ts,
         finished_at: null,
         duration_s: null,
-        conversation_id: null,
+        conversation_id: d.conversation_id || null,
         detail_fr: '',
         summary_fr: '',
         error: null,
@@ -4237,6 +5204,16 @@ function buildRawRunSnapshot(runId) {
           (d.ok ? 'Completed' : existing.stalled ? 'Stalled and timed out' : 'Isolated error');
       }
       existing.error = d.error ? stripLongDashes(d.error) : null;
+      if (d.ok) {
+        existing.needs_user = false;
+        existing.needs_user_reason = '';
+      } else if (d.needs_user === true) {
+        existing.needs_user = true;
+        existing.needs_user_reason = formatNeedsUserReason(d.needs_user_reason || d.error, 'Needs your intervention');
+      } else {
+        existing.needs_user = false;
+        existing.needs_user_reason = '';
+      }
       agentsMap.set(d.agent_key, existing);
     }
   }
@@ -4413,10 +5390,17 @@ function buildRawRunSnapshot(runId) {
   attachBrainConversationIds(runId, rawTask, rawAgents, latestVerdicts, runDir);
 
   const agents = [];
+  const trNeedsByAgentId = new Map();
   for (const ag of rawAgents) {
     if (ag.conversation_id) {
       const tr = readAgentTranscript(ag.conversation_id, 12);
       ag.step_count = tr.stepCount;
+      if (tr.exists) {
+        trNeedsByAgentId.set(ag.id, {
+          needs_user: Boolean(tr.needs_user),
+          needs_user_reason: tr.needs_user ? formatNeedsUserReason(tr.needs_user_reason, 'Needs your input') : '',
+        });
+      }
       if (tr.currentActivity && ag.status === 'running') {
         ag.live_action_fr = tr.currentActivity.text;
         ag.live_action_icon = tr.currentActivity.icon;
@@ -4433,6 +5417,8 @@ function buildRawRunSnapshot(runId) {
       String(ag.stage_id || '').includes('finale');
     const roundBoost = isJuryOrChamp ? Math.max(0, (experimentLog?.length || 1) - 1) : 0;
     ag.exchange_count = (ag.status === 'done' ? 2 : 1) + roundBoost;
+    ag.needs_user = Boolean(ag.needs_user);
+    ag.needs_user_reason = ag.needs_user ? formatNeedsUserReason(ag.needs_user_reason, 'Needs your input') : '';
     agents.push(ag);
   }
 
@@ -4454,6 +5440,8 @@ function buildRawRunSnapshot(runId) {
       summary_fr: `Mode ${startEv.profile || 'adaptive'} · Safe backup: ${startEv.git_enabled ? 'Git' : 'local'}`,
       step_count: 1,
       exchange_count: 2,
+      needs_user: false,
+      needs_user_reason: '',
     });
   }
 
@@ -4504,6 +5492,39 @@ function buildRawRunSnapshot(runId) {
     recentlyActive = false;
   }
   const status = isCancelled ? 'cancelled' : isDone ? 'done' : runningAgents.length > 0 || recentlyActive ? 'running' : 'paused';
+
+  for (const ag of agents) {
+    if (isCancelled || (isDone && !isFailed) || ag.status === 'done' || ag.status === 'pending') {
+      ag.needs_user = false;
+      ag.needs_user_reason = '';
+      continue;
+    }
+    if (ag.needs_user === true) {
+      ag.needs_user_reason = formatNeedsUserReason(ag.needs_user_reason, 'Needs your input');
+      continue;
+    }
+    const trNeeds = trNeedsByAgentId.get(ag.id);
+    if (trNeeds) {
+      if (trNeeds.needs_user) {
+        ag.needs_user = true;
+        ag.needs_user_reason = trNeeds.needs_user_reason;
+        continue;
+      }
+      if (ag.status === 'error') {
+        const errNu = detectAgentNeedsUser([], ag.status, ag.error || ag.detail_fr || '');
+        ag.needs_user = errNu.needs_user;
+        ag.needs_user_reason = errNu.needs_user_reason;
+      } else {
+        ag.needs_user = false;
+        ag.needs_user_reason = '';
+      }
+      continue;
+    }
+    const nu = detectAgentNeedsUser([], ag.status, ag.error || ag.live_action_fr || ag.detail_fr || '');
+    ag.needs_user = nu.needs_user;
+    ag.needs_user_reason = nu.needs_user_reason;
+  }
+  const needsUserCount = countNeedsUserAgents(agents);
 
   // Progressive Swarm-style roster: ONLY real started/completed agents enter snap.agents
   // (upcoming steps live cleanly in GOAL tasks; zero ghost Track 1..N placeholders).
@@ -4649,6 +5670,7 @@ function buildRawRunSnapshot(runId) {
     },
     stages,
     agents,
+    needs_user_count: needsUserCount,
     phase_timings,
     verdicts: latestVerdicts,
     live_partial_verdicts: livePartialVerdicts,
@@ -4678,8 +5700,9 @@ function buildRawRunSnapshot(runId) {
         goal_card.is_pending ? 1 : 0,
         agents.map(
           (a) =>
-            `${a.id}:${a.status}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.stalled ? 1 : 0}`
+            `${a.id}:${a.status}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.stalled ? 1 : 0}:${a.needs_user ? 1 : 0}:${a.needs_user_reason || ''}`
         ),
+        needsUserCount,
         phase_timings.map((p) => `${p.id}:${p.duration_s}`),
         latestVerdicts.map((v) => `${v.judge}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}`),
         livePartialVerdicts.map((v) => `${v.judge}:${v.score}`),
@@ -4704,6 +5727,8 @@ function mergeContinuousAgents(olderSnaps, latestSnap) {
     stalled_count: Number(ag.stalled_count || 0),
     recovered_from_stall: Boolean(ag.recovered_from_stall),
     stalled: Boolean(ag.stalled),
+    needs_user: Boolean(ag.needs_user),
+    needs_user_reason: ag.needs_user ? formatNeedsUserReason(ag.needs_user_reason, 'Needs your input') : '',
     source_run_id: latestSnap.run_id,
     original_agent_id: ag.id,
   }));
@@ -4739,6 +5764,8 @@ function mergeContinuousAgents(olderSnaps, latestSnap) {
         stalled_count: Number(ag.stalled_count || 0),
         recovered_from_stall: Boolean(ag.recovered_from_stall),
         stalled: Boolean(ag.stalled),
+        needs_user: false,
+        needs_user_reason: '',
       });
     }
   }
@@ -4890,6 +5917,7 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
   );
   const hideOverviewScore = !currentRunJuryDone;
 
+  const combinedNeedsUserCount = countNeedsUserAgents(mergedAgents);
   const combined = {
     ...latestSnap,
     run_id: `chat_${rootConvId}`,
@@ -4902,6 +5930,7 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
     is_solo_turn: false,
     status: nextStatus,
     agents: mergedAgents,
+    needs_user_count: combinedNeedsUserCount,
     phase_timings: displayedPhaseTimings,
     board_posts: mergedBoardPosts,
     experiment_log,
@@ -4930,6 +5959,8 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
         rootConvId,
         rawSnaps.map((s) => `${s.run_id}:${s.etag}`),
         mergedAgents.length,
+        combinedNeedsUserCount,
+        needsUserFingerprint(mergedAgents),
         experiment_log.length,
         currentRunRounds,
         juryPendingNewRun ? 1 : 0,
@@ -4966,8 +5997,16 @@ function readLatestUserTurn(parentCid) {
   if (!parentCid || !isValidConvId(parentCid)) return null;
   const trPath = join(BRAIN_DIR, parentCid, '.system_generated', 'logs', 'transcript.jsonl');
   if (!isInsideDir(BRAIN_DIR, trPath)) return null;
+  const tk = statKey(trPath);
+  if (!tk) return null;
+  const hit = _latestUserTurnCache.get(parentCid);
+  if (hit && hit.k === tk) return hit.val;
+
   const tail = readTailBytes(trPath, 220000);
-  if (!tail) return null;
+  if (!tail) {
+    _latestUserTurnCache.set(parentCid, { k: tk, val: null });
+    return null;
+  }
   const lines = tail.split(/\r?\n/);
   let latestUserText = '';
   let latestUserMs = 0;
@@ -4989,8 +6028,9 @@ function readLatestUserTurn(parentCid) {
       latestUserText = txt;
     }
   }
-  if (!sawUser || !latestUserText) return null;
-  return { text: latestUserText, tsMs: latestUserMs };
+  const val = !sawUser || !latestUserText ? null : Object.freeze({ text: latestUserText, tsMs: latestUserMs });
+  _latestUserTurnCache.set(parentCid, { k: tk, val });
+  return val;
 }
 
 function hasNewUserTurnAfter(parentCid, afterMs) {
@@ -5055,9 +6095,10 @@ function overlayLiveParentChat(baseSnap) {
   const baseUpdatedMs = Date.parse(baseSnap.live_bar?.updated_at || '') || 0;
   const parentUpdatedMs = Date.parse(parentLive.live_bar?.updated_at || '') || 0;
   const parentActive = parentLive.status === 'running';
+  const parentNeedsUser = Number(parentLive.needs_user_count || 0) > 0;
   const parentHasNewUserTurn =
     hasParentTranscript && baseSnap.status !== 'running' && hasNewUserTurnAfter(parentCid, baseUpdatedMs);
-  if (!parentActive && !parentHasNewUserTurn && (!hasParentTranscript || parentUpdatedMs <= baseUpdatedMs + 2000)) return baseSnap;
+  if (!parentActive && !parentNeedsUser && !parentHasNewUserTurn && (!hasParentTranscript || parentUpdatedMs <= baseUpdatedMs + 2000)) return baseSnap;
 
   // Treat ANY new user turn or new /foxswarm launch after baseSnap finished as a new request epoch:
   // clear top current-run Jury state, archive baseSnap's judged result into previous_jury_runs,
@@ -5080,7 +6121,7 @@ function overlayLiveParentChat(baseSnap) {
 
   for (const a of parentLive.agents || []) {
     if (!a || a.id === 'live_lead') continue;
-    if (a.status === 'running') {
+    if (a.status === 'running' || a.needs_user === true) {
       newFollowUpSubs.push(a);
       continue;
     }
@@ -5110,7 +6151,16 @@ function overlayLiveParentChat(baseSnap) {
     : newFollowUpSubs.length > 0
       ? { source_run_id: '__live_followup__', is_solo_turn: false, is_historical: false }
       : { source_run_id: baseRunId, is_solo_turn: false, is_historical: false };
-  const taggedLead = parentLead ? { ...parentLead, ...leadEpochTag } : null;
+  const taggedLead = parentLead
+    ? {
+        ...parentLead,
+        ...leadEpochTag,
+        needs_user: Boolean(parentLead.needs_user),
+        needs_user_reason: parentLead.needs_user
+          ? formatNeedsUserReason(parentLead.needs_user_reason, 'Needs your input')
+          : '',
+      }
+    : null;
 
   const usedPromotedIds = new Set(taggedLead ? [taggedLead.id] : []);
   const taggedFollowUpSubs = newFollowUpSubs.map((a) => {
@@ -5138,6 +6188,8 @@ function overlayLiveParentChat(baseSnap) {
       source_run_id: '__live_followup__',
       is_solo_turn: false,
       is_historical: false,
+      needs_user: Boolean(a.needs_user),
+      needs_user_reason: a.needs_user ? formatNeedsUserReason(a.needs_user_reason, 'Needs your input') : '',
       ...(baseMatch?.original_agent_id ? { original_agent_id: baseMatch.original_agent_id } : {}),
     };
   });
@@ -5148,6 +6200,8 @@ function overlayLiveParentChat(baseSnap) {
     is_solo_turn: false,
     is_historical: true,
     status: a.status === 'running' ? 'done' : a.status,
+    needs_user: false,
+    needs_user_reason: '',
   }));
 
   const baseAgentsNormalized =
@@ -5167,14 +6221,22 @@ function overlayLiveParentChat(baseSnap) {
                 is_historical: true,
                 raw_stage: a.raw_stage === 'coordinator' ? 'historical_coordinator' : a.raw_stage,
                 status: a.status === 'running' ? 'done' : a.status,
+                needs_user: false,
+                needs_user_reason: '',
               };
             }
             const demoteCoord = a.raw_stage === 'coordinator' && a.id !== 'live_lead';
-            if (!demoteCoord && a.source_run_id) return a;
+            const normNeeds = Boolean(a.needs_user);
+            const normReason = normNeeds ? formatNeedsUserReason(a.needs_user_reason, 'Needs your input') : '';
+            if (!demoteCoord && a.source_run_id && a.needs_user === normNeeds && a.needs_user_reason === normReason) {
+              return a;
+            }
             return {
               ...a,
               ...(runTag ? { source_run_id: runTag } : {}),
               ...(demoteCoord ? { raw_stage: 'historical_coordinator' } : {}),
+              needs_user: normNeeds,
+              needs_user_reason: normReason,
             };
           })
       : baseSnap.agents || [];
@@ -5244,6 +6306,7 @@ function overlayLiveParentChat(baseSnap) {
   );
   const hideOverviewScore = !currentRunJuryDone;
 
+  const mergedNeedsUserCount = countNeedsUserAgents(mergedAgents);
   const merged = {
     ...baseSnap,
     status: nextStatus,
@@ -5270,6 +6333,7 @@ function overlayLiveParentChat(baseSnap) {
     tasks: parentActive || isNewRequestEpoch ? parentLive.tasks || [] : baseSnap.tasks,
     board_posts: mergedBoardPosts,
     agents: mergedAgents,
+    needs_user_count: mergedNeedsUserCount,
     live_bar: {
       ...baseSnap.live_bar,
       headline_fr: nextHeadline,
@@ -5281,11 +6345,11 @@ function overlayLiveParentChat(baseSnap) {
     },
   };
   const promotedSig = taggedFollowUpSubs
-    .map((a) => `${a.id}:${a.status}:${a.is_historical ? 1 : 0}`)
+    .map((a) => `${a.id}:${a.status}:${a.is_historical ? 1 : 0}:${a.needs_user ? 1 : 0}`)
     .join(',');
   merged.etag = createHash('sha256')
     .update(
-      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${boardPostsFingerprint(mergedBoardPosts)}`
+      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${mergedNeedsUserCount}|${needsUserFingerprint(mergedAgents)}|${boardPostsFingerprint(mergedBoardPosts)}`
     )
     .digest('hex')
     .slice(0, 20);
@@ -5319,9 +6383,17 @@ export function getAgentChat(runId, agentId = '', convId = '') {
     return { exists: false, events: [], finalAnswer: '' };
   }
 
-  // Fallback for legacy v4 runs or Stage 0 deterministic probes: extract real recorded state!
+  // Fallback for live single-run snapshots when convId was omitted
   if (!isValidRunId(runId)) {
     return { exists: false, events: [], finalAnswer: '' };
+  }
+  if (agentId) {
+    const snap = getRunSnapshot(runId);
+    const ag = (snap?.agents || []).find((a) => a.id === agentId);
+    if (ag?.conversation_id && isValidConvId(ag.conversation_id)) {
+      const tr = readAgentTranscript(ag.conversation_id, 80);
+      if (tr.exists) return tr;
+    }
   }
   const runDir = findRunDir(runId);
   const state = runDir ? readArenaStateFile(runDir) : null;
@@ -5731,6 +6803,8 @@ export function buildDemoRunSnapshot(stepOverride = null) {
   for (const ag of agents) {
     const isJuryOrSynth = ag.stage_id === 's4_jury_vision' || ag.stage_id === 's3_fusion_ab';
     ag.exchange_count = (ag.status === 'done' ? 2 : 1) + (isJuryOrSynth && demoExpLog.length >= 2 ? 1 : 0);
+    ag.needs_user = false;
+    ag.needs_user_reason = '';
   }
   const demoRawTask =
     '[LIVE DEMO] FoxSwarm live monitor with real-time progress, visual A/B comparison, and silent QA';
@@ -5921,6 +6995,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
     },
     stages,
     agents,
+    needs_user_count: 0,
     phase_timings: computePhaseTimings(agents),
     verdicts: phaseIdx === 4 ? verdictsR2 : verdictsR1,
     experiment_log: demoExpLog,
@@ -5993,26 +7068,93 @@ export function getDemoAgentChat(agentId) {
   };
 }
 
-export function readSafeArtifact(runId, artifactId) {
+function resolveAllowedArtifactDirsForSnapshot(runId, snap) {
+  const dirs = [];
+  const seen = new Set();
+  const addDirsForRun = (rid) => {
+    for (const d of resolveRunArtifactAllowedDirs(rid)) {
+      const k = normalizePathForCompare(d);
+      if (!seen.has(k)) {
+        seen.add(k);
+        dirs.push(d);
+      }
+    }
+  };
+
+  if (isValidRunId(runId) && findRunDir(runId)) {
+    addDirsForRun(runId);
+    return dirs;
+  }
+
+  if (typeof runId === 'string' && runId.startsWith('chat_')) {
+    const orderKeys = snap?.run_order_map && typeof snap.run_order_map === 'object'
+      ? Object.keys(snap.run_order_map)
+      : [];
+    for (const rid of orderKeys) {
+      if (isValidRunId(rid)) addDirsForRun(rid);
+    }
+    if (snap?.latest_run_id && isValidRunId(snap.latest_run_id)) {
+      addDirsForRun(snap.latest_run_id);
+    }
+  }
+
+  return dirs;
+}
+
+export function readSafeArtifact(runId, artifactId, opts = {}) {
   const snap = getRunSnapshot(runId);
   if (!snap) return null;
   const art = (snap.artifacts || []).find((a) => a.id === artifactId);
-  if (!art || !art.path || !existsSync(art.path)) return null;
+  if (!art || !art.path || typeof art.path !== 'string' || art.path.includes('\0') || isWindowsUncPath(art.path)) {
+    return null;
+  }
+  if (!existsSync(art.path)) return null;
+
   const ext = extname(art.path).toLowerCase();
-  if (!IMAGE_EXTS.has(ext)) return null;
+  if (!SAFE_ARTIFACT_EXTS.has(ext)) return null;
+
+  const allowedDirs = resolveAllowedArtifactDirsForSnapshot(runId, snap);
+  if (allowedDirs.length === 0) return null;
+  if (!allowedDirs.some((baseDir) => isInsideDir(baseDir, art.path))) return null;
+
+  const rawCap = Number(opts?.maxBytes);
+  const maxBytes =
+    Number.isFinite(rawCap) && rawCap > 0
+      ? Math.min(Math.floor(rawCap), MAX_SAFE_ARTIFACT_BYTES)
+      : MAX_SAFE_ARTIFACT_BYTES;
+  const includeDataUri = opts?.includeDataUri !== false;
+  const returnTooLarge = opts?.returnTooLarge === true;
+
   try {
-    const st = statSync(art.path);
-    if (st.size > 8 * 1024 * 1024) return null;
-    const buf = readFileSync(art.path);
-    const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
-    return {
+    const realTarget = realpathSync(art.path);
+    const realExt = extname(realTarget).toLowerCase();
+    if (!SAFE_ARTIFACT_EXTS.has(realExt)) return null;
+    const st = statSync(realTarget);
+    if (!st.isFile()) return null;
+    if (st.size > maxBytes) {
+      return returnTooLarge
+        ? { error: 'artifact_too_large', id: art.id, filename: art.filename, size: st.size, maxBytes }
+        : null;
+    }
+    const buf = readFileSync(realTarget);
+    if (buf.length > maxBytes) {
+      return returnTooLarge
+        ? { error: 'artifact_too_large', id: art.id, filename: art.filename, size: buf.length, maxBytes }
+        : null;
+    }
+    const mime = MIME_BY_EXT[realExt];
+    if (!mime) return null;
+    const result = {
       id: art.id,
       label: art.label,
       filename: art.filename,
       mime,
       buffer: buf,
-      dataUri: `data:${mime};base64,${buf.toString('base64')}`,
     };
+    if (includeDataUri) {
+      result.dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+    }
+    return result;
   } catch {
     return null;
   }

@@ -27,6 +27,18 @@
   let _themeCtx = null;
   let _themeBooted = false;
   let _applyingThemeClass = false;
+  let _lastProbeColor = '';
+
+  function externalRootClassKey() {
+    const cls = document.documentElement.getAttribute('class') || '';
+    return cls
+      .split(/\s+/)
+      .filter((c) => c && c !== 'is-kbd-nav' && c !== 'theme-switching')
+      .sort()
+      .join(' ');
+  }
+
+  let _lastExternalRootClasses = externalRootClassKey();
 
   function rgbFromCssColor(c) {
     if (!c || typeof c !== 'string') return null;
@@ -94,6 +106,11 @@
     document.documentElement.appendChild(probe);
     const c = getComputedStyle(probe).color;
     probe.remove();
+    const curTheme = document.documentElement.getAttribute('data-theme');
+    if (c && c === _lastProbeColor && (curTheme === 'light' || curTheme === 'dark')) {
+      return;
+    }
+    _lastProbeColor = c || '';
     const rgb = rgbFromCssColor(c);
     if (!rgb) return;
     const lum =
@@ -105,7 +122,25 @@
   syncHostTheme();
   _themeBooted = true;
   window.__ARENA_SYNC_THEME__ = syncHostTheme;
-  new MutationObserver(syncHostTheme).observe(document.documentElement, {
+  const themeObserver = new MutationObserver((mutations) => {
+    let shouldSync = false;
+    for (const m of mutations) {
+      if (m.attributeName === 'style') {
+        shouldSync = true;
+        break;
+      }
+      if (m.attributeName === 'class') {
+        const nextClasses = externalRootClassKey();
+        if (nextClasses !== _lastExternalRootClasses) {
+          _lastExternalRootClasses = nextClasses;
+          shouldSync = true;
+          break;
+        }
+      }
+    }
+    if (shouldSync) syncHostTheme();
+  });
+  themeObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style', 'class'],
   });
@@ -131,35 +166,74 @@
     return inSidecarHost || Boolean(cid);
   }
 
+  const VALID_MASCOT_KEYS = new Set([
+    'directeur',
+    'studios',
+    'ancrage',
+    'codeur',
+    'designer',
+    'visuel_ab',
+    'fusionneur',
+    'juge_tech',
+    'juge_mondial',
+    'juge_design',
+    'avocat_diable',
+    'repos',
+  ]);
+
+  function safeMascotKey(key) {
+    const raw = typeof key === 'string' ? key.trim() : '';
+    return VALID_MASCOT_KEYS.has(raw) ? raw : 'directeur';
+  }
+
   function mascotSrc(key, sleeping = false) {
-    const k = sleeping && key !== 'repos' ? `${key}_sleep` : key;
-    if (window.ARENA_MASCOTS && window.ARENA_MASCOTS[k]) {
+    const safeKey = safeMascotKey(key);
+    const k = sleeping && safeKey !== 'repos' ? `${safeKey}_sleep` : safeKey;
+    if (
+      window.ARENA_MASCOTS &&
+      Object.prototype.hasOwnProperty.call(window.ARENA_MASCOTS, k) &&
+      window.ARENA_MASCOTS[k]
+    ) {
       return window.ARENA_MASCOTS[k];
     }
-    if (window.ARENA_MASCOTS && window.ARENA_MASCOTS[key]) {
-      return window.ARENA_MASCOTS[key];
+    if (
+      window.ARENA_MASCOTS &&
+      Object.prototype.hasOwnProperty.call(window.ARENA_MASCOTS, safeKey) &&
+      window.ARENA_MASCOTS[safeKey]
+    ) {
+      return window.ARENA_MASCOTS[safeKey];
     }
-    const ver = window.__ARENA_ASSET_VER__ ? `?v=${window.__ARENA_ASSET_VER__}` : '';
+    const ver = window.__ARENA_ASSET_VER__
+      ? `?v=${encodeURIComponent(String(window.__ARENA_ASSET_VER__))}`
+      : '';
     return `/mascots/px_${k}.webp${ver}`;
   }
 
   function mascotVideoSrc(key, sleeping = false) {
-    if (sleeping || !key || key === 'repos') return '';
-    if (window.ARENA_MASCOT_VIDEOS && window.ARENA_MASCOT_VIDEOS[key]) {
-      return window.ARENA_MASCOT_VIDEOS[key];
+    if (sleeping || !key) return '';
+    const raw = typeof key === 'string' ? key.trim() : '';
+    if (!VALID_MASCOT_KEYS.has(raw) || raw === 'repos') return '';
+    if (
+      window.ARENA_MASCOT_VIDEOS &&
+      Object.prototype.hasOwnProperty.call(window.ARENA_MASCOT_VIDEOS, raw) &&
+      window.ARENA_MASCOT_VIDEOS[raw]
+    ) {
+      return window.ARENA_MASCOT_VIDEOS[raw];
     }
-    if (Array.isArray(window.__ARENA_VIDEO_MASCOTS__) && window.__ARENA_VIDEO_MASCOTS__.includes(key)) {
-      const ver = window.__ARENA_ASSET_VER__ ? `?v=${window.__ARENA_ASSET_VER__}` : '';
-      return `/mascots/px_${key}.webm${ver}`;
+    if (Array.isArray(window.__ARENA_VIDEO_MASCOTS__) && window.__ARENA_VIDEO_MASCOTS__.includes(raw)) {
+      const ver = window.__ARENA_ASSET_VER__
+        ? `?v=${encodeURIComponent(String(window.__ARENA_ASSET_VER__))}`
+        : '';
+      return `/mascots/px_${raw}.webm${ver}`;
     }
     return '';
   }
 
   function mascotMediaHtml(m, alt) {
     if (m && m.videoSrc) {
-      return `<video src="${m.videoSrc}" poster="${m.src}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(alt)}"></video>`;
+      return `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(alt)}"></video>`;
     }
-    return `<img src="${m.src}" alt="${esc(alt)}">`;
+    return `<img src="${esc(m?.src || '')}" alt="${esc(alt)}">`;
   }
 
   if (!window.ArenaBridge) {
@@ -237,6 +311,12 @@
       getMode() {
         return 'http';
       },
+      getHostCapabilities() {
+        return null;
+      },
+      canCallServerTools() {
+        return false;
+      },
     };
   }
 
@@ -280,6 +360,10 @@
     showSubagents: Boolean(initialLocalPrefs?.showSubagents),
     hideInactive: Boolean(initialLocalPrefs?.hideInactive),
     graphView: initialLocalPrefs?.graphView === 'network' ? 'network' : 'steps',
+    notifyEnabled:
+      initialLocalPrefs && typeof initialLocalPrefs.notifyEnabled === 'boolean'
+        ? initialLocalPrefs.notifyEnabled
+        : true,
     prefsUpdatedAt: Number(initialLocalPrefs?.updatedAt || 0),
     tasksOpen: null, // null = smart default (open when <= 5 tasks, compact collapsed bar when > 5)
     snap: null,
@@ -316,7 +400,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatClockHHMM(isoOrMs) {
@@ -436,7 +521,7 @@
   function mascotForAgent(ag, sleeping = false) {
     const role = String(ag?.role || '').toLowerCase();
     const aid = String(ag?.id || '').toLowerCase();
-    const isSleep = Boolean(sleeping || ag?.status === 'pending');
+    const isSleep = Boolean((sleeping || ag?.status === 'pending') && !ag?.needs_user);
     const tile = (activeTile) => (isSleep ? 'var(--ar-tile-sleep)' : activeTile);
 
     if (aid === 'user_steering' || role === 'user') {
@@ -585,20 +670,46 @@
     );
   }
 
+  function isAgentNeedsUser(ag, snap) {
+    if (!ag || typeof ag !== 'object') return false;
+    if (snap?.status === 'cancelled') return false;
+    return Boolean(ag.needs_user);
+  }
+
+  function getNeedsUserCount(snap) {
+    if (!snap || typeof snap !== 'object' || snap.status === 'cancelled') return 0;
+    const agents = Array.isArray(snap.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
+    const counted = agents.filter((a) => Boolean(a.needs_user)).length;
+    const reported = Number(snap.needs_user_count || 0);
+    return Math.max(counted, Number.isFinite(reported) && reported > 0 ? Math.floor(reported) : 0);
+  }
+
+  function sortNeedsUserFirst(list, snap) {
+    if (!Array.isArray(list) || list.length <= 1) return Array.isArray(list) ? list : [];
+    const needs = [];
+    const rest = [];
+    for (const ag of list) {
+      if (isAgentNeedsUser(ag, snap)) needs.push(ag);
+      else rest.push(ag);
+    }
+    return needs.length > 0 ? needs.concat(rest) : list;
+  }
+
   function isAgentActivelyRunning(ag, snap) {
     if (!ag) return false;
     if (snap?.status === 'cancelled') return false;
     return ag.status === 'running';
   }
 
-  // An agent is awake ONLY while actively running; finished, paused, cancelled, or waiting agents sleep cozily!
+  // An agent is awake ONLY while actively running or waiting on user input; finished, paused, cancelled, or waiting agents sleep cozily!
   function isAgentSleeping(ag, snap) {
+    if (snap?.status !== 'cancelled' && Boolean(ag?.needs_user)) return false;
     return !isAgentActivelyRunning(ag, snap);
   }
 
   function classifyMemberStatus(ag, snap) {
     if (!ag || typeof ag !== 'object') return 'pending';
-    if (isAgentActivelyRunning(ag, snap)) return 'active';
+    if (isAgentActivelyRunning(ag, snap) || (snap?.status !== 'cancelled' && Boolean(ag.needs_user))) return 'active';
     if (Boolean(ag.is_historical)) return 'inactive';
     if (ag.status !== 'pending') return 'done';
     return 'pending';
@@ -731,6 +842,10 @@
   }
 
   function explainAgentMessage(ag, snap) {
+    if (isAgentNeedsUser(ag, snap)) {
+      const reason = stripLongDashes(String(ag.needs_user_reason || '').trim());
+      if (reason) return reason.length > 210 ? reason.slice(0, 209) + '…' : reason;
+    }
     if (isJudgeAgent(ag)) {
       const matched = matchVerdictForJudgeAgent(ag, snap);
       if (matched) return plainVerdictSummary(matched, snap?.target_score || 93);
@@ -826,21 +941,23 @@
     if (!container || !state.snap) return;
     const mission = describeAgentRoleSimple(ag, state.snap);
     const memberStatus = classifyMemberStatus(ag, state.snap);
-    const statusLabel = memberStatus === 'active'
-      ? 'Live now'
-      : ag.status === 'error'
-        ? ag.stalled
-          ? 'Stalled'
-          : 'Isolated error'
-        : state.snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
-          ? 'Cancelled'
-          : memberStatus === 'inactive'
-            ? 'Inactive'
-            : ag.status === 'paused'
-              ? 'Idle'
-              : ag.recovered_from_stall && ag.status === 'done'
-                ? 'Done · Recovered'
-                : 'Done';
+    const statusLabel = isAgentNeedsUser(ag, state.snap)
+      ? 'Needs you'
+      : memberStatus === 'active'
+        ? 'Live now'
+        : ag.status === 'error'
+          ? ag.stalled
+            ? 'Stalled'
+            : 'Isolated error'
+          : state.snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
+            ? 'Cancelled'
+            : memberStatus === 'inactive'
+              ? 'Inactive'
+              : ag.status === 'paused'
+                ? 'Idle'
+                : ag.recovered_from_stall && ag.status === 'done'
+                  ? 'Done · Recovered'
+                  : 'Done';
     const clkPart = agentClock(ag) ? ` · ${agentClock(ag)}` : '';
     const durPart = ag.duration_s ? ` · ${Math.round(ag.duration_s)}s` : '';
     const hasNative = Boolean(ag.conversation_id && window.ArenaBridge.canOpenNativeConversation());
@@ -945,11 +1062,17 @@
       state.graphView = nextView;
       if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
     }
+    if (typeof prefs.notifyEnabled === 'boolean' && state.notifyEnabled !== prefs.notifyEnabled) {
+      state.notifyEnabled = prefs.notifyEnabled;
+      syncNotifyToggleButton();
+      if (!state.notifyEnabled) bgNotifier.clearTitle();
+    }
 
     writeLocalPrefs({
       showSubagents: state.showSubagents,
       hideInactive: state.hideInactive,
       graphView: state.graphView,
+      notifyEnabled: state.notifyEnabled,
       updatedAt: state.prefsUpdatedAt,
     });
 
@@ -971,10 +1094,16 @@
       state.graphView = patch.graphView;
       if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
     }
+    if (typeof patch.notifyEnabled === 'boolean') {
+      state.notifyEnabled = patch.notifyEnabled;
+      syncNotifyToggleButton();
+      if (!state.notifyEnabled) bgNotifier.clearTitle();
+    }
     writeLocalPrefs({
       showSubagents: state.showSubagents,
       hideInactive: state.hideInactive,
       graphView: state.graphView,
+      notifyEnabled: state.notifyEnabled,
       updatedAt: now,
     });
     if (typeof window.ArenaBridge?.setPrefs === 'function') {
@@ -984,7 +1113,7 @@
         .then((saved) => {
           if (state.prefsUpdatedAt === reqTs && saved && Number(saved.updatedAt || 0) > state.prefsUpdatedAt) {
             state.prefsUpdatedAt = Number(saved.updatedAt);
-            writeLocalPrefs(saved);
+            writeLocalPrefs({ ...saved, notifyEnabled: state.notifyEnabled });
           }
         })
         .catch(() => {});
@@ -1131,6 +1260,7 @@
     state.focusViaPointer = false;
     setFocusIslandExpanded(false, { instantTitle: true });
     focusScheduler.reset();
+    bgNotifier.reset();
     state.comparePct = 50;
     state.lastAnimatedScore = null;
     state.chatCache.clear();
@@ -1211,11 +1341,22 @@
     };
 
     const allAgents = Array.isArray(snap?.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
+    const needsUserAgents = snap?.status === 'cancelled' ? [] : allAgents.filter((a) => Boolean(a.needs_user));
     const runningAgents = snap?.status === 'cancelled' ? [] : allAgents.filter((a) => a.status === 'running');
     const runningSubs = runningAgents.filter((a) => a.id !== 'live_lead' && a.raw_stage !== 'coordinator');
 
     let activeAg = null;
-    if (runningSubs.length > 0) {
+    if (needsUserAgents.length > 0) {
+      const allTimed = needsUserAgents.every((a) => a.updated_at && Number.isFinite(Date.parse(a.updated_at)));
+      if (allTimed && needsUserAgents.length > 1) {
+        activeAg = needsUserAgents.reduce((best, cur) =>
+          Date.parse(cur.updated_at) >= Date.parse(best.updated_at) ? cur : best
+        );
+      } else {
+        const needsSubs = needsUserAgents.filter((a) => a.id !== 'live_lead' && a.raw_stage !== 'coordinator');
+        activeAg = needsSubs[0] || needsUserAgents[0];
+      }
+    } else if (runningSubs.length > 0) {
       const allTimed = runningSubs.every((a) => a.updated_at && Number.isFinite(Date.parse(a.updated_at)));
       if (allTimed && runningSubs.length > 1) {
         activeAg = runningSubs.reduce((best, cur) =>
@@ -1228,8 +1369,23 @@
       activeAg = runningAgents[runningAgents.length - 1] || allAgents[0] || null;
     }
 
+    const reportedNeeds = Number(snap?.needs_user_count || 0);
+    const needsUserCount =
+      snap?.status === 'cancelled'
+        ? 0
+        : Math.max(
+            needsUserAgents.length,
+            Number.isFinite(reportedNeeds) && reportedNeeds > 0 ? Math.floor(reportedNeeds) : 0
+          );
+    const needsUser = Boolean(snap?.status !== 'cancelled' && activeAg && activeAg.needs_user);
+    const needsUserReason = needsUser ? cleanCopy(activeAg?.needs_user_reason, 72) : '';
+
     const reportedActive = Number(snap?.live_bar?.active_agents_count || 0);
-    const isLive = Boolean(snap && snap.status !== 'cancelled' && (snap.status === 'running' || runningAgents.length > 0));
+    const isLive = Boolean(
+      snap &&
+        snap.status !== 'cancelled' &&
+        (needsUserCount > 0 || snap.status === 'running' || runningAgents.length > 0)
+    );
     const activeCount =
       snap?.status === 'cancelled'
         ? 0
@@ -1275,6 +1431,8 @@
     let stageLabel = 'Idle';
     if (snap?.status === 'cancelled') {
       stageLabel = 'Cancelled';
+    } else if (needsUser) {
+      stageLabel = 'Needs you';
     } else if (isLive) {
       if (!activeAg || isCoordinator) {
         stageLabel = 'Live';
@@ -1311,7 +1469,9 @@
     if (stageLabel && stageLabel.toLowerCase() !== roleLabel.toLowerCase()) {
       metaParts.push(stageLabel);
     }
-    if (isLive && activeCount > 0) {
+    if (needsUser && needsUserCount > 1) {
+      metaParts.push(`${needsUserCount} waiting`);
+    } else if (isLive && activeCount > 0) {
       metaParts.push(`${activeCount} active`);
     }
     const meta = metaParts.join(' · ');
@@ -1335,6 +1495,8 @@
     let title = '';
     if (snap?.status === 'cancelled') {
       title = 'Run cancelled';
+    } else if (needsUser && needsUserReason) {
+      title = needsUserReason;
     } else if (rawLiveAct && !isGenericAction(rawLiveAct)) {
       title = rawLiveAct;
     } else if (usableDetail && !isGenericAction(usableDetail)) {
@@ -1347,7 +1509,7 @@
       title = cleanCopy(usableSummary, 88);
     }
     if (!title) {
-      title = headlineFallback || (isLive ? 'Working…' : 'Idle');
+      title = needsUser ? 'Needs your input' : headlineFallback || (isLive ? 'Working…' : 'Idle');
     }
 
     // Rich readable current work detail (#focusDetail) distinct from title whenever possible
@@ -1361,9 +1523,11 @@
       activeAg && typeof describeAgentRoleSimple === 'function' ? cleanCopy(describeAgentRoleSimple(activeAg, snap), 180) : '';
 
     const detailCandidates = [
+      needsUser && needsUserReason ? needsUserReason : '',
       usableDetail && !isGenericAction(usableDetail) ? usableDetail : '',
       usableSummary && !isGenericAction(usableSummary) ? usableSummary : '',
       rawLiveAct && !isGenericAction(rawLiveAct) ? rawLiveAct : '',
+      needsUser ? 'Open chat to review and respond.' : '',
       taskCopy,
       goalSub,
       headlineFallback,
@@ -1379,7 +1543,9 @@
       }
     }
     if (!detail) {
-      detail = usableDetail || usableSummary || rawLiveAct || headlineFallback || (isLive ? 'Executing assigned work.' : 'Idle');
+      detail = needsUser
+        ? 'Open chat to review and respond.'
+        : usableDetail || usableSummary || rawLiveAct || headlineFallback || (isLive ? 'Executing assigned work.' : 'Idle');
     }
 
     const clockSource =
@@ -1394,20 +1560,37 @@
         : '';
     const clock = clockFromTs || clockFromElapsed;
 
-    const compactCountText = activeCount > 1 ? `+${activeCount - 1}` : '';
-    const activeBadgeText = activeCount > 1 ? `· ${activeCount} active` : '';
+    const compactCountText = needsUser
+      ? needsUserCount > 1
+        ? `Needs you · ${needsUserCount}`
+        : 'Needs you'
+      : activeCount > 1
+        ? `+${activeCount - 1}`
+        : '';
+    const activeBadgeText = needsUser
+      ? needsUserCount > 1
+        ? `· ${needsUserCount} need you`
+        : '· Needs you'
+      : activeCount > 1
+        ? `· ${activeCount} active`
+        : '';
     const agentId = activeAg ? String(activeAg.id || '') : '';
     const agentKey = activeAg ? String(activeAg.id || activeAg.conversation_id || activeAg.role || '') : '';
     const mediaSig = `${mascot.videoSrc || mascot.src || ''}|${mascot.key || ''}|${mascot.tile || ''}`;
     const ariaLabel = activeAg
-      ? activeAg.conversation_id
-        ? `Open ${roleLabel} chat`
-        : `View ${roleLabel} details`
+      ? needsUser
+        ? `Open ${roleLabel} chat (needs your input)`
+        : activeAg.conversation_id
+          ? `Open ${roleLabel} chat`
+          : `View ${roleLabel} details`
       : 'Open active agent chat';
 
     const actionTitle = title;
     const signature = [
       isLive ? '1' : '0',
+      needsUser ? '1' : '0',
+      String(needsUserCount),
+      needsUserReason,
       agentKey,
       mediaSig,
       compactLabel,
@@ -1419,6 +1602,9 @@
 
     return {
       isLive,
+      needsUser,
+      needsUserCount,
+      needsUserReason,
       agent: activeAg,
       agentId,
       agentKey,
@@ -1941,6 +2127,7 @@
         cancelFocusEnterTimer();
         state.focusPointerInside = false;
         state.focusViaPointer = false;
+        island.classList.remove('is-needs-you');
         setFocusIslandExpanded(false, { instantTitle: true });
         if (document.activeElement === island || (document.activeElement && island.contains(document.activeElement))) {
           island.blur();
@@ -1961,8 +2148,11 @@
     const hasRun = Boolean(state.runId && state.snap);
     if (!hasRun) return;
     $('appShell')?.classList.remove('hidden');
-    const runningAgents = (state.snap.agents || []).filter((a) => a.status === 'running');
-    const isLiveNow = state.snap.status !== 'cancelled' && (state.snap.status === 'running' || runningAgents.length > 0);
+    const runningAgents = (state.snap.agents || []).filter((a) => a && !a.is_planned && a.status === 'running');
+    const needsUserCount = getNeedsUserCount(state.snap);
+    const isLiveNow =
+      state.snap.status !== 'cancelled' &&
+      (needsUserCount > 0 || state.snap.status === 'running' || runningAgents.length > 0);
     setFocusIslandOpen(isLiveNow);
   }
 
@@ -1976,6 +2166,7 @@
     if (islandEl) {
       islandEl.removeAttribute('title');
       islandEl.setAttribute('aria-label', payload.ariaLabel);
+      islandEl.classList.toggle('is-needs-you', Boolean(payload.needsUser));
       if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
       else delete islandEl.dataset.agentId;
     }
@@ -2016,6 +2207,10 @@
     if (clkEl) {
       clkEl.textContent = payload.clock;
     }
+    const cueEl = $('focusNeedsCue');
+    if (cueEl) {
+      cueEl.textContent = payload.needsUser ? 'Open chat >' : '';
+    }
 
     syncVisibleVideos();
   }
@@ -2042,7 +2237,11 @@
       }
     }
 
-    focusScheduler.push(payload);
+    const urgentNeedsTransition = Boolean(
+      payload.needsUser &&
+        (!schedState.committedPayload?.needsUser || schedState.committedPayload?.agentKey !== payload.agentKey)
+    );
+    focusScheduler.push(payload, urgentNeedsTransition ? { force: true } : undefined);
   }
 
   function openFocusIslandAgent() {
@@ -2053,8 +2252,9 @@
       return;
     }
     // Fallback when running outside Sidecar or without a native conversation id: reveal agent drawer cleanly
-    const isRunningNow = isAgentActivelyRunning(ag, state.snap) && !ag.is_historical;
-    if (isRunningNow) {
+    const isVisibleInOverview =
+      isAgentNeedsUser(ag, state.snap) || (isAgentActivelyRunning(ag, state.snap) && !ag.is_historical);
+    if (isVisibleInOverview) {
       if (state.tab !== 'overview') setTab('overview');
     } else {
       if (state.tab !== 'members') setTab('members');
@@ -2073,6 +2273,288 @@
       wrap?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     });
   }
+
+  // -------------------------------------------------------------------------
+  // ZERO-SPAM BACKGROUND NOTIFIER (TITLE BADGE + WEB NOTIFICATION + SOFT CHIME)
+  // -------------------------------------------------------------------------
+  let _sharedAudioCtx = null;
+
+  function playGentleWebAudioChime(kind = 'done') {
+    if (typeof window === 'undefined') return false;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (typeof AudioCtx !== 'function') return false;
+    try {
+      if (!_sharedAudioCtx || _sharedAudioCtx.state === 'closed') {
+        _sharedAudioCtx = new AudioCtx();
+      }
+      const ctx = _sharedAudioCtx;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const notes = kind === 'needs_user' ? [587.33, 783.99] : [523.25, 659.25];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const t0 = now + idx * 0.11;
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t0);
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(0.045, t0 + 0.014);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.24);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.26);
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function createBackgroundNotifier(opts = {}) {
+    const isEnabled = typeof opts.isEnabled === 'function' ? opts.isEnabled : () => true;
+    const isUnfocused =
+      typeof opts.isUnfocused === 'function'
+        ? opts.isUnfocused
+        : () => {
+            if (typeof document === 'undefined') return false;
+            if (document.hidden) return true;
+            if (typeof document.hasFocus === 'function') return !document.hasFocus();
+            return false;
+          };
+    const getTitle =
+      typeof opts.getTitle === 'function'
+        ? opts.getTitle
+        : () => (typeof document !== 'undefined' ? String(document.title || '') : '');
+    const setTitle =
+      typeof opts.setTitle === 'function'
+        ? opts.setTitle
+        : (nextTitle) => {
+            if (typeof document !== 'undefined') document.title = String(nextTitle || '');
+          };
+    const playChimeFn =
+      typeof opts.playChime === 'function'
+        ? opts.playChime
+        : typeof opts.onChime === 'function'
+          ? opts.onChime
+          : playGentleWebAudioChime;
+    const onNotify = typeof opts.onNotify === 'function' ? opts.onNotify : null;
+    const onNotificationClick = typeof opts.onNotificationClick === 'function' ? opts.onNotificationClick : null;
+
+    const getNotificationCtor = () => {
+      if (Object.prototype.hasOwnProperty.call(opts, 'NotificationCtor')) return opts.NotificationCtor;
+      if (Object.prototype.hasOwnProperty.call(opts, 'Notification')) return opts.Notification;
+      return typeof Notification !== 'undefined' ? Notification : null;
+    };
+
+    const normalizeStatus = (s) => String(s || '').trim().toLowerCase();
+    const isCompletedStatus = (snap, st) =>
+      st === 'done' || st === 'approved' || (st !== 'running' && st !== 'cancelled' && Boolean(snap?.approved));
+    const agentNeedKey = (ag) => String(ag?.id || ag?.conversation_id || ag?.role || '').trim();
+    const extractNeedsAgents = (snap) => {
+      if (!snap || typeof snap !== 'object' || normalizeStatus(snap.status) === 'cancelled') return [];
+      const list = Array.isArray(snap.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
+      return list.filter((a) => Boolean(a.needs_user));
+    };
+
+    let hydrated = false;
+    let lastRunId = '';
+    let lastStatus = '';
+    let seenNeedsUserIds = new Set();
+    let originalTitle =
+      typeof opts.baseTitle === 'string' && opts.baseTitle.trim()
+        ? opts.baseTitle.trim()
+        : getTitle().trim() || 'FoxSwarm';
+    let activeBadgeTitle = '';
+    let lastEvent = null;
+
+    const clearTitle = () => {
+      if (!activeBadgeTitle) return false;
+      activeBadgeTitle = '';
+      setTitle(originalTitle);
+      return true;
+    };
+
+    const reset = () => {
+      clearTitle();
+      hydrated = false;
+      lastRunId = '';
+      lastStatus = '';
+      seenNeedsUserIds = new Set();
+      lastEvent = null;
+    };
+
+    const observe = (snap) => {
+      if (!snap || typeof snap !== 'object') return null;
+      const nextRunId = String(snap.run_id || '');
+      const nextStatus = normalizeStatus(snap.status);
+      const currentNeedsAgents = extractNeedsAgents(snap);
+      const currentNeedsIds = new Set(currentNeedsAgents.map(agentNeedKey).filter(Boolean));
+
+      // Suppress initial hydration snapshot and clean run switches (never fire on boot)
+      if (!hydrated || (nextRunId && lastRunId && nextRunId !== lastRunId)) {
+        hydrated = true;
+        lastRunId = nextRunId;
+        lastStatus = nextStatus;
+        seenNeedsUserIds = currentNeedsIds;
+        return null;
+      }
+
+      const newNeedsAgents = currentNeedsAgents.filter((ag) => {
+        const k = agentNeedKey(ag);
+        return Boolean(k) && !seenNeedsUserIds.has(k);
+      });
+      const wasRunning = lastStatus === 'running';
+      const nowCompleted = isCompletedStatus(snap, nextStatus);
+      const runCompletedTransition = wasRunning && nowCompleted;
+
+      // Always advance tracking baseline so events seen while focused/muted never replay later
+      lastRunId = nextRunId || lastRunId;
+      lastStatus = nextStatus;
+      seenNeedsUserIds = currentNeedsIds;
+
+      if (newNeedsAgents.length === 0 && !runCompletedTransition) {
+        return null;
+      }
+      if (!isEnabled() || !isUnfocused()) {
+        return null;
+      }
+
+      const kind = newNeedsAgents.length > 0 ? 'needs_user' : 'done';
+      let titleText = '';
+      let bodyText = '';
+      let docTitle = '';
+      const newNeedsIds = newNeedsAgents.map(agentNeedKey).filter(Boolean);
+
+      if (!activeBadgeTitle) {
+        const liveTitle = getTitle().trim();
+        if (liveTitle) originalTitle = liveTitle;
+      }
+
+      if (kind === 'needs_user') {
+        const firstAg = newNeedsAgents[0];
+        const roleName = stripLongDashes(String(firstAg?.role || 'Agent').trim()) || 'Agent';
+        const reason = stripLongDashes(String(firstAg?.needs_user_reason || '').trim());
+        const totalNeedCount = Math.max(currentNeedsIds.size, newNeedsAgents.length);
+        titleText = newNeedsAgents.length > 1 ? `${newNeedsAgents.length} agents need you` : `${roleName} needs you`;
+        bodyText = reason || 'Open FoxSwarm to review and respond.';
+        docTitle = `(${totalNeedCount}) Needs you · ${originalTitle}`;
+      } else {
+        const runTitle = stripLongDashes(String(snap.chat_title || snap.goal_card?.title || '').trim());
+        const scorePart =
+          snap.best_min_score != null && Number.isFinite(Number(snap.best_min_score))
+            ? ` (${Math.round(Number(snap.best_min_score))}/100)`
+            : '';
+        titleText = `FoxSwarm finished${scorePart}`;
+        bodyText = runTitle || 'Your FoxSwarm run is complete.';
+        docTitle = `Done · ${originalTitle}`;
+      }
+
+      activeBadgeTitle = docTitle;
+      setTitle(docTitle);
+
+      let webNotified = false;
+      const NotifCtor = getNotificationCtor();
+      if (typeof NotifCtor === 'function' && NotifCtor.permission === 'granted') {
+        try {
+          const notif = new NotifCtor(titleText, {
+            body: bodyText,
+            tag: `foxswarm-${kind}-${lastRunId || 'run'}`,
+          });
+          webNotified = true;
+          if (notif && typeof notif === 'object') {
+            notif.onclick = () => {
+              try {
+                if (typeof window !== 'undefined' && typeof window.focus === 'function') window.focus();
+                clearTitle();
+                if (onNotificationClick) onNotificationClick({ type: kind, agentIds: newNeedsIds, snap });
+                if (typeof notif.close === 'function') notif.close();
+              } catch {
+                // ignore focus errors
+              }
+            };
+          }
+        } catch {
+          webNotified = false;
+        }
+      }
+
+      let chimed = false;
+      if (typeof playChimeFn === 'function') {
+        try {
+          chimed = playChimeFn(kind) !== false;
+        } catch {
+          chimed = false;
+        }
+      }
+
+      const ev = {
+        type: kind,
+        title: titleText,
+        body: bodyText,
+        docTitle,
+        agentIds: newNeedsIds,
+        notified: webNotified,
+        chimed,
+      };
+      lastEvent = ev;
+      if (onNotify) {
+        try {
+          onNotify(ev);
+        } catch {
+          // ignore callback errors
+        }
+      }
+      return ev;
+    };
+
+    const getState = () => ({
+      hydrated,
+      lastRunId,
+      lastStatus,
+      seenNeedsUserIds: Array.from(seenNeedsUserIds),
+      originalTitle,
+      activeBadgeTitle,
+      lastEvent,
+    });
+
+    return {
+      observe,
+      update: observe,
+      onSnapshot: observe,
+      onFocus: clearTitle,
+      clearTitle,
+      reset,
+      getState,
+    };
+  }
+
+  function syncNotifyToggleButton() {
+    const btn = $('notifyToggleBtn');
+    if (!btn) return;
+    const enabled = Boolean(state.notifyEnabled);
+    btn.setAttribute('aria-pressed', String(enabled));
+    const label = enabled
+      ? 'Background notifications enabled (click to mute)'
+      : 'Background notifications muted (click to enable)';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+
+  const bgNotifier = createBackgroundNotifier({
+    isEnabled: () => Boolean(state.notifyEnabled),
+    baseTitle: 'FoxSwarm',
+    onNotificationClick: (ev) => {
+      if (ev?.type === 'needs_user' && ev.agentIds?.[0] && state.snap) {
+        const ag = (state.snap.agents || []).find((a) => a && a.id === ev.agentIds[0]);
+        if (ag?.conversation_id && window.ArenaBridge.canOpenNativeConversation()) {
+          window.ArenaBridge.openNativeConversation(ag.conversation_id);
+        }
+      }
+    },
+  });
 
   // -------------------------------------------------------------------------
   // HEADER (STATIC SWARM TITLE + LIVE STATUS PILL)
@@ -2225,8 +2707,13 @@
       const listItemsHtml = tasks
         .map((t) => {
           const st = effectiveTaskStatus(t.status, snap);
-          const mKey = t.mascot_key || mascotForAgent({ role: t.agent_role || t.title }, false).key;
-          const tileBg = TILE_BY_MASCOT_KEY[mKey] || 'var(--ar-fill)';
+          const rawMKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
+          const mKey = VALID_MASCOT_KEYS.has(rawMKey)
+            ? rawMKey
+            : mascotForAgent({ role: t.agent_role || t.title }, false).key;
+          const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
+            ? TILE_BY_MASCOT_KEY[mKey]
+            : 'var(--ar-fill)';
           const showSummary = t.summary && t.summary.toLowerCase() !== String(t.title || '').toLowerCase();
           return `
             <li class="task-item ${st === 'done' ? 'is-done' : ''}">
@@ -2235,8 +2722,8 @@
                 <div class="task-title">${esc(t.title || 'Step')}</div>
                 ${showSummary ? `<div class="task-summary">${esc(t.summary)}</div>` : ''}
               </div>
-              <span class="task-mascot" style="background:${tileBg}" title="${esc(t.agent_role || 'Agent')}">
-                <img src="${mascotSrc(mKey, false)}" alt="${esc(t.agent_role || 'Agent')}">
+              <span class="task-mascot" style="background:${esc(tileBg)}" title="${esc(t.agent_role || 'Agent')}">
+                <img src="${esc(mascotSrc(mKey, false))}" alt="${esc(t.agent_role || 'Agent')}">
               </span>
             </li>
           `;
@@ -2366,6 +2853,7 @@
   }
 
   function renderAgentRow(ag, snap) {
+    const needsUser = isAgentNeedsUser(ag, snap);
     const sleeping = isAgentSleeping(ag, snap);
     const isWorking = isAgentActivelyRunning(ag, snap);
     const isInactiveMember = classifyMemberStatus(ag, snap) === 'inactive';
@@ -2373,6 +2861,10 @@
     const isOpen = state.openAgentId === ag.id;
     const isJudge = isJudgeAgent(ag);
     const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
+    const needsReason = needsUser ? stripLongDashes(String(ag.needs_user_reason || '').trim()) : '';
+    const needsBadgeHtml = needsUser
+      ? `<span class="row-needs-badge"${needsReason ? ` title="${esc(needsReason)}"` : ''}>Needs you</span>`
+      : '';
     const recoveryTagHtml = renderRecoveryTag(ag);
     const line = explainAgentMessage(ag, snap);
     const matchedVerdict = isJudge ? matchVerdictForJudgeAgent(ag, snap) : null;
@@ -2403,9 +2895,9 @@
     const rightMetaHtml =
       scoreVal != null
         ? `<span class="row-score ${scoreTone} tnum">${scoreVal}/100</span>${clk ? `<span class="row-time tnum">${esc(clk)}</span>` : ''}`
-        : ag.status === 'pending'
+        : ag.status === 'pending' && !needsUser
           ? '<span class="row-time">Pending</span>'
-          : !isWorking && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running') && !clk
+          : !isWorking && !needsUser && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running') && !clk
             ? '<span class="row-time">Cancelled</span>'
             : clk
               ? `<span class="row-time tnum">${esc(clk)}</span>`
@@ -2413,16 +2905,25 @@
                 ? `<span class="card-sub tnum">${Math.round(ag.duration_s)}s</span>`
                 : '';
 
+    const rowDotHtml = needsUser
+      ? '<span class="row-dot needs-you"></span>'
+      : isWorking
+        ? '<span class="row-dot running"></span>'
+        : ag.status === 'error'
+          ? '<span class="row-dot error"></span>'
+          : '';
+
     return `
       <div class="agent-row-wrap" data-row-wrap="${esc(ag.id)}">
-        <div class="agent-row ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
-          <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${m.tile}">
+        <div class="agent-row ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
+          <span class="row-tile ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
             ${mascotMediaHtml(m, m.shortRole)}
-            ${isWorking ? '<span class="row-dot running"></span>' : ag.status === 'error' ? '<span class="row-dot error"></span>' : ''}
+            ${rowDotHtml}
           </span>
           <span class="row-main">
             <span class="row-name-line">
               <span class="row-name">${esc(displayName)}</span>
+              ${needsBadgeHtml}
               ${recoveryTagHtml}
             </span>
             <span class="row-line${isWorking ? ' is-shimmer' : ''}">${esc(line)}</span>
@@ -2636,6 +3137,7 @@
   }
 
   function renderCompactAgentRow(ag, snap) {
+    const needsUser = isAgentNeedsUser(ag, snap);
     const sleeping = isAgentSleeping(ag, snap);
     const isWorking = isAgentActivelyRunning(ag, snap);
     const isInactiveMember = classifyMemberStatus(ag, snap) === 'inactive';
@@ -2643,6 +3145,10 @@
     const isOpen = state.openAgentId === ag.id;
     const isJudge = isJudgeAgent(ag);
     const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
+    const needsReason = needsUser ? stripLongDashes(String(ag.needs_user_reason || '').trim()) : '';
+    const needsBadgeHtml = needsUser
+      ? `<span class="row-needs-badge"${needsReason ? ` title="${esc(needsReason)}"` : ''}>Needs you</span>`
+      : '';
     const recoveryTagHtml = renderRecoveryTag(ag);
     const line = explainAgentMessage(ag, snap);
     const matchedVerdict = isJudge ? matchVerdictForJudgeAgent(ag, snap) : null;
@@ -2673,9 +3179,9 @@
           ? '<span class="row-state-live">Active</span>'
           : ag.status === 'error'
             ? '<span class="row-state-err">Error</span>'
-            : ag.status === 'pending'
+            : ag.status === 'pending' && !needsUser
               ? '<span class="row-time">Pending</span>'
-              : snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
+              : !needsUser && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
                 ? '<span class="row-time">Cancelled</span>'
                 : clk
                   ? `<span class="row-time tnum">${esc(clk)}</span>`
@@ -2691,16 +3197,25 @@
       ? `<button type="button" class="row-link-btn is-compact" data-open-native-agent="${esc(ag.conversation_id)}">Open chat</button>`
       : '';
 
+    const rowDotHtml = needsUser
+      ? '<span class="row-dot needs-you"></span>'
+      : isWorking
+        ? '<span class="row-dot running"></span>'
+        : ag.status === 'error'
+          ? '<span class="row-dot error"></span>'
+          : '';
+
     return `
       <div class="agent-row-wrap is-compact" data-row-wrap="${esc(ag.id)}">
-        <div class="agent-row is-compact ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
-          <span class="row-tile is-compact ${isWorking ? 'is-working' : ''}" style="background:${m.tile}">
-            <img src="${m.src}" alt="${esc(m.shortRole)}">
-            ${isWorking ? '<span class="row-dot running"></span>' : ag.status === 'error' ? '<span class="row-dot error"></span>' : ''}
+        <div class="agent-row is-compact ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
+          <span class="row-tile is-compact ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
+            <img src="${esc(m.src)}" alt="${esc(m.shortRole)}">
+            ${rowDotHtml}
           </span>
           <span class="row-main is-compact">
             <span class="row-name-line">
               <span class="row-name" title="${esc(`${displayName}: ${line}`)}">${esc(displayName)}</span>
+              ${needsBadgeHtml}
               ${recoveryTagHtml}
             </span>
             <span class="row-compact-detail" title="${esc(line)}">${esc(line)}</span>
@@ -2716,6 +3231,7 @@
   }
 
   function computeAgentRowStruct(ag, snap) {
+    const needsUser = isAgentNeedsUser(ag, snap);
     const sleeping = isAgentSleeping(ag, snap);
     const isJudge = isJudgeAgent(ag);
     const displayName = isJudge ? cleanJudgeTitle(ag.role) : ag.role;
@@ -2732,6 +3248,8 @@
     return [
       ag.id,
       ag.status || '',
+      needsUser ? 1 : 0,
+      needsUser ? String(ag.needs_user_reason || '') : '',
       memberStatus,
       ag.is_historical ? 1 : 0,
       sleeping ? 1 : 0,
@@ -2782,24 +3300,44 @@
     return true;
   }
 
-  // TAB 1 OVERVIEW: ALWAYS crisp, spacious live cards for Orchestrator + currently active agents ONLY.
+  // TAB 1 OVERVIEW: ALWAYS crisp, spacious live cards for Needs-you + Orchestrator + currently active agents ONLY.
   // Historical & completed team members live cleanly in the dedicated Swarm-style Members tab!
   function renderAgentGroups(snap) {
     const all = (snap.agents || []).filter((a) => a && !a.is_planned);
-    const currentLaunch = all.filter((a) => !a.is_historical || isAgentActivelyRunning(a, snap));
+    const currentLaunch = all.filter(
+      (a) => !a.is_historical || isAgentActivelyRunning(a, snap) || isAgentNeedsUser(a, snap)
+    );
     const pool = currentLaunch.length > 0 ? currentLaunch : all;
     const parts = [];
 
     const lead = pickLeadAgents({ ...snap, agents: all });
     const leadIds = new Set(lead.map((a) => a.id));
-    const activeSubs = pool.filter((a) => !leadIds.has(a.id) && isAgentActivelyRunning(a, snap));
-    const otherMembersCount = all.filter((a) => !leadIds.has(a.id) && !isAgentActivelyRunning(a, snap)).length;
+    const needsAgents = all.filter((a) => isAgentNeedsUser(a, snap));
+    const needsIds = new Set(needsAgents.map((a) => a.id));
+    const visibleLead = lead.filter((a) => !needsIds.has(a.id));
+    const activeSubs = sortNeedsUserFirst(
+      pool.filter((a) => !leadIds.has(a.id) && !needsIds.has(a.id) && isAgentActivelyRunning(a, snap)),
+      snap
+    );
+    const needsSubsCount = needsAgents.filter((a) => !leadIds.has(a.id)).length;
+    const otherMembersCount = all.filter(
+      (a) => !leadIds.has(a.id) && !needsIds.has(a.id) && !isAgentActivelyRunning(a, snap)
+    ).length;
 
-    if (lead.length > 0) {
+    if (needsAgents.length > 0) {
+      parts.push(`
+        <section class="group-block" data-group="needs-you">
+          <h3 class="group-label"><span class="group-needs-dot" aria-hidden="true"></span><span>Needs you</span><em class="tnum">${needsAgents.length}</em></h3>
+          <div class="agent-list">${needsAgents.map((a) => renderAgentRow(a, snap)).join('')}</div>
+        </section>
+      `);
+    }
+
+    if (visibleLead.length > 0) {
       parts.push(`
         <section class="group-block" data-group="lead">
-          <h3 class="group-label"><span>Orchestrator</span><em class="tnum">${lead.length}</em></h3>
-          <div class="agent-list">${lead.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          <h3 class="group-label"><span>Orchestrator</span><em class="tnum">${visibleLead.length}</em></h3>
+          <div class="agent-list">${visibleLead.map((a) => renderAgentRow(a, snap)).join('')}</div>
         </section>
       `);
     }
@@ -2811,7 +3349,7 @@
           <div class="agent-list">${activeSubs.map((a) => renderAgentRow(a, snap)).join('')}</div>
         </section>
       `);
-    } else if (otherMembersCount === 0) {
+    } else if (needsSubsCount === 0 && otherMembersCount === 0) {
       const waitMsg =
         snap.status === 'cancelled'
           ? 'Run cancelled. Start a new request to launch agents again.'
@@ -2828,7 +3366,8 @@
       'overview',
       snap.run_id || '',
       snap.status || '',
-      lead.map((a) => computeAgentRowStruct(a, snap)),
+      needsAgents.map((a) => computeAgentRowStruct(a, snap)),
+      visibleLead.map((a) => computeAgentRowStruct(a, snap)),
       activeSubs.map((a) => computeAgentRowStruct(a, snap)),
       otherMembersCount,
       all.length,
@@ -2856,7 +3395,7 @@
     }
   }
 
-  // TAB 2 MEMBERS (SWARM TEAM DIRECTORY): full active + current done + inactive historical roster
+  // TAB 2 MEMBERS (SWARM TEAM DIRECTORY): Needs-you first + active + current done + inactive historical roster
   function renderMembersTab(snap) {
     const root = $('membersRoot');
     if (!root || !snap) return;
@@ -2879,9 +3418,13 @@
       return true;
     };
 
+    const filteredNeeds = all.filter((a) => isAgentNeedsUser(a, snap) && filterPredicate(a));
+    const filteredNeedsIds = new Set(filteredNeeds.map((a) => a.id));
+    const nonNeedsOthers = others.filter((a) => !filteredNeedsIds.has(a.id));
+
     const useGrouped = others.length >= 10;
-    const currentOthers = others.filter((a) => classifyMemberStatus(a, snap) !== 'inactive');
-    const inactiveOthers = others.filter((a) => classifyMemberStatus(a, snap) === 'inactive');
+    const currentOthers = nonNeedsOthers.filter((a) => classifyMemberStatus(a, snap) !== 'inactive');
+    const inactiveOthers = nonNeedsOthers.filter((a) => classifyMemberStatus(a, snap) === 'inactive');
 
     let visibleSections = [];
     if (useGrouped) {
@@ -2902,7 +3445,7 @@
       visibleSections = sections
         .map((sec, idx) => ({
           ...sec,
-          filtered: sec.agents.filter(filterPredicate),
+          filtered: sortNeedsUserFirst(sec.agents.filter(filterPredicate), snap),
           open:
             sec.key === 'inactive_members'
               ? Object.prototype.hasOwnProperty.call(state.overviewGroupsOpen, sec.key)
@@ -2929,7 +3472,16 @@
       </div>
     `);
 
-    const filteredLead = lead.filter(filterPredicate);
+    if (filteredNeeds.length > 0) {
+      parts.push(`
+        <section class="group-block" data-group="members-needs-you">
+          <h3 class="group-label"><span class="group-needs-dot" aria-hidden="true"></span><span>Needs you</span><em class="tnum">${filteredNeeds.length}</em></h3>
+          <div class="agent-list">${filteredNeeds.map((a) => renderAgentRow(a, snap)).join('')}</div>
+        </section>
+      `);
+    }
+
+    const filteredLead = lead.filter((a) => !filteredNeedsIds.has(a.id) && filterPredicate(a));
     if (filteredLead.length > 0) {
       parts.push(`
         <section class="group-block" data-group="members-lead">
@@ -2940,7 +3492,7 @@
     }
 
     if (useGrouped) {
-      if (visibleSections.length === 0 && filteredLead.length === 0) {
+      if (visibleSections.length === 0 && filteredLead.length === 0 && filteredNeeds.length === 0) {
         const emptyMsg =
           state.overviewFilter === 'active'
             ? 'No active members right now.'
@@ -2990,11 +3542,11 @@
         parts.push(`<div class="wave-acc-stack">${accHtml}</div>`);
       }
     } else {
-      const filteredOthers = others.filter(filterPredicate);
-      const actList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'active');
-      const doneList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'done');
-      const pendingList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'pending');
-      const inactiveList = filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'inactive');
+      const filteredOthers = sortNeedsUserFirst(nonNeedsOthers.filter(filterPredicate), snap);
+      const actList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'active'), snap);
+      const doneList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'done'), snap);
+      const pendingList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'pending'), snap);
+      const inactiveList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'inactive'), snap);
       if (actList.length > 0) {
         parts.push(`
           <section class="group-block" data-group="members-active">
@@ -3027,7 +3579,7 @@
           </section>
         `);
       }
-      if (filteredLead.length === 0 && filteredOthers.length === 0) {
+      if (filteredNeeds.length === 0 && filteredLead.length === 0 && filteredOthers.length === 0) {
         const emptyMsg =
           state.overviewFilter === 'active'
             ? 'No active members right now.'
@@ -3055,10 +3607,11 @@
       activeCount,
       doneCount,
       inactiveCount,
+      filteredNeeds.map((a) => computeAgentRowStruct(a, snap)),
       filteredLead.map((a) => computeAgentRowStruct(a, snap)),
       useGrouped
         ? visibleSections.map((s) => [s.key, s.open, s.filtered.map((a) => computeAgentRowStruct(a, snap))])
-        : others.filter(filterPredicate).map((a) => computeAgentRowStruct(a, snap)),
+        : nonNeedsOthers.filter(filterPredicate).map((a) => computeAgentRowStruct(a, snap)),
     ]);
     if (
       state.lastMembersHtml &&
@@ -3264,7 +3817,7 @@
         return `
           <article class="board-post${matchCls}" data-board-post="${esc(p.id)}">
             <div class="board-post-head">
-              <span class="board-av" style="background:${m.tile}">
+              <span class="board-av" style="background:${esc(m.tile)}">
                 ${mascotMediaHtml(m, m.shortRole)}
                 ${isRunning ? '<span class="row-dot running" aria-hidden="true"></span>' : ''}
               </span>
@@ -3850,8 +4403,8 @@
                       return `
                         <article class="jury-history-verdict">
                           <div class="jury-history-verdict-head">
-                            <span class="jury-history-verdict-av" style="background:${jm.tile}">
-                              <img src="${jm.src}" alt="${esc(jm.shortRole)}">
+                            <span class="jury-history-verdict-av" style="background:${esc(jm.tile)}">
+                              <img src="${esc(jm.src)}" alt="${esc(jm.shortRole)}">
                             </span>
                             <div class="jury-history-verdict-info">
                               <span class="jury-history-verdict-title">${esc(jTitle)}</span>
@@ -3997,7 +4550,7 @@
                 <span class="tl-dot ${dotCls}" aria-hidden="true"></span>
                 <div class="tl-card">
                   <div class="tl-row" style="cursor:default">
-                    <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${jm.tile}">
+                    <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${esc(jm.tile)}">
                       ${mascotMediaHtml(jm, jm.shortRole)}
                       ${isWorking ? '<span class="row-dot running"></span>' : ''}
                     </span>
@@ -4061,7 +4614,7 @@
               <span class="tl-dot ${tone}" aria-hidden="true"></span>
               <div class="tl-card">
                 <div class="tl-row" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-judge="${idx}">
-                  <span class="row-tile" style="background:${jm.tile}">
+                  <span class="row-tile" style="background:${esc(jm.tile)}">
                     ${mascotMediaHtml(jm, jm.shortRole)}
                   </span>
                   <div class="tl-main">
@@ -4098,6 +4651,7 @@
     $('skeleton').classList.add('hidden');
     setFocusIslandOpen(false);
     setGoalCardOpen(false);
+    bgNotifier.reset();
     closeLightbox(false);
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
@@ -4151,10 +4705,11 @@
     applyFocusVisibility();
   }
 
-  async function refresh(force = false) {
+  async function refresh(force = false, opts = {}) {
     const cid = currentConversationId();
     const convSwitched = cid !== state.lastConvId;
-    if (!force && !convSwitched && (isHidden() || state.refreshInFlight)) return;
+    const allowHidden = Boolean(opts && opts.allowHidden);
+    if (!force && !convSwitched && ((!allowHidden && isHidden()) || state.refreshInFlight)) return;
     const rSeq = ++state.refreshSeq;
     state.refreshInFlight = true;
     try {
@@ -4292,6 +4847,7 @@
         await renderJury(snap);
         applyFocusVisibility();
         syncVisibleVideos();
+        bgNotifier.observe(snap);
         if (wasShellHidden) {
           requestAnimationFrame(() => {
             updateTabIndicator(true);
@@ -4328,6 +4884,37 @@
         target.focus();
       }
     });
+  });
+
+  $('notifyToggleBtn')?.addEventListener('click', () => {
+    const next = !state.notifyEnabled;
+    state.notifyEnabled = next;
+    syncNotifyToggleButton();
+    if (!next) {
+      bgNotifier.clearTitle();
+    }
+    const now = Math.max(Date.now(), state.prefsUpdatedAt + 1);
+    state.prefsUpdatedAt = now;
+    writeLocalPrefs({
+      showSubagents: state.showSubagents,
+      hideInactive: state.hideInactive,
+      graphView: state.graphView,
+      notifyEnabled: state.notifyEnabled,
+      updatedAt: now,
+    });
+    if (
+      next &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'default' &&
+      typeof Notification.requestPermission === 'function'
+    ) {
+      try {
+        const permPromise = Notification.requestPermission();
+        if (permPromise && typeof permPromise.catch === 'function') permPromise.catch(() => {});
+      } catch {
+        // ignore permission prompt restrictions in sandboxed views
+      }
+    }
   });
 
   $('heroCard')?.addEventListener('click', () => {
@@ -4416,7 +5003,9 @@
         e.key === 'Home' ||
         e.key === 'End'
       ) {
-        document.documentElement.classList.add('is-kbd-nav');
+        if (!document.documentElement.classList.contains('is-kbd-nav')) {
+          document.documentElement.classList.add('is-kbd-nav');
+        }
       }
     },
     true
@@ -4424,7 +5013,9 @@
   document.addEventListener(
     'pointerdown',
     () => {
-      document.documentElement.classList.remove('is-kbd-nav');
+      if (document.documentElement.classList.contains('is-kbd-nav')) {
+        document.documentElement.classList.remove('is-kbd-nav');
+      }
     },
     true
   );
@@ -4610,14 +5201,17 @@
       cancelFocusEnterTimer();
       state.focusPointerInside = false;
       if (state.focusExpanded) setFocusIslandExpanded(false);
+      scheduleAdaptivePoll(false);
       return;
     }
+    bgNotifier.onFocus();
     refresh(false);
     syncVisibleVideos();
     scheduleAdaptivePoll(true);
   });
 
   window.addEventListener('focus', () => {
+    bgNotifier.onFocus();
     if (!isHidden()) {
       refresh(false);
       scheduleAdaptivePoll(true);
@@ -4631,11 +5225,15 @@
       immediateBoost ||
       (state.snap?.status !== 'cancelled' &&
         (state.snap?.status === 'running' ||
-          (state.snap?.agents || []).some((a) => a.status === 'running')));
-    const delayMs = isActive ? 800 : 2500;
+          getNeedsUserCount(state.snap) > 0 ||
+          (state.snap?.agents || []).some((a) => a && !a.is_planned && a.status === 'running')));
+    const hiddenNow = isHidden();
+    const bgNotifyWatch = Boolean(hiddenNow && state.notifyEnabled && isActive);
+    const delayMs = bgNotifyWatch ? 3500 : isActive ? 800 : 2500;
     pollTimerId = setTimeout(async () => {
-      if (!isHidden() && !state.refreshInFlight) {
-        await refresh(false);
+      const stillHidden = isHidden();
+      if (!state.refreshInFlight && (!stillHidden || (state.notifyEnabled && isActive))) {
+        await refresh(false, { allowHidden: stillHidden });
       }
       scheduleAdaptivePoll(false);
     }, delayMs);
@@ -4652,14 +5250,25 @@
   });
 
   async function boot() {
+    syncNotifyToggleButton();
     setFocusIslandOpen(false);
     await window.ArenaBridge.init({
-      onRunSelected: (rid) => {
-        if (rid) {
-          state.explicitRunParam = true;
-          resetRunScopedState(rid);
-          loadRuns(rid);
+      onRunSelected: (runId, meta) => {
+        if (runId) {
+          state.explicitRunParam = Boolean(meta?.explicit);
+          resetRunScopedState(runId);
+          loadRuns(runId);
         }
+      },
+      onTeardown: () => {
+        if (pollTimerId) {
+          clearTimeout(pollTimerId);
+          pollTimerId = 0;
+        }
+        cancelFocusEnterTimer();
+        focusScheduler.cancel();
+        if (graphCtrl?.destroy) graphCtrl.destroy();
+        themeObserver.disconnect();
       },
     });
     if (graphCtrl?.setHideInactive) graphCtrl.setHideInactive(state.hideInactive);
@@ -4689,6 +5298,10 @@
     buildFocusIslandPayload,
     createFocusCrossfadeScheduler,
     applyFocusCrossfade,
+    createBackgroundNotifier,
+    esc,
+    mascotSrc,
+    VALID_MASCOT_KEYS: Array.from(VALID_MASCOT_KEYS),
   };
 
   boot();

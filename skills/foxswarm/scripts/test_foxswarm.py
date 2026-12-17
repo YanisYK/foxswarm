@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import copy
 import importlib.util
 import io
 import json
@@ -1885,7 +1886,11 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     return {"angle_name": self.role, "summary": f"Completed {self.role} cleanly.", "key_decisions": ["D1 clean interface", "D2 zero truncation"], "solution": sol, "strengths": ["Clean"]}
                 if key.startswith(("stage_2_synth", "stage_3_r")) and ("improve" in key or key.startswith("stage_2_synth")):
                     deliv = ov.get("deliverable", "Final")
-                    return {"summary": "Champion v1", "merged_from": ["A"], "deliverable": deliv, "files_touched": [], "rendered_artifacts": [], "ab_variants": [], "self_checks_run": ["ok"]}
+                    rep = {"summary": "Champion v1", "merged_from": ["A"], "deliverable": deliv, "files_touched": [], "rendered_artifacts": [], "ab_variants": [], "self_checks_run": ["ok"]}
+                    on_rep = ov.get("on_reply")
+                    if callable(on_rep):
+                        on_rep(key, self.role, rep)
+                    return rep
                 scores_seq = ov.get("judge_scores")
                 if scores_seq:
                     rm = re.search(r"stage_3_r(\d+)_judge", key)
@@ -2756,5 +2761,517 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             os.chdir(orig_cwd)
             shutil.rmtree(tmp_ws, ignore_errors=True)
             shutil.rmtree(tmp_runs, ignore_errors=True)
+    @staticmethod
+    def _find_py311_fstring_expr_backslashes(src: str, wrap_async: bool = False):
+        parse_src = (
+            "async def _wf():\n" + "\n".join("    " + ln for ln in src.splitlines())
+            if wrap_async
+            else src
+        )
+        tree = ast.parse(parse_src)
+        hits = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FormattedValue):
+                seg = ast.get_source_segment(parse_src, node.value)
+                if seg is not None and "\\" in seg:
+                    line_no = max(1, getattr(node, "lineno", 1) - (1 if wrap_async else 0))
+                    hits.append((line_no, seg[:120]))
+        return hits
+
+    def test_40_p0_py311_fstring_ast_backslash_safety(self):
+        # 1. Self-verify AST detector catches PEP 701 backslash-in-f-string expression while allowing clean patterns
+        bad_snippet = "out = f\"{'\\n'.join(['a', 'b'])}\"\n"
+        try:
+            bad_hits = self._find_py311_fstring_expr_backslashes(bad_snippet)
+            self.assertGreaterEqual(len(bad_hits), 1, "Detector must catch backslash inside f-string expression")
+        except SyntaxError:
+            pass  # Python 3.8-3.11 rejects PEP 701 syntax natively
+
+        clean_raw = r'pat = rf"\d+{name}\s+"' + "\n"
+        clean_sep = "nl = '\\n'\nout = f'{nl.join(items)}'\n"
+        self.assertEqual(self._find_py311_fstring_expr_backslashes(clean_raw), [])
+        self.assertEqual(self._find_py311_fstring_expr_backslashes(clean_sep), [])
+
+        # 2. Production engine modules and test suite MUST have zero Python 3.8-3.11 f-string backslash violations
+        for fname, wrap_async in (
+            ("foxswarm_core.py", False),
+            ("foxswarm_workflow.py", True),
+            ("test_foxswarm.py", False),
+        ):
+            fpath = os.path.join(SCRIPTS_DIR, fname)
+            with open(fpath, encoding="utf-8") as f:
+                src = f.read()
+            hits = self._find_py311_fstring_expr_backslashes(src, wrap_async=wrap_async)
+            self.assertEqual(hits, [], f"Python 3.8-3.11 f-string backslash SyntaxError risk in {fname}: {hits}")
+
+    def test_41_p0_watchdog_transcript_tag_discovery_over_10kb(self):
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_p0_watch10k_")
+        try:
+            run_id = "run_p0_large_prompt_01"
+            filler = "Contract specification bullet with deterministic scope details.\n" * 300
+            self.assertGreater(len(filler.encode("utf-8")), 16_000, "Fixture prompt must exceed 10 KB")
+
+            cid_orig = "b1112222-3333-4444-5555-666677778801"
+            cid_retry = "b1112222-3333-4444-5555-666677778802"
+            paths = {}
+            for cid, key in ((cid_orig, "stage_2_compete_7"), (cid_retry, "stage_2_compete_7_retry1")):
+                tr_dir = os.path.join(tmp_brain, cid, ".system_generated", "logs")
+                os.makedirs(tr_dir, exist_ok=True)
+                tr_path = os.path.join(tr_dir, "transcript.jsonl")
+                first_line = json.dumps(
+                    {"type": "USER_INPUT", "content": f"Role: Builder\n\n{filler}\n[ARENA_TAG run={run_id} agent={key}]"}
+                )
+                with open(tr_path, "w", encoding="utf-8") as f:
+                    f.write(first_line + "\n")
+                paths[key] = tr_path
+
+            found_orig = arena_core.find_agent_transcript_file(run_id, "stage_2_compete_7", brain_dir=tmp_brain)
+            found_retry = arena_core.find_agent_transcript_file(run_id, "stage_2_compete_7_retry1", brain_dir=tmp_brain)
+            self.assertIsNotNone(found_orig, "Watchdog must discover trailing [ARENA_TAG] past 10 KB")
+            self.assertEqual(os.path.realpath(found_orig), os.path.realpath(paths["stage_2_compete_7"]))
+            self.assertIsNotNone(found_retry, "Watchdog must discover retry tag past 10 KB")
+            self.assertEqual(os.path.realpath(found_retry), os.path.realpath(paths["stage_2_compete_7_retry1"]))
+            self.assertIsNone(arena_core.find_agent_transcript_file(run_id, "stage_2_compete_99", brain_dir=tmp_brain))
+
+            sig1 = arena_core.read_transcript_progress_signature(found_orig)
+            self.assertIsNotNone(sig1)
+            with open(found_orig, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Progress heartbeat"}) + "\n")
+            sig2 = arena_core.read_transcript_progress_signature(found_orig)
+            self.assertNotEqual(sig1, sig2)
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+
+    def test_42_p0_agent_count_domain_rejection_and_explicit_preservation(self):
+        blend = {"is_hybrid": False, "active_studios": ["code_strategy"]}
+
+        # Domain nouns must NEVER be misread as swarm agent counts
+        for false_pos in (
+            "Build a music player with 12 tracks",
+            "Create an analytics dashboard for 50 workers",
+            "Creer un lecteur audio avec 16 pistes et egaliseur",
+            "Design a 24-track mixer UI with 8 worker threads",
+            "Build a 12-column grid displaying 40 items",
+        ):
+            self.assertIsNone(
+                arena_core.parse_explicit_agent_count(false_pos),
+                f"Domain noun falsely parsed as explicit agent count: {false_pos}",
+            )
+
+        plan_tracks = arena_core.plan_adaptive_swarm("Build a music player with 12 tracks", blend)
+        self.assertLess(plan_tracks["competitors"], 12, "12 audio tracks must not inflate competitors to 12")
+        plan_workers = arena_core.plan_adaptive_swarm("Create an analytics dashboard for 50 workers", blend)
+        self.assertLess(plan_workers["competitors"], 12, "50 HR workers must not inflate competitors to 50")
+
+        # Explicit swarm agent requests stay preserved with ZERO artificial cap
+        for prompt, expected in (
+            ("Build full game with 20 agents", 20),
+            ("Massive multi-module refactor with 50 agents", 50),
+            ("use 12 sub-agents to audit every module", 12),
+            ("Launch 16 parallel agents for this migration", 16),
+            ("Run 100 agents across all microservices", 100),
+        ):
+            self.assertEqual(
+                arena_core.parse_explicit_agent_count(prompt),
+                expected,
+                f"Explicit agent count lost for prompt: {prompt}",
+            )
+
+        self.assertEqual(
+            arena_core.plan_adaptive_swarm("Massive multi-module refactor with 50 agents", blend)["competitors"],
+            50,
+        )
+        self.assertEqual(
+            arena_core.plan_adaptive_swarm("Build a music player with 12 tracks", blend, explicit_agents=18)["competitors"],
+            18,
+        )
+
+    def test_43_p0_preflight_media_probe_errors_and_loudness_formatting(self):
+        base_pf = {
+            "files_checked_count": 3,
+            "disk_long_dashes": {"found": False, "total_count": 0, "files": []},
+            "visual_artifacts": {"required": False, "verified": [], "missing": []},
+            "static_checks": {"json_errors": [], "py_syntax_errors": [], "secret_hits": [], "ruff_issues": []},
+            "web_probe": {"status": "skipped"},
+        }
+
+        # 1. Both media_probe errors AND loudness_warnings must render (no dead 'issues' key dependency)
+        pf_both = {
+            **base_pf,
+            "media_probe": {
+                "status": "issues_found",
+                "errors": ["broken_clip.mp4: ffprobe failed with invalid moov atom"],
+                "loudness_warnings": ["promo_mix.mp4: integrated loudness -31.5 LUFS outside target"],
+            },
+        }
+        md_both = arena_core.format_preflight_markdown(pf_both)
+        self.assertIn("broken_clip.mp4", md_both)
+        self.assertIn("promo_mix.mp4", md_both)
+        self.assertIn("-31.5 LUFS", md_both)
+        self.assertNotIn("## ", md_both)
+        self.assertNotIn("**", md_both)
+        self.assertFalse(arena_core.detect_long_dashes(md_both)["found"])
+
+        # 2. Loudness-only and error-only media_probe payloads each render cleanly
+        md_loud = arena_core.format_preflight_markdown(
+            {
+                **base_pf,
+                "media_probe": {
+                    "status": "issues_found",
+                    "errors": [],
+                    "loudness_warnings": ["spot_loud.mp4: -6.2 LUFS exceeds ceiling"],
+                },
+            }
+        )
+        self.assertIn("spot_loud.mp4", md_loud)
+        self.assertIn("-6.2 LUFS", md_loud)
+
+        md_err = arena_core.format_preflight_markdown(
+            {
+                **base_pf,
+                "media_probe": {
+                    "status": "issues_found",
+                    "errors": ["missing_audio.mp4: zero audio streams detected"],
+                    "loudness_warnings": [],
+                },
+            }
+        )
+        self.assertIn("missing_audio.mp4", md_err)
+
+        # 3. Concrete web_probe errors render + require_visual_proof=False avoids visual_proof_cap_80
+        md_web = arena_core.format_preflight_markdown(
+            {
+                **base_pf,
+                "web_probe": {
+                    "status": "issues_found",
+                    "console_errors": ["TypeError: cannot read properties of null"],
+                    "page_errors": ["ReferenceError: widgetInit is not defined"],
+                    "horizontal_overflow": ["420px: scrollWidth 640 > clientWidth 420"],
+                    "severe_overflow_hits": ["420px: +220px overflow"],
+                },
+                "media_probe": {"status": "skipped"},
+            }
+        )
+        self.assertTrue(
+            "TypeError: cannot read properties of null" in md_web or "widgetInit" in md_web,
+            f"Concrete web_probe runtime errors missing from preflight markdown: {md_web}",
+        )
+
+        uncapped = arena_core.enforce_dual_caps(
+            [
+                {
+                    "judge": "Judge",
+                    "score": 96,
+                    "concrete_proof_verified": True,
+                    "world_benchmark_passed": True,
+                    "anti_patterns_triggered": [],
+                    "blocking_issues": [],
+                }
+            ],
+            strict_proof=True,
+            strict_benchmark=True,
+            require_visual_proof=False,
+            verified_visual_artifacts=[],
+        )[0]
+        self.assertEqual(uncapped["score"], 96)
+        self.assertNotIn("visual_proof_cap_80", uncapped["caps_applied"])
+
+    def test_44_p0_nongit_stray_file_deletion_on_rollback(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_p0_nongit_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_p0_nongit_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            keep_path = os.path.join(tmp_ws, "keep.py")
+            untouched_path = os.path.join(tmp_ws, "untouched.py")
+            stray_listed = os.path.join(tmp_ws, "stray_listed.py")
+            stray_unlisted = os.path.join(tmp_ws, "stray_unlisted.py")
+            stray_nested = os.path.join(tmp_ws, "stray_dir", "junk.py")
+            with open(keep_path, "w", encoding="utf-8") as f:
+                f.write("BASELINE = 1\n")
+            with open(untouched_path, "w", encoding="utf-8") as f:
+                f.write("UNTOUCHED = 1\n")
+
+            def _on_reply(key, _role, rep):
+                if key.startswith("stage_2_synth"):
+                    with open(keep_path, "w", encoding="utf-8") as f:
+                        f.write("R1_KEPT = 2\n")
+                    rep["files_touched"] = ["keep.py"]
+                elif key.startswith("stage_3_r1_improve"):
+                    with open(keep_path, "w", encoding="utf-8") as f:
+                        f.write("R2_BROKEN = 3\n")
+                    with open(stray_listed, "w", encoding="utf-8") as f:
+                        f.write("STRAY_LISTED = True\n")
+                    with open(stray_unlisted, "w", encoding="utf-8") as f:
+                        f.write("STRAY_UNLISTED = True\n")
+                    os.makedirs(os.path.dirname(stray_nested), exist_ok=True)
+                    with open(stray_nested, "w", encoding="utf-8") as f:
+                        f.write("STRAY_NESTED = True\n")
+                    rep["files_touched"] = ["keep.py", "stray_listed.py"]
+
+            os.chdir(tmp_ws)
+            res = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Verify non-Git DISCARD rollback cleans stray files",
+                    "goal_title": "Non-Git Rollback Cleanup",
+                    "goal_subtitle": "Delete stray files on discarded round",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": True,
+                    "git_safety": True,
+                    "backup_safety": True,
+                    "execution_mode": "parallel_builders",
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "KeepTrack", "strategy": "Edit keep.py", "owned_scope": "keep.py", "do_not_touch": "untouched.py", "deliverable_contract": "Update keep.py."},
+                        {"name": "OtherTrack", "strategy": "Edit untouched.py", "owned_scope": "untouched.py", "do_not_touch": "keep.py", "deliverable_contract": "Check untouched.py."},
+                    ],
+                },
+                stub_overrides={"judge_scores": [91, 72], "on_reply": _on_reply},
+            )
+            self.assertFalse(res["result"]["git_safety_active"])
+            self.assertEqual(res["result"]["best_min_score"], 91)
+            with open(keep_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "R1_KEPT = 2\n", "Discarded round must revert keep.py to kept Round 1 state")
+            with open(untouched_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "UNTOUCHED = 1\n", "Pre-existing untouched file must be preserved")
+            self.assertFalse(os.path.exists(stray_listed), "Listed stray file created in discarded round must be deleted")
+            self.assertFalse(os.path.exists(stray_unlisted), "Unlisted stray file created in discarded round must be deleted")
+            self.assertFalse(os.path.exists(stray_nested), "Nested stray file created in discarded round must be deleted")
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_45_p0_ws_score_only_apps_web_ui_non_pollution(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_p0_wspollute_")
+        try:
+            with open(os.path.join(tmp_ws, "package.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"name": "mixed-repo", "dependencies": {"react": "^18.2.0", "next": "^14.2.0", "tailwindcss": "^3.4.0"}},
+                    f,
+                )
+            with open(os.path.join(tmp_ws, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<!doctype html><html><body></body></html>\n")
+            with open(os.path.join(tmp_ws, "styles.css"), "w", encoding="utf-8") as f:
+                f.write("body { margin: 0; }\n")
+
+            # Pure backend task inside React workspace: apps_web_ui has ws_score > 0 but task_score == 0
+            b_backend = arena_core.detect_and_blend_studios(
+                "Refactor Python SQLite repository unit tests, SQL query indexing, and CLI argument parser",
+                tmp_ws,
+                self.profiles,
+                enabled_mcp_names=set(),
+                installed_skill_names=set(),
+            )
+            self.assertIn("code_strategy", b_backend["active_studios"])
+            self.assertNotIn(
+                "apps_web_ui",
+                b_backend["active_studios"],
+                f"Workspace-only signals must not pollute backend task with apps_web_ui: {b_backend['active_studios']}",
+            )
+
+            # Pure CAD task inside React workspace must also stay unpolluted
+            b_cad = arena_core.detect_and_blend_studios(
+                "Model a parametric Build123d STEP aluminum bracket and run FEA structural stress analysis",
+                tmp_ws,
+                self.profiles,
+                enabled_mcp_names=set(),
+                installed_skill_names=set(),
+            )
+            self.assertIn("3d_webgl", b_cad["active_studios"])
+            self.assertNotIn("apps_web_ui", b_cad["active_studios"])
+
+            # Genuine hybrid UI + backend task STILL activates both studios cleanly
+            b_hybrid = arena_core.detect_and_blend_studios(
+                "Refactor Python SQLite API and redesign the responsive React web UI dashboard",
+                tmp_ws,
+                self.profiles,
+                enabled_mcp_names=set(),
+                installed_skill_names=set(),
+            )
+            self.assertIn("code_strategy", b_hybrid["active_studios"])
+            self.assertIn("apps_web_ui", b_hybrid["active_studios"])
+            self.assertTrue(b_hybrid["is_hybrid"])
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
+    def test_46_p0_hybrid_studio_round_robin_mandatory_skills(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_p0_roundrobin_")
+        try:
+            # 1. Synthetic 3-studio hybrid where primary alone has 14 skills: round-robin must preserve >= 4 per studio
+            mod_profiles = copy.deepcopy(self.profiles)
+            s1 = [f"alpha-mand-{i:02d}" for i in range(14)]
+            s2 = [f"beta-mand-{i:02d}" for i in range(14)]
+            s3 = [f"gamma-mand-{i:02d}" for i in range(14)]
+            mod_profiles["studios"]["apps_web_ui"]["mandatory_local_skills"] = list(s1)
+            mod_profiles["studios"]["code_strategy"]["mandatory_local_skills"] = list(s2)
+            mod_profiles["studios"]["games"]["mandatory_local_skills"] = list(s3)
+            all_installed = set(s1) | set(s2) | set(s3)
+
+            blend = arena_core.detect_and_blend_studios(
+                "Build responsive web UI with Python backend and 2D game loop",
+                tmp_ws,
+                mod_profiles,
+                explicit_studios=["apps_web_ui", "code_strategy", "games"],
+                enabled_mcp_names=set(),
+                installed_skill_names=all_installed,
+            )
+            mand = blend["mandatory_local_skills"]
+            self.assertEqual(len(mand), 14)
+            self.assertGreaterEqual(sum(1 for sk in mand if sk in s1), 4, f"Studio 1 starved: {mand}")
+            self.assertGreaterEqual(sum(1 for sk in mand if sk in s2), 4, f"Studio 2 starved: {mand}")
+            self.assertGreaterEqual(sum(1 for sk in mand if sk in s3), 4, f"Studio 3 starved: {mand}")
+            self.assertEqual(set(mand[:3]), {s1[0], s2[0], s3[0]}, f"Expected round-robin interleaving: {mand[:3]}")
+
+            # 2. Real studio_profiles.json hybrid preserves top mandatory skills of every active studio
+            real_sids = ("apps_web_ui", "code_strategy", "video_motion")
+            real_installed = {
+                sk for sid in real_sids for sk in self.profiles["studios"][sid]["mandatory_local_skills"]
+            }
+            real_blend = arena_core.detect_and_blend_studios(
+                "Build web UI with Python API and 60fps launch video",
+                tmp_ws,
+                self.profiles,
+                explicit_studios=list(real_sids),
+                enabled_mcp_names=set(),
+                installed_skill_names=real_installed,
+            )
+            real_mand = real_blend["mandatory_local_skills"]
+            self.assertLessEqual(len(real_mand), 14)
+            for sid in real_sids:
+                top_two = self.profiles["studios"][sid]["mandatory_local_skills"][:2]
+                for sk in top_two:
+                    self.assertIn(sk, real_mand, f"Top mandatory skill {sk} from {sid} dropped in hybrid blend")
+
+            # 3. discover_installed_skills excludes 'foxswarm' alongside 'max-quality-arena'
+            g_dir = os.path.join(tmp_ws, "global_skills")
+            for name in ("foxswarm", "max-quality-arena", "keep-valid-skill"):
+                sdir = os.path.join(g_dir, name)
+                os.makedirs(sdir, exist_ok=True)
+                with open(os.path.join(sdir, "SKILL.md"), "w", encoding="utf-8") as f:
+                    f.write(f"---\nname: {name}\ndescription: Skill {name}\n---\n")
+            disc_sk = arena_core.discover_installed_skills(
+                work_dir=tmp_ws, plugins_dir=os.path.join(tmp_ws, "no_plugins"), global_skills_dir=g_dir
+            )
+            self.assertIn("keep-valid-skill", disc_sk)
+            self.assertNotIn("foxswarm", disc_sk)
+            self.assertNotIn("max-quality-arena", disc_sk)
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
+    def test_47_p0_mcp_gateway_cache_collision_prefixing(self):
+        tmp = tempfile.mkdtemp(prefix="foxswarm_p0_gwcache_")
+        try:
+            cfg_root = os.path.join(tmp, "config")
+            plugins_dir = os.path.join(cfg_root, "plugins")
+            gw_dir = os.path.join(tmp, "mcp-lazy-gateway", "data")
+            os.makedirs(plugins_dir, exist_ok=True)
+            os.makedirs(gw_dir, exist_ok=True)
+
+            with open(os.path.join(cfg_root, "mcp_config.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"mcp-gateway": {"command": "bun", "args": ["index.ts"]}}}, f)
+
+            gw_reg = os.path.join(gw_dir, "registry.json")
+            with open(gw_reg, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "servers": {
+                            "blender": {"enabled": True},
+                            "ffmpeg-skill": {"enabled": True},
+                            "supabase": {"enabled": True},
+                            "sqlite-gamedata": {"enabled": True},
+                            "disabled-srv": {"enabled": False},
+                        }
+                    },
+                    f,
+                )
+
+            gw_cache = os.path.join(gw_dir, "cache.json")
+            with open(gw_cache, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 1,
+                        "servers": {
+                            "blender": {
+                                "serverName": "blender",
+                                "tools": [
+                                    {"name": "look", "description": "Inspect viewport"},
+                                    {"name": "execute_blender_code", "description": "Run Python in Blender"},
+                                ],
+                            },
+                            "ffmpeg-skill": {
+                                "serverName": "ffmpeg-skill",
+                                "tools": [
+                                    {"name": "look", "description": "Extract video frames"},
+                                    {"name": "probe", "description": "Probe media streams"},
+                                ],
+                            },
+                            "supabase": {
+                                "serverName": "supabase",
+                                "tools": [
+                                    {"name": "list_tables", "description": "List Postgres tables"},
+                                    {"name": "execute_sql", "description": "Run SQL"},
+                                ],
+                            },
+                            "sqlite-gamedata": {
+                                "serverName": "sqlite-gamedata",
+                                "tools": [
+                                    {"name": "list_tables", "description": "List SQLite tables"},
+                                    {"name": "read_query", "description": "Query SQLite"},
+                                ],
+                            },
+                            "disabled-srv": {
+                                "serverName": "disabled-srv",
+                                "tools": [{"name": "secret_tool", "description": "Disabled"}],
+                            },
+                        },
+                    },
+                    f,
+                )
+
+            disc = arena_core.discover_installed_mcps(
+                config_root=cfg_root,
+                gateway_registry_path=gw_reg,
+                plugins_dir=plugins_dir,
+            )
+            for srv in ("blender", "ffmpeg-skill", "supabase", "sqlite-gamedata"):
+                self.assertIn(srv, disc["names"])
+            self.assertNotIn("disabled-srv", disc["names"])
+
+            # Verify transport_parent='mcp-gateway' and disambiguated colliding tool prefixes
+            def _walk_dicts(obj):
+                if isinstance(obj, dict):
+                    yield obj
+                    for v in obj.values():
+                        yield from _walk_dicts(v)
+                elif isinstance(obj, (list, tuple, set)):
+                    for item in obj:
+                        yield from _walk_dicts(item)
+
+            has_gw_parent = any(d.get("transport_parent") == "mcp-gateway" for d in _walk_dicts(disc))
+            self.assertTrue(has_gw_parent, f"Expected transport_parent='mcp-gateway' in discovered MCP metadata: {disc}")
+
+            blob = json.dumps(disc, default=lambda o: sorted(o) if isinstance(o, set) else str(o))
+            for prefixed in ("blender__look", "ffmpeg-skill__look", "supabase__list_tables", "sqlite-gamedata__list_tables"):
+                self.assertIn(prefixed, blob, f"Missing disambiguated gateway tool prefix '{prefixed}' in discovery output")
+            self.assertNotIn("blender__execute_blender_code", blob, "Unique tool must not be spuriously prefixed")
+            self.assertNotIn("supabase__execute_sql", blob, "Unique tool must not be spuriously prefixed")
+
+            # Missing cache.json degrades gracefully without error
+            os.remove(gw_cache)
+            disc_nocache = arena_core.discover_installed_mcps(
+                config_root=cfg_root,
+                gateway_registry_path=gw_reg,
+                plugins_dir=plugins_dir,
+            )
+            self.assertIn("blender", disc_nocache["names"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

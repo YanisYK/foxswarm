@@ -66,13 +66,15 @@ function buildStaticAssets(injectPreload) {
     .replace('<!-- HEAD_ASSETS -->', () => headTags)
     .replace('<!-- BODY_SCRIPTS -->', () => bodyTags);
 
+  const logoBuf = readFileSync(join(assetsDir, 'logo.svg'));
+
   const map = new Map([
     ['/', { body: indexHtml, contentType: 'text/html; charset=utf-8', cache: 'no-cache' }],
     ['/styles.css', { body: cssBuf, contentType: 'text/css; charset=utf-8', cache: 'public, max-age=31536000, immutable' }],
     ['/graph.js', { body: graphBuf, contentType: 'application/javascript; charset=utf-8', cache: 'public, max-age=31536000, immutable' }],
     ['/app.js', { body: appBuf, contentType: 'application/javascript; charset=utf-8', cache: 'public, max-age=31536000, immutable' }],
-    ['/logo.svg', { body: readFileSync(join(assetsDir, 'logo.svg')), contentType: 'image/svg+xml', cache: 'public, max-age=86400' }],
-    ['/favicon.ico', { body: readFileSync(join(assetsDir, 'logo.svg')), contentType: 'image/svg+xml', cache: 'public, max-age=86400' }],
+    ['/logo.svg', { body: logoBuf, contentType: 'image/svg+xml', cache: 'public, max-age=86400' }],
+    ['/favicon.ico', { body: logoBuf, contentType: 'image/svg+xml', cache: 'public, max-age=86400' }],
   ]);
 
   for (const [route, buf, mime] of mascotEntries) {
@@ -186,22 +188,42 @@ function handleApiRoute(pathname, params, defaultConvId = '') {
     };
   }
   if (pathname === '/api/artifact') {
-    const art = readSafeArtifact(params.runId || '', params.artifactId || '');
+    const art = readSafeArtifact(params.runId || '', params.artifactId || '', { includeDataUri: false });
     if (!art) {
       return {
         status: 404,
         contentType: 'application/json; charset=utf-8',
         body: '{"error":"artifact_not_found"}',
+        headers: { 'X-Content-Type-Options': 'nosniff' },
       };
     }
     return {
       status: 200,
       contentType: art.mime,
       body: art.buffer,
-      headers: { 'Cache-Control': 'no-store' },
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      },
     };
   }
   return null;
+}
+
+function isAllowedLocalHostHeader(hostHeader, expectedPort) {
+  if (hostHeader === undefined) return true;
+  if (typeof hostHeader !== 'string') return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed || /[\s/\\@]/.test(trimmed)) return false;
+  const m = trimmed.match(/^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/);
+  if (!m) return false;
+  if (m[2] !== undefined) {
+    const p = Number(m[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+    if (expectedPort > 0 && p !== expectedPort) return false;
+  }
+  return true;
 }
 
 async function runStandalone(port) {
@@ -210,13 +232,43 @@ async function runStandalone(port) {
   // Warm run index cache immediately on startup
   listRuns();
 
+  let boundPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 4389;
   const server = createServer((req, res) => {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    if (!isAllowedLocalHostHeader(req.headers?.host, boundPort)) {
+      res.writeHead(400, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end('{"error":"invalid_host"}');
+      return;
+    }
+
+    const rawUrl = typeof req.url === 'string' && req.url.length > 0 ? req.url : '/';
+    const baseOrigin = `http://127.0.0.1:${boundPort || 4389}`;
+    let url;
+    try {
+      if (rawUrl.startsWith('//') || rawUrl.includes('\0')) {
+        throw new TypeError('invalid_request_target');
+      }
+      url = new URL(rawUrl, baseOrigin);
+      if (url.origin !== baseOrigin) {
+        throw new TypeError('origin_mismatch');
+      }
+    } catch {
+      res.writeHead(400, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end('{"error":"bad_request"}');
+      return;
+    }
+
     if (req.method === 'GET' && staticMap.has(url.pathname)) {
       const asset = staticMap.get(url.pathname);
       res.writeHead(200, {
         'Content-Type': asset.contentType,
         'Cache-Control': asset.cache,
+        'X-Content-Type-Options': 'nosniff',
       });
       res.end(asset.body);
       return;
@@ -229,19 +281,27 @@ async function runStandalone(port) {
         res.writeHead(out.status || 200, {
           'Content-Type': out.contentType,
           'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
           ...(out.headers || {}),
         });
         res.end(out.body);
         return;
       }
     }
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(404, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end('Not found');
   });
 
   await new Promise((resolve) => {
-    server.listen(port, '127.0.0.1', () => {
-      console.log(`[foxswarm] standalone listening on http://127.0.0.1:${port}`);
+    server.listen(boundPort, '127.0.0.1', () => {
+      const addr = server.address();
+      if (addr && typeof addr === 'object' && addr.port) {
+        boundPort = addr.port;
+      }
+      console.log(`[foxswarm] standalone listening on http://127.0.0.1:${boundPort}`);
       resolve();
     });
   });
@@ -293,7 +353,8 @@ async function runAntigravitySidecar() {
 const isStandalone = process.argv.includes('--standalone');
 if (isStandalone) {
   const portIdx = process.argv.indexOf('--port');
-  const port = portIdx !== -1 && process.argv[portIdx + 1] ? Number(process.argv[portIdx + 1]) : 4389;
+  const parsedPort = portIdx !== -1 && process.argv[portIdx + 1] ? Number(process.argv[portIdx + 1]) : 4389;
+  const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 4389;
   runStandalone(port).catch((err) => {
     console.error('[foxswarm] fatal standalone error:', err);
     process.exit(1);

@@ -21,7 +21,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
 
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -591,8 +592,8 @@
       const { m } = preview[k];
       const acx = rowX + avR + k * step;
       out += `<circle cx="${acx.toFixed(1)}" cy="${avCy.toFixed(1)}" r="${avR.toFixed(1)}" fill="var(--g-node-bg)"/>`;
-      out += `<circle class="g-cluster-av-ring" cx="${acx.toFixed(1)}" cy="${avCy.toFixed(1)}" r="${avR.toFixed(1)}" fill="${m.tile}" stroke="var(--g-node-bg)" stroke-width="1.5"/>`;
-      out += `<image href="${m.src}" x="${(acx - imgS / 2).toFixed(1)}" y="${(avCy - imgS / 2).toFixed(1)}" width="${imgS}" height="${imgS}" preserveAspectRatio="xMidYMid meet"/>`;
+      out += `<circle class="g-cluster-av-ring" cx="${acx.toFixed(1)}" cy="${avCy.toFixed(1)}" r="${avR.toFixed(1)}" fill="${esc(m?.tile || 'var(--ar-fill)')}" stroke="var(--g-node-bg)" stroke-width="1.5"/>`;
+      out += `<image href="${esc(m?.src || '')}" x="${(acx - imgS / 2).toFixed(1)}" y="${(avCy - imgS / 2).toFixed(1)}" width="${imgS}" height="${imgS}" preserveAspectRatio="xMidYMid meet"/>`;
     }
     out += `<text class="${statCls}" x="${cx.toFixed(1)}" y="${(y + h - (isNet ? 7.5 : 8.5)).toFixed(1)}" text-anchor="middle">${esc(statText)}</text>`;
     if (isRunning) {
@@ -1354,15 +1355,15 @@
       const hasNative = Boolean(focusAg.conversation_id);
       const btnText = hasNative ? 'Open chat' : 'View details';
 
-      const avMedia = m.videoSrc
-        ? `<video src="${m.videoSrc}" poster="${m.src}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(m.shortRole)}"></video>`
-        : `<img src="${m.src}" alt="${esc(m.shortRole)}">`;
+      const avMedia = m?.videoSrc
+        ? `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(m.shortRole)}"></video>`
+        : `<img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">`;
 
       card.classList.remove('hidden');
       card.innerHTML = `
         <div class="msg-head">
           <div class="msg-author-row">
-            <span class="msg-av" style="background:${m.tile}">
+            <span class="msg-av" style="background:${esc(m?.tile || 'var(--ar-fill)')}">
               ${avMedia}
             </span>
             <span class="msg-author">${esc(focusAg.role)}</span>
@@ -1431,8 +1432,8 @@
           return `
             <div class="cluster-member" data-cluster-member="${esc(member.id)}">
               <div class="cluster-member-row">
-                <span class="cluster-member-av" style="background:${m.tile}">
-                  <img src="${m.src}" alt="${esc(m.shortRole)}">
+                <span class="cluster-member-av" style="background:${esc(m?.tile || 'var(--ar-fill)')}">
+                  <img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">
                   ${isMemberRunning ? '<span class="row-dot running" aria-hidden="true"></span>' : member.status === 'error' ? '<span class="row-dot error" aria-hidden="true"></span>' : ''}
                 </span>
                 <span class="cluster-member-main">
@@ -1878,8 +1879,8 @@
           nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${p.cx.toFixed(1)}" data-cy="${p.cy.toFixed(1)}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
           nodesSvg += `<title>${esc(ag.role)} · Click to inspect</title>`;
           nodesSvg += `<rect class="g-node-box" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h.toFixed(1)}" rx="9.5"/>`;
-          nodesSvg += `<rect x="${(p.x + tPadX).toFixed(1)}" y="${(p.y + tPadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7" fill="${m.tile}"/>`;
-          nodesSvg += `<image href="${m.src}" x="${(p.x + tPadX + iPad).toFixed(1)}" y="${(p.y + tPadY + iPad).toFixed(1)}" width="${imgSize}" height="${imgSize}"/>`;
+          nodesSvg += `<rect x="${(p.x + tPadX).toFixed(1)}" y="${(p.y + tPadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
+          nodesSvg += `<image href="${esc(m?.src || '')}" x="${(p.x + tPadX + iPad).toFixed(1)}" y="${(p.y + tPadY + iPad).toFixed(1)}" width="${imgSize}" height="${imgSize}"/>`;
           nodesSvg += `<circle cx="${(p.x + p.w - 3).toFixed(1)}" cy="${(p.y + 3).toFixed(1)}" r="3.0" fill="${dotColor}" stroke="var(--g-node-bg)" stroke-width="1.5"/>`;
           if (p.showGridLabel) {
             const rawLbl = compactNodeLabel(ag, shortName);
@@ -1919,8 +1920,8 @@
         nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
         nodesSvg += `<title>${esc(ag.role)} · Click to inspect</title>`;
         nodesSvg += `<rect class="g-node-box" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h.toFixed(1)}" rx="${rx}"/>`;
-        nodesSvg += `<rect x="${(p.x + tilePadX).toFixed(1)}" y="${(p.y + tilePadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7.5" fill="${m.tile}"/>`;
-        nodesSvg += `<image href="${m.src}" x="${(p.x + tilePadX + imgPad).toFixed(1)}" y="${(p.y + tilePadY + imgPad).toFixed(1)}" width="${imgSize}" height="${imgSize}"/>`;
+        nodesSvg += `<rect x="${(p.x + tilePadX).toFixed(1)}" y="${(p.y + tilePadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7.5" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
+        nodesSvg += `<image href="${esc(m?.src || '')}" x="${(p.x + tilePadX + imgPad).toFixed(1)}" y="${(p.y + tilePadY + imgPad).toFixed(1)}" width="${imgSize}" height="${imgSize}"/>`;
         nodesSvg += `<circle cx="${dotX.toFixed(1)}" cy="${dotY.toFixed(1)}" r="3.2" fill="${dotColor}" stroke="var(--g-node-bg)" stroke-width="1.5"/>`;
 
         if (bottomK > 0.05) {
@@ -2328,8 +2329,8 @@
         nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${n.cx.toFixed(1)}" data-cy="${n.cy.toFixed(1)}" data-r="${nr}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
         nodesSvg += `<title>${esc(ag.role)} · ${Number(ag.exchange_count || 1)} exchange(s) · Click to inspect</title>`;
         nodesSvg += `<rect class="g-node-box" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${nBoxS}" height="${nBoxS}" rx="${rx}"/>`;
-        nodesSvg += `<rect x="${(x + padT).toFixed(1)}" y="${(y + padT).toFixed(1)}" width="${nTileS}" height="${nTileS}" rx="${Math.max(5, rx - 3)}" fill="${m.tile}"/>`;
-        nodesSvg += `<image href="${m.src}" x="${(x + padT + padI).toFixed(1)}" y="${(y + padT + padI).toFixed(1)}" width="${nImgS}" height="${nImgS}"/>`;
+        nodesSvg += `<rect x="${(x + padT).toFixed(1)}" y="${(y + padT).toFixed(1)}" width="${nTileS}" height="${nTileS}" rx="${Math.max(5, rx - 3)}" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
+        nodesSvg += `<image href="${esc(m?.src || '')}" x="${(x + padT + padI).toFixed(1)}" y="${(y + padT + padI).toFixed(1)}" width="${nImgS}" height="${nImgS}"/>`;
         nodesSvg += `<circle cx="${(x + nBoxS - 3).toFixed(1)}" cy="${(y + 3).toFixed(1)}" r="${nr <= 15 ? '2.8' : '3.2'}" fill="${dotColor}" stroke="var(--g-node-bg)" stroke-width="1.5"/>`;
         if (n.showLabel !== false) {
           nodesSvg += `<text class="g-node-lbl" x="${lblX.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle">${esc(lbl)}</text>`;

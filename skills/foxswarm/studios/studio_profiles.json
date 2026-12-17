@@ -1755,13 +1755,19 @@
         },
         {
           "server": "sonarqube",
+          "aliases": [
+            "sonarqube_sonarqube"
+          ],
           "when": "SonarQube quality gate, duplication & CVE dependency audit",
           "tools": [
-            "sonar-analyze",
-            "sonar-quality-gate",
-            "sonar-dependency-risks",
-            "sonar-duplication",
-            "sonar-list-issues"
+            "run_advanced_code_analysis",
+            "analyze_file_list",
+            "analyze_code_snippet",
+            "get_project_quality_gate_status",
+            "search_dependency_risks",
+            "search_duplicated_files",
+            "get_duplications",
+            "search_sonar_issues_in_projects"
           ]
         }
       ],

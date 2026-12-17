@@ -29,6 +29,7 @@ import posixpath
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -707,16 +708,78 @@ def _parse_skill_frontmatter(raw_text):
     return {"name": meta.get("name", ""), "description": meta.get("description", "")[:220]}
 
 
-def _is_plugin_disabled(plugin_dir):
-    pj = os.path.join(plugin_dir, "plugin.json")
-    if not os.path.isfile(pj):
-        return False
-    try:
-        with open(pj, "r", encoding="utf-8", errors="ignore") as f:
-            data = json.load(f)
-        return isinstance(data, dict) and (data.get("disabled") is True or data.get("enabled") is False)
-    except (OSError, ValueError, TypeError):
-        return False
+_PLUGIN_MANIFEST_RELPATHS = (
+    "plugin.json",
+    os.path.join(".antigravity-plugin", "plugin.json"),
+    os.path.join(".gemini-plugin", "plugin.json"),
+    os.path.join(".claude-plugin", "plugin.json"),
+)
+
+
+def _read_plugin_manifest(plugin_dir):
+    for rel in _PLUGIN_MANIFEST_RELPATHS:
+        cand = os.path.join(plugin_dir, rel)
+        if os.path.isfile(cand):
+            data = _read_json_safe(cand)
+            if isinstance(data, dict):
+                return data
+    return {}
+
+
+def _load_plugin_enablement_overrides(config_root=None, plugins_dir=None):
+    """Read boolean plugin enable/disable overrides from config.json (best-effort, zero secrets exposed)."""
+    if config_root is not None:
+        cfg_root = config_root
+    elif plugins_dir is not None:
+        cfg_root = os.path.dirname(os.path.abspath(plugins_dir)) if plugins_dir else ""
+    else:
+        cfg_root = os.path.join(_GEMINI_DIR, "config")
+    if not cfg_root:
+        return {}
+    data = _read_json_safe(os.path.join(cfg_root, "config.json"))
+    if not isinstance(data, dict):
+        return {}
+    overrides = {}
+    raw_plugins = data.get("plugins")
+    if isinstance(raw_plugins, dict):
+        for pname, cfg in raw_plugins.items():
+            key = str(pname or "").strip()
+            if not key:
+                continue
+            if isinstance(cfg, bool):
+                overrides[key] = cfg
+            elif isinstance(cfg, dict):
+                if "enabled" in cfg and isinstance(cfg["enabled"], bool):
+                    overrides[key] = cfg["enabled"]
+                elif "disabled" in cfg and isinstance(cfg["disabled"], bool):
+                    overrides[key] = not cfg["disabled"]
+    raw_disabled = data.get("disabledPlugins") or data.get("disabled_plugins")
+    if isinstance(raw_disabled, list):
+        for item in raw_disabled:
+            key = str(item or "").strip()
+            if key and key not in overrides:
+                overrides[key] = False
+    return overrides
+
+
+def _is_plugin_disabled(plugin_dir, overrides=None):
+    pname = os.path.basename(os.path.normpath(plugin_dir))
+    if isinstance(overrides, dict) and overrides:
+        if pname in overrides:
+            return not bool(overrides[pname])
+        low_p = pname.lower()
+        for k, v in overrides.items():
+            if str(k).lower() == low_p:
+                return not bool(v)
+    if pname.endswith(".disabled") or os.path.isfile(os.path.join(plugin_dir, ".disabled")):
+        return True
+    data = _read_plugin_manifest(plugin_dir)
+    if isinstance(data, dict) and (data.get("disabled") is True or data.get("enabled") is False):
+        return True
+    return False
+
+
+_SELF_EXCLUDED_SKILLS = frozenset({"max-quality-arena", "foxswarm"})
 
 
 def discover_installed_skills(
@@ -724,10 +787,11 @@ def discover_installed_skills(
     extra_roots=None,
     plugins_dir=None,
     global_skills_dir=None,
+    config_root=None,
 ):
     """
     Dynamically scan ALL installed SKILL.md files with Antigravity precedence:
-    Project-local (.agent/skills, .gemini/skills) > Plugin skills > Global skills.
+    Project-local (.agents/skills, .agent/skills, .gemini/skills) > Plugin skills > Global skills.
     """
     skills = {}
     seen_roots = set()
@@ -759,6 +823,8 @@ def discover_installed_skills(
                 continue
             fm = _parse_skill_frontmatter(head)
             cname = fm["name"] or folder
+            if cname.lower() in _SELF_EXCLUDED_SKILLS or folder.lower() in _SELF_EXCLUDED_SKILLS:
+                continue
             skills[cname.lower()] = {
                 "name": cname,
                 "folder": folder,
@@ -776,13 +842,14 @@ def discover_installed_skills(
     for root in g_roots + list(extra_roots or []):
         _scan_root(root, "global", "global")
 
-    # 2. Plugin skills (override global on collision)
+    # 2. Plugin skills (override global on collision; honor config.json and manifest disablement)
     p_dir = PLUGINS_DIR_PATH if plugins_dir is None else plugins_dir
+    plugin_overrides = _load_plugin_enablement_overrides(config_root=config_root, plugins_dir=p_dir)
     if p_dir and os.path.isdir(p_dir):
         try:
             for pname in sorted(os.listdir(p_dir)):
                 pdir = os.path.join(p_dir, pname)
-                if os.path.isdir(pdir) and not _is_plugin_disabled(pdir):
+                if os.path.isdir(pdir) and not _is_plugin_disabled(pdir, overrides=plugin_overrides):
                     _scan_root(os.path.join(pdir, "skills"), "plugin", f"plugin:{pname}")
         except OSError:
             pass
@@ -791,8 +858,30 @@ def discover_installed_skills(
     if work_dir and os.path.isdir(work_dir):
         _scan_root(os.path.join(work_dir, ".gemini", "skills"), "project", "project:.gemini")
         _scan_root(os.path.join(work_dir, ".agent", "skills"), "project", "project:.agent")
+        _scan_root(os.path.join(work_dir, ".agents", "skills"), "project", "project:.agents")
 
     return skills
+
+
+def resolve_skill_paths_for_prompt(skill_names, discovered_skills=None):
+    """Map skill identifiers to exact discovered SKILL.md paths for Stage 1 Director reading."""
+    disc = discovered_skills if isinstance(discovered_skills, dict) else {}
+    by_folder = {}
+    for rec in disc.values():
+        if isinstance(rec, dict) and rec.get("folder"):
+            by_folder[str(rec["folder"]).strip().lower()] = rec
+    out = []
+    for sk in skill_names or []:
+        s = strip_long_dashes(str(sk or "").strip())
+        if not s:
+            continue
+        low = s.lower()
+        rec = disc.get(low) or by_folder.get(low)
+        if isinstance(rec, dict) and rec.get("path"):
+            out.append(f"{s}: {rec['path']}")
+        else:
+            out.append(s)
+    return out
 
 
 def format_discovered_skills_index(skills):
@@ -896,12 +985,13 @@ def discover_installed_mcps(
     config_root=None,
     gateway_registry_path=None,
     plugins_dir=None,
+    gateway_cache_path=None,
 ):
     """
     Dynamically discover installed MCP servers from:
     1. ~/.gemini/config/mcp_config.json (best-effort)
     2. Every enabled plugin under ~/.gemini/config/plugins/* (plugin.json + mcp_config.json/.mcp.json)
-    3. Optional lazy-gateway registry.json (silent skip when absent)
+    3. Optional lazy-gateway registry.json + sibling cache.json collision map (silent skip when absent)
     """
     cfg_root = os.path.join(_GEMINI_DIR, "config") if config_root is None else config_root
     if plugins_dir is not None:
@@ -911,13 +1001,14 @@ def discover_installed_mcps(
     else:
         p_dir = PLUGINS_DIR_PATH
     gw_path = GATEWAY_REGISTRY_PATH if gateway_registry_path is None else gateway_registry_path
+    plugin_overrides = _load_plugin_enablement_overrides(config_root=cfg_root, plugins_dir=p_dir)
 
     names = set()
     display = []
     seen_display = set()
     servers = {}
 
-    def _register(srv_name, display_label, source, aliases=None):
+    def _register(srv_name, display_label, source, aliases=None, extra=None):
         s_clean = str(srv_name or "").strip()
         if not s_clean:
             return
@@ -928,7 +1019,9 @@ def discover_installed_mcps(
         if display_label not in seen_display:
             seen_display.add(display_label)
             display.append(display_label)
-        servers.setdefault(s_clean, {"name": s_clean, "source": source, "aliases": list(aliases or ())})
+        rec = servers.setdefault(s_clean, {"name": s_clean, "source": source, "aliases": list(aliases or ())})
+        if isinstance(extra, dict):
+            rec.update(extra)
 
     # 1. Direct config mcp_config.json
     if cfg_root:
@@ -945,9 +1038,9 @@ def discover_installed_mcps(
             plugin_entries = []
         for pname in plugin_entries:
             pdir = os.path.join(p_dir, pname)
-            if not os.path.isdir(pdir) or _is_plugin_disabled(pdir):
+            if not os.path.isdir(pdir) or _is_plugin_disabled(pdir, overrides=plugin_overrides):
                 continue
-            pjson = _read_json_safe(os.path.join(pdir, "plugin.json")) or {}
+            pjson = _read_plugin_manifest(pdir)
             plugin_id = str((pjson.get("name") if isinstance(pjson, dict) else "") or pname).strip()
             found_srvs = []
             if isinstance(pjson, dict):
@@ -977,14 +1070,107 @@ def discover_installed_mcps(
                 label = f"{namespaced} [plugin]" if srv_key.lower() == plugin_id.lower() else f"{srv_key} [plugin:{plugin_id}]"
                 _register(srv_key, label, f"plugin:{plugin_id}", aliases=[namespaced] if namespaced != srv_key else [])
 
-    # 3. Optional local lazy-gateway registry.json (silent skip if absent)
+    # 3. Optional local lazy-gateway registry.json + sibling cache.json collision resolution
+    gw_enabled_names = []
     if gw_path and os.path.isfile(gw_path):
         reg_data = _read_json_safe(gw_path)
         for srv_name, keep_warm in _extract_mcp_servers_from_dict(reg_data):
+            gw_enabled_names.append(srv_name)
             tag = " [keepWarm]" if keep_warm else ""
-            _register(srv_name, f"{srv_name}{tag}", "gateway_registry")
+            _register(
+                srv_name,
+                f"{srv_name}{tag}",
+                "gateway_registry",
+                extra={"transport_parent": "mcp-gateway"},
+            )
 
-    return {"names": names, "display": display, "servers": servers}
+    gateway_active = bool(gw_enabled_names)
+    gateway_collisions = {}
+    gateway_tool_overrides = {}
+    if gateway_active:
+        cache_path = (
+            gateway_cache_path
+            if gateway_cache_path is not None
+            else os.path.join(os.path.dirname(os.path.abspath(gw_path)), "cache.json")
+        )
+        cache_data = _read_json_safe(cache_path) if cache_path else None
+        cache_servers = cache_data.get("servers") if isinstance(cache_data, dict) else None
+        if isinstance(cache_servers, dict):
+            raw_tool_owners = {}
+            tools_by_server = {}
+            for srv_name in sorted(set(gw_enabled_names)):
+                sc = cache_servers.get(srv_name)
+                if not isinstance(sc, dict):
+                    continue
+                raw_tools = []
+                for entry in sc.get("tools") or []:
+                    if isinstance(entry, dict):
+                        t_name = str(entry.get("name") or "").strip()
+                    elif isinstance(entry, str):
+                        t_name = entry.strip()
+                    else:
+                        t_name = ""
+                    if t_name:
+                        raw_tools.append(t_name)
+                        owners = raw_tool_owners.setdefault(t_name, [])
+                        if srv_name not in owners:
+                            owners.append(srv_name)
+                tools_by_server[srv_name] = raw_tools
+
+            for raw_t, owners in sorted(raw_tool_owners.items()):
+                if len(owners) > 1:
+                    gateway_collisions[raw_t] = list(owners)
+
+            for srv_name, raw_tools in tools_by_server.items():
+                colliding_map = {}
+                tool_map = {}
+                for raw_t in raw_tools:
+                    if raw_t in gateway_collisions:
+                        prefixed = f"{srv_name}__{raw_t}"
+                        colliding_map[raw_t] = prefixed
+                        tool_map[raw_t] = prefixed
+                    else:
+                        tool_map[raw_t] = raw_t
+                if colliding_map:
+                    gateway_tool_overrides[srv_name] = colliding_map
+                srv_rec = servers.get(srv_name)
+                if isinstance(srv_rec, dict):
+                    srv_rec["transport_parent"] = "mcp-gateway"
+                    srv_rec["colliding_tools"] = colliding_map
+                    srv_rec["tool_map"] = tool_map
+
+    routing_hint = ""
+    if gateway_active:
+        sample_pairs = []
+        for srv_name in sorted(gateway_tool_overrides.keys()):
+            for _raw, pref in sorted(gateway_tool_overrides[srv_name].items()):
+                sample_pairs.append(pref)
+                if len(sample_pairs) >= 6:
+                    break
+            if len(sample_pairs) >= 6:
+                break
+        if sample_pairs:
+            routing_hint = (
+                "Gateway routing: gateway-backed MCP servers run via mcp-gateway; "
+                "use disambiguated '<server>__<tool>' names on colliding tools (e.g. "
+                + ", ".join(sample_pairs)
+                + ")."
+            )
+        else:
+            routing_hint = (
+                "Gateway routing: gateway-backed MCP servers run via mcp-gateway "
+                "(shared tool names across servers use '<server>__<tool>')."
+            )
+
+    return {
+        "names": names,
+        "display": display,
+        "servers": servers,
+        "gateway_active": gateway_active,
+        "gateway_collisions": gateway_collisions,
+        "gateway_tool_overrides": gateway_tool_overrides,
+        "routing_hint": routing_hint,
+    }
 
 
 def _scan_repo_structure(work_dir, max_files=2000, max_depth=4):
@@ -1177,13 +1363,36 @@ def _python_has_playwright(py_exe):
             return importlib.util.find_spec("playwright") is not None
     except Exception:
         pass
-    py_dir = os.path.dirname(os.path.realpath(py_exe))
-    for cand in (
-        os.path.join(py_dir, "Lib", "site-packages", "playwright"),
-        os.path.join(os.path.dirname(py_dir), "lib", "site-packages", "playwright"),
+    base_dirs = []
+    for raw_dir in (
+        os.path.dirname(os.path.abspath(py_exe)),
+        os.path.dirname(os.path.realpath(py_exe)),
     ):
-        if os.path.isdir(cand):
-            return True
+        if raw_dir and raw_dir not in base_dirs:
+            base_dirs.append(raw_dir)
+    for py_dir in base_dirs:
+        parent_dir = os.path.dirname(py_dir)
+        for cand in (
+            os.path.join(py_dir, "Lib", "site-packages", "playwright"),
+            os.path.join(parent_dir, "Lib", "site-packages", "playwright"),
+            os.path.join(parent_dir, "lib", "site-packages", "playwright"),
+        ):
+            if os.path.isdir(cand):
+                return True
+        for lib_name in ("lib", "lib64"):
+            lib_root = os.path.join(parent_dir, lib_name)
+            if not os.path.isdir(lib_root):
+                continue
+            try:
+                sub_entries = os.listdir(lib_root)
+            except OSError:
+                continue
+            for entry in sub_entries:
+                if not entry.startswith("python"):
+                    continue
+                for pkg_dir in ("site-packages", "dist-packages"):
+                    if os.path.isdir(os.path.join(lib_root, entry, pkg_dir, "playwright")):
+                        return True
     return False
 
 
@@ -1368,6 +1577,7 @@ def load_local_ecosystem_context(
         extra_roots=extra_skill_roots,
         plugins_dir=plugins_dir,
         global_skills_dir=global_skills_dir,
+        config_root=config_root,
     )
     skills_index_text = format_discovered_skills_index(discovered_skills)
     if not skills_index_text and skills_index_path and os.path.isfile(skills_index_path):
@@ -1392,6 +1602,10 @@ def load_local_ecosystem_context(
         | {r["folder"].lower() for r in discovered_skills.values()}
     )
     facts["installed_mcps"] = mcp_info["servers"]
+    facts["mcp_gateway_active"] = bool(mcp_info.get("gateway_active"))
+    facts["mcp_gateway_collisions"] = dict(mcp_info.get("gateway_collisions") or {})
+    facts["mcp_gateway_tool_overrides"] = dict(mcp_info.get("gateway_tool_overrides") or {})
+    facts["mcp_routing_hint"] = str(mcp_info.get("routing_hint") or "")
 
     entries = facts["entries"]
     deps = facts["package_json_deps"]
@@ -1571,6 +1785,15 @@ def detect_and_blend_studios(
             key=lambda kv: (kv[1]["total_score"], kv[1]["task_score"], kv[0]),
             reverse=True,
         )
+        # Prevent workspace-only apps_web_ui signals (package.json/css/tsx) from hijacking
+        # or polluting a task that explicitly targets another domain with zero apps_web_ui keywords.
+        if (
+            ranked
+            and ranked[0][0] == "apps_web_ui"
+            and ranked[0][1]["task_score"] <= 0.0
+            and any(sid != "apps_web_ui" and info["task_score"] >= 3.0 for sid, info in ranked[1:])
+        ):
+            ranked = [item for item in ranked if item[0] != "apps_web_ui"]
         active_ids = []
         if ranked and ranked[0][1]["total_score"] >= 2.0:
             primary_id, primary_info = ranked[0]
@@ -1579,6 +1802,8 @@ def detect_and_blend_studios(
             for sid, info in ranked[1:]:
                 if len(active_ids) >= 3:
                     break
+                if sid == "apps_web_ui" and info["task_score"] <= 0.0:
+                    continue
                 if (info["total_score"] >= 3.0 and info["total_score"] >= 0.45 * primary_score) or info["task_score"] >= 6.0:
                     active_ids.append(sid)
         if not active_ids:
@@ -1615,7 +1840,10 @@ def detect_and_blend_studios(
                 return hit
         return None
 
-    merged_mandatory_skills = []
+    installed_mcps_map = facts.get("installed_mcps") if isinstance(facts.get("installed_mcps"), dict) else {}
+    installed_mcps_lower = {str(k).lower(): v for k, v in installed_mcps_map.items() if isinstance(v, dict)}
+
+    mandatory_by_studio = {}
     uninstalled_mandatory_skills = []
     merged_situational_skills = {}
     merged_mcps_by_server = {}
@@ -1641,14 +1869,16 @@ def detect_and_blend_studios(
         if rc < min_render_concurrency:
             min_render_concurrency = rc
 
+        studio_mandatory = []
         for sk in prof.get("mandatory_local_skills", []):
             if _is_excluded_scoped_item(sk):
                 continue
             if sk.lower() in installed_set:
-                if sk not in merged_mandatory_skills:
-                    merged_mandatory_skills.append(sk)
+                if sk not in studio_mandatory:
+                    studio_mandatory.append(sk)
             elif sk not in uninstalled_mandatory_skills:
                 uninstalled_mandatory_skills.append(sk)
+        mandatory_by_studio[sid] = studio_mandatory
 
         for track_name, sk_list in prof.get("situational_local_skills", {}).items():
             filtered = [
@@ -1663,19 +1893,28 @@ def detect_and_blend_studios(
             resolved_srv = _resolve_installed_mcp(mcp_entry)
             if not resolved_srv:
                 continue
+            srv_meta = installed_mcps_map.get(resolved_srv) or installed_mcps_lower.get(resolved_srv.lower()) or {}
+            col_overrides = srv_meta.get("colliding_tools") if isinstance(srv_meta.get("colliding_tools"), dict) else {}
+            transport_parent = str(srv_meta.get("transport_parent") or "").strip()
+            resolved_tools = [col_overrides.get(t, t) for t in (mcp_entry.get("tools") or [])]
             if resolved_srv not in merged_mcps_by_server:
-                merged_mcps_by_server[resolved_srv] = {
+                entry_obj = {
                     "server": resolved_srv,
                     "when": mcp_entry.get("when", "always"),
-                    "tools": list(mcp_entry.get("tools", [])),
+                    "tools": _dedupe_str_list(resolved_tools),
                 }
+                if transport_parent:
+                    entry_obj["transport_parent"] = transport_parent
+                merged_mcps_by_server[resolved_srv] = entry_obj
             else:
                 existing = merged_mcps_by_server[resolved_srv]
                 if mcp_entry.get("when") == "always":
                     existing["when"] = "always"
                 elif existing["when"] != "always" and mcp_entry.get("when") not in existing["when"]:
                     existing["when"] = f"{existing['when']} | {mcp_entry.get('when')}"
-                existing["tools"] = _dedupe_str_list(existing["tools"] + list(mcp_entry.get("tools", [])))
+                existing["tools"] = _dedupe_str_list(existing["tools"] + resolved_tools)
+                if transport_parent and not existing.get("transport_parent"):
+                    existing["transport_parent"] = transport_parent
 
         merged_billing_rules.extend(prof.get("billing_and_tool_rules", []))
         raw_grounding = list(prof.get("pre_creation_grounding", []))
@@ -1711,6 +1950,40 @@ def detect_and_blend_studios(
             "below_80_reject_or_prototype": rub.get("below_80_reject_or_prototype", ""),
         }
 
+    # Round-robin mandatory skill allocation across active studios so hybrid secondary studios are never starved
+    merged_mandatory_skills = []
+    seen_mandatory = set()
+    per_studio_lists = [mandatory_by_studio.get(sid, []) for sid in active_ids]
+    max_studio_sk = max((len(lst) for lst in per_studio_lists), default=0)
+    for idx in range(max_studio_sk):
+        for lst in per_studio_lists:
+            if idx < len(lst):
+                sk = lst[idx]
+                sk_low = sk.lower()
+                if sk_low not in seen_mandatory:
+                    seen_mandatory.add(sk_low)
+                    merged_mandatory_skills.append(sk)
+
+    # Focused gateway routing hint highlighting disambiguated tools used by active studios
+    active_prefixed_tools = []
+    gw_backed_active = []
+    for m_obj in merged_mcps_by_server.values():
+        if m_obj.get("transport_parent") == "mcp-gateway":
+            gw_backed_active.append(m_obj["server"])
+            for t in m_obj.get("tools") or []:
+                if "__" in t and t not in active_prefixed_tools:
+                    active_prefixed_tools.append(t)
+    if active_prefixed_tools:
+        mcp_routing_hint = (
+            "Gateway routing: active studio MCPs ("
+            + ", ".join(gw_backed_active[:6])
+            + ") run via mcp-gateway; call colliding tools as "
+            + ", ".join(active_prefixed_tools[:8])
+            + "."
+        )
+    else:
+        mcp_routing_hint = str(facts.get("mcp_routing_hint") or "")
+
     is_hybrid = len(active_ids) >= 2
     if is_hybrid:
         merged_gates.append(
@@ -1741,6 +2014,7 @@ def detect_and_blend_studios(
         "recommended_uninstalled_skills": uninstalled_mandatory_skills,
         "situational_local_skills": merged_situational_skills,
         "mandatory_mcp_servers": list(merged_mcps_by_server.values()),
+        "mcp_routing_hint": mcp_routing_hint,
         "billing_and_tool_rules": _dedupe_str_list(merged_billing_rules),
         "pre_creation_grounding_by_studio": grounding_by_studio,
         "pre_creation_grounding": _dedupe_str_list(merged_grounding),
@@ -1759,6 +2033,31 @@ def detect_and_blend_studios(
 # ---------------------------------------------------------------------------
 # RAM TUNING
 # ---------------------------------------------------------------------------
+def _parse_macos_vm_stat_gb(vm_stat_output):
+    """Parse macOS vm_stat output into available physical RAM in GB (free + inactive + speculative)."""
+    if not vm_stat_output:
+        return None
+    text = str(vm_stat_output)
+    m_ps = re.search(r"page size of\s+(\d+)\s+bytes", text, re.I)
+    page_size = int(m_ps.group(1)) if m_ps else 4096
+    pages = {}
+    for ln in text.splitlines():
+        if ":" not in ln:
+            continue
+        label, val = ln.split(":", 1)
+        m_num = re.search(r"(\d+)", val)
+        if m_num:
+            pages[label.strip().lower()] = int(m_num.group(1))
+    avail_pages = (
+        pages.get("pages free", 0)
+        + pages.get("pages inactive", 0)
+        + pages.get("pages speculative", 0)
+    )
+    if avail_pages <= 0:
+        return None
+    return round((avail_pages * page_size) / (1024 ** 3), 2)
+
+
 def get_free_ram_gb():
     """Read live available physical RAM in GB across Windows, Linux, and macOS."""
     if os.name == "nt":
@@ -1793,7 +2092,26 @@ def get_free_ram_gb():
             pass
     else:
         try:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            vm_out = subprocess.check_output(
+                ["vm_stat"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+            parsed_gb = _parse_macos_vm_stat_gb(vm_out)
+            if parsed_gb is not None:
+                return parsed_gb
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            ).strip()
             total_gb = int(out) / (1024 ** 3)
             return round(max(2.0, total_gb * 0.45), 2)
         except Exception:
@@ -1909,7 +2227,7 @@ def filter_skills_index_for_studios(
             continue
         matches = re.findall(r"\*\*([^*]+)\*\*|`([^`]+)`", stripped)[:2]
         cand_names = [(a or b or "").strip().lower() for a, b in matches if (a or b or "").strip()]
-        if not cand_names or any(n == "max-quality-arena" for n in cand_names):
+        if not cand_names or any(n in _SELF_EXCLUDED_SKILLS for n in cand_names):
             continue
         norm_line = normalize_text(stripped)
         kw_score = sum(1 for w in task_words if w in norm_line)
@@ -1937,10 +2255,21 @@ def filter_skills_index_for_studios(
     return header + "\n".join(deduped)
 
 
+_EXPLICIT_AGENT_MODIFIERS = (
+    r"(?:parallel|paralleles?|concurrent|independent|independants?|"
+    r"specialist|specialistes?|autonomous|autonomes?|dedicated|dedies?|"
+    r"ai|ia|swarm|foxswarm)"
+)
+_EXPLICIT_AGENT_COUNT_RE = re.compile(
+    r"\b(\d{1,3})(?:\s+(?:" + _EXPLICIT_AGENT_MODIFIERS + r"\s+){1,2}|\s*)"
+    r"(?:sub[\s-]?agents?|sous[\s-]?agents?|agents?)\b"
+)
+
+
 def parse_explicit_agent_count(raw_task):
-    """Detect when a user explicitly asks for N agents (e.g. '20 agents', '50 agents', 'use 12 sub-agents')."""
+    """Detect explicit N-agent swarm requests (uncapped, ignoring domain nouns like tracks/workers/pistes)."""
     txt = normalize_text(raw_task)
-    m = re.search(r"\b(\d{1,3})\s*(?:sub[\s-]?agents?|agents?|workers?|pistes?|tracks?)\b", txt)
+    m = _EXPLICIT_AGENT_COUNT_RE.search(txt)
     if not m:
         return None
     val = int(m.group(1))
@@ -2873,16 +3202,35 @@ def format_preflight_markdown(preflight):
     wp = preflight.get("web_probe") or {}
     if wp.get("status") and wp.get("status") != "skipped":
         w_errs = list(wp.get("console_errors") or []) + list(wp.get("page_errors") or [])
-        ovf = wp.get("horizontal_overflow") or []
+        ovf = list(wp.get("horizontal_overflow") or [])
         lines.append(
             f"- Web headless probe ({wp.get('status')}): "
             f"{len(w_errs)} console/page error(s), {len(ovf)} overflow hit(s)"
         )
+        for err in w_errs[:4]:
+            lines.append(f"  - Web error: {truncate_clean_boundary(strip_long_dashes(str(err)), 200)}")
+        for hit in ovf[:4]:
+            lines.append(f"  - Overflow: {truncate_clean_boundary(strip_long_dashes(str(hit)), 200)}")
 
     mp = preflight.get("media_probe") or {}
     if mp.get("status") and mp.get("status") != "skipped":
-        m_issues = mp.get("issues") or []
-        lines.append(f"- Media FFmpeg probe ({mp.get('status')}): {len(m_issues)} issue(s)")
+        m_errs = list(mp.get("errors") or [])
+        m_lufs = list(mp.get("loudness_warnings") or [])
+        m_legacy = list(mp.get("issues") or [])
+        m_all = _dedupe_str_list(m_errs + m_lufs + m_legacy)
+        lines.append(
+            f"- Media FFmpeg probe ({mp.get('status')}): "
+            f"{len(m_all)} issue(s) ({len(m_errs)} error(s), {len(m_lufs)} loudness warning(s))"
+        )
+        for item in m_all[:6]:
+            lines.append(f"  - {truncate_clean_boundary(strip_long_dashes(str(item)), 200)}")
+        for mf in (mp.get("files") or [])[:4]:
+            if isinstance(mf, dict) and mf.get("path"):
+                dims = f"{mf.get('width', 0)}x{mf.get('height', 0)}" if mf.get("width") else "audio-only"
+                lufs_str = f", {mf['integrated_lufs']} LUFS" if mf.get("integrated_lufs") is not None else ""
+                lines.append(
+                    f"  - Media: {strip_long_dashes(str(mf['path']))} ({dims}, {mf.get('fps', 0)} fps, {mf.get('duration_s', 0)}s{lufs_str})"
+                )
 
     diff_stat = str(preflight.get("git_diff_stat") or "").strip()
     if diff_stat:
@@ -3554,7 +3902,7 @@ def probe_animated_media_assets(
                 continue
         elif ext_low in (".mp4", ".webm", ".mov") and ffprobe_exe:
             try:
-                pr = subprocess.run(
+                pr = run_subprocess_bounded(
                     [
                         ffprobe_exe,
                         "-v",
@@ -3567,10 +3915,8 @@ def probe_animated_media_assets(
                         "json",
                         abs_p,
                     ],
-                    capture_output=True,
-                    text=True,
                     timeout=8,
-                    creationflags=NO_WINDOW_FLAGS,
+                    text=True,
                 )
                 if pr.returncode == 0 and pr.stdout.strip():
                     data = json.loads(pr.stdout)
@@ -3613,15 +3959,64 @@ def probe_animated_media_assets(
 
 
 _WEB_PROBE_CHILD_SCRIPT = r"""
-import json, pathlib, sys
+import functools, http.server, json, os, pathlib, sys, threading, urllib.parse
 payload = json.loads(sys.stdin.read() or "{}")
 files = payload.get("files") or []
+work_dir = str(payload.get("work_dir") or "").strip()
 out = {"status": "ok", "reason": "", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}
 try:
     from playwright.sync_api import sync_playwright
 except Exception:
     print(json.dumps({"status": "skipped", "reason": "tool_not_installed", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}))
     sys.exit(0)
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map)
+    extensions_map.update({
+        ".js": "application/javascript",
+        ".mjs": "application/javascript",
+        ".css": "text/css",
+        ".svg": "image/svg+xml",
+        ".json": "application/json",
+        ".wasm": "application/wasm",
+    })
+    def log_message(self, format, *args):
+        return
+
+class _ProbeHttpServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+servers = {}
+
+def _get_url_for_file(abs_path):
+    real_f = os.path.realpath(abs_path)
+    serve_root = os.path.dirname(real_f)
+    rel_posix = os.path.basename(real_f)
+    if work_dir and os.path.isdir(work_dir):
+        real_w = os.path.realpath(work_dir)
+        try:
+            if os.path.commonpath([real_w, real_f]) == real_w:
+                serve_root = real_w
+                rel_posix = os.path.relpath(real_f, real_w).replace("\\", "/")
+        except ValueError:
+            pass
+    key = os.path.normcase(serve_root)
+    if key not in servers:
+        try:
+            handler = functools.partial(_QuietHandler, directory=serve_root)
+            srv = _ProbeHttpServer(("127.0.0.1", 0), handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            servers[key] = (srv, srv.server_address[1])
+        except Exception:
+            servers[key] = (None, 0)
+    srv, port = servers[key]
+    if srv is not None and port > 0:
+        encoded = "/".join(urllib.parse.quote(seg) for seg in rel_posix.split("/") if seg)
+        return f"http://127.0.0.1:{port}/{encoded}"
+    return pathlib.Path(real_f).as_uri()
+
 try:
     with sync_playwright() as pw:
         try:
@@ -3635,8 +4030,8 @@ try:
         try:
             for item in files:
                 raw_p = item["raw"]
-                uri = pathlib.Path(item["abs"]).as_uri()
-                f_rec = {"path": raw_p, "viewports": {}}
+                uri = _get_url_for_file(item["abs"])
+                f_rec = {"path": raw_p, "url": uri, "viewports": {}}
                 seen_ce = set()
                 seen_pe = set()
                 for vp_name, vp_w, vp_h in (("420px", 420, 900), ("1280px", 1280, 800)):
@@ -3670,6 +4065,14 @@ try:
 except Exception as exc:
     out["status"] = "skipped"
     out["reason"] = f"probe_error:{str(exc)[:120]}"
+finally:
+    for srv, _port in servers.values():
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
 if out["status"] == "ok" and (out["console_errors"] or out["page_errors"] or out["horizontal_overflow"]):
     out["status"] = "issues_found"
 print(json.dumps(out))
@@ -3685,7 +4088,7 @@ def probe_web_deliverable_headless(
 ):
     """
     Opportunistic 0-token SILENT headless Chromium check for HTML/web deliverables.
-    Runs in an isolated CREATE_NO_WINDOW subprocess (asyncio-safe) at 420px and 1280px.
+    Serves files over ephemeral 127.0.0.1 HTTP in an isolated subprocess (asyncio-safe) at 420px and 1280px.
     Degrades cleanly to {"status": "skipped", "reason": ...} when absent.
     """
     empty = {
@@ -3718,18 +4121,28 @@ def probe_web_deliverable_headless(
     if not targets:
         return empty
 
-    has_pw = (
-        bool(_playwright_available)
-        if _playwright_available is not None
-        else (importlib.util.find_spec("playwright") is not None)
-    )
+    py_exe = sys.executable
+    if _playwright_available is not None:
+        has_pw = bool(_playwright_available)
+    elif importlib.util.find_spec("playwright") is not None:
+        has_pw = True
+    else:
+        rt = detect_local_runtime_paths()
+        if rt.get("python_playwright") and rt.get("python"):
+            py_exe = rt["python"]
+            has_pw = True
+        else:
+            has_pw = False
     if not has_pw:
         return {**empty, "reason": "tool_not_installed"}
 
     try:
         pr = run_subprocess_bounded(
-            [sys.executable, "-c", _WEB_PROBE_CHILD_SCRIPT],
-            input_data=json.dumps({"files": targets}),
+            [py_exe, "-c", _WEB_PROBE_CHILD_SCRIPT],
+            input_data=json.dumps({
+                "work_dir": os.path.abspath(work_dir) if work_dir and os.path.isdir(work_dir) else "",
+                "files": targets,
+            }),
             timeout=max(5, int(timeout)),
             text=True,
         )
@@ -3979,7 +4392,7 @@ def build_preflight_change_digest(
             cur_tree, _ = snapshot_git_tree(git_root, temp_git_index, timeout=15)
             if cur_tree:
                 p_st = run_subprocess_bounded(
-                    ["git", "diff", "--stat", base_tree_sha, cur_tree],
+                    ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
                     cwd=git_root,
                     timeout=12,
                     text=True,
@@ -3987,7 +4400,7 @@ def build_preflight_change_digest(
                 if p_st.returncode == 0:
                     diff_stat = p_st.stdout.strip()[:2500]
                 p_nm = run_subprocess_bounded(
-                    ["git", "diff", "--numstat", base_tree_sha, cur_tree],
+                    ["git", "-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base_tree_sha, cur_tree],
                     cwd=git_root,
                     timeout=12,
                     text=True,
@@ -4008,7 +4421,18 @@ def build_preflight_change_digest(
                 if changed_paths:
                     source = "git"
                     p_df = run_subprocess_bounded(
-                        ["git", "diff", "--unified=1", "--no-color", base_tree_sha, cur_tree, "--", *[x[0] for x in changed_paths[:20]]],
+                        [
+                            "git",
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--unified=1",
+                            "--no-color",
+                            base_tree_sha,
+                            cur_tree,
+                            "--",
+                            *[x[0] for x in changed_paths[:20]],
+                        ],
                         cwd=git_root,
                         timeout=15,
                         text=True,
@@ -4119,6 +4543,7 @@ def run_local_preflight_probes(
     run_id=None,
     round_idx=1,
     runs_dir=RUNS_DIR_PATH,
+    require_visual_proof=None,
 ):
     """
     Deterministic 0-token local probes executed in Python BEFORE Stage 3 Judges:
@@ -4249,7 +4674,11 @@ def run_local_preflight_probes(
             "files": disk_dash_files[:6],
         },
         "visual_artifacts": {
-            "required": bool(apply_to_workspace and is_visual_studio),
+            "required": (
+                bool(apply_to_workspace and is_visual_studio)
+                if require_visual_proof is None
+                else bool(require_visual_proof)
+            ),
             "verified": verified_artifacts[:24],
             "missing": missing_artifacts[:24],
         },
@@ -4711,6 +5140,9 @@ def _atomic_write_text(target_path, content):
 # ---------------------------------------------------------------------------
 # HARDENED NON-DESTRUCTIVE GIT TREE CHECKPOINT & ROLLBACK
 # ---------------------------------------------------------------------------
+GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def is_git_repo(work_dir):
     try:
         p = subprocess.run(
@@ -4718,6 +5150,8 @@ def is_git_repo(work_dir):
             cwd=work_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             creationflags=NO_WINDOW_FLAGS,
         )
@@ -4732,31 +5166,77 @@ def get_git_root(work_dir):
         cwd=work_dir,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
         creationflags=NO_WINDOW_FLAGS,
     )
     return p.stdout.strip() if p.returncode == 0 else work_dir
 
 
+def _resolve_git_index_path(repo_root, timeout=15):
+    """Resolve real Git index path safely across normal repos, worktrees, and submodules."""
+    env = os.environ.copy()
+    env.pop("GIT_INDEX_FILE", None)
+    try:
+        p = subprocess.run(
+            ["git", "rev-parse", "--git-path", "index"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=NO_WINDOW_FLAGS,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            raw_idx = p.stdout.strip()
+            return raw_idx if os.path.isabs(raw_idx) else os.path.normpath(os.path.join(repo_root, raw_idx))
+    except Exception:
+        pass
+    return os.path.join(repo_root, ".git", "index")
+
+
 def snapshot_git_tree(repo_root, temp_index_path, timeout=60):
-    """Capture full working-tree snapshot (tracked + untracked) without touching real .git/index or git log."""
+    """Capture full working-tree snapshot (tracked + untracked) without touching real Git index or git log."""
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = temp_index_path
-    real_idx = os.path.join(repo_root, ".git", "index")
-    if os.path.exists(real_idx):
+    real_idx = _resolve_git_index_path(repo_root, timeout=min(15, timeout))
+    if real_idx and os.path.isfile(real_idx):
         shutil.copy2(real_idx, temp_index_path)
     elif os.path.exists(temp_index_path):
         os.remove(temp_index_path)
 
-    p_add = subprocess.run(["git", "add", "-A"], cwd=repo_root, env=env, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW_FLAGS)
+    p_add = subprocess.run(
+        ["git", "add", "-A"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=NO_WINDOW_FLAGS,
+    )
     if p_add.returncode != 0:
         return None, set()
-    p_tree = subprocess.run(["git", "write-tree"], cwd=repo_root, env=env, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW_FLAGS)
+    p_tree = subprocess.run(
+        ["git", "write-tree"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=NO_WINDOW_FLAGS,
+    )
     if p_tree.returncode != 0:
         return None, set()
     tree_sha = p_tree.stdout.strip()
     p_ls = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", "-z", tree_sha],
+        ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", tree_sha],
         cwd=repo_root,
         env=env,
         capture_output=True,
@@ -4787,11 +5267,13 @@ def _prune_empty_parent_dirs(abs_file_path, repo_root):
 
 
 def restore_git_tree(repo_root, temp_index_path, target_tree_sha, target_files, timeout=60):
-    """Restore workspace cleanly to target_tree_sha, removing extra untracked files and empty dirs."""
+    """Restore workspace cleanly to target_tree_sha (including empty tree), removing extra files and empty dirs."""
     if not target_tree_sha:
         return False
     _, current_files = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
-    extra_files = current_files - set(target_files or set())
+    target_set = set(target_files or set())
+    extra_files = current_files - target_set
+    remove_ok = True
     for rel_path in extra_files:
         abs_path = os.path.join(repo_root, *rel_path.split("/"))
         if os.path.isfile(abs_path) or os.path.islink(abs_path):
@@ -4799,19 +5281,37 @@ def restore_git_tree(repo_root, temp_index_path, target_tree_sha, target_files, 
                 os.remove(abs_path)
                 _prune_empty_parent_dirs(abs_path, repo_root)
             except OSError:
-                pass
+                remove_ok = False
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = temp_index_path
+    if target_tree_sha == GIT_EMPTY_TREE_SHA or not target_set:
+        try:
+            subprocess.run(
+                ["git", "read-tree", "--empty"],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(15, timeout),
+                creationflags=NO_WINDOW_FLAGS,
+            )
+        except Exception:
+            pass
+        return remove_ok
     p_chk = subprocess.run(
         ["git", "checkout", target_tree_sha, "--", "."],
         cwd=repo_root,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         creationflags=NO_WINDOW_FLAGS,
     )
-    return p_chk.returncode == 0
+    return p_chk.returncode == 0 and remove_ok
 
 
 def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
@@ -4822,10 +5322,12 @@ def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
     if not cur_tree:
         return ""
     p = subprocess.run(
-        ["git", "diff", "--stat", base_tree_sha, cur_tree],
+        ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
         cwd=repo_root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         creationflags=NO_WINDOW_FLAGS,
     )
@@ -4940,7 +5442,71 @@ def load_checkpoint(run_id, runs_dir=RUNS_DIR_PATH):
 # ---------------------------------------------------------------------------
 # NON-GIT FILE BACKUP & ROLLBACK (SAFE FALLBACK OUTSIDE GIT REPOS)
 # ---------------------------------------------------------------------------
-def snapshot_workspace_files(work_dir, file_paths, backup_dir):
+def snapshot_workspace_inventory(work_dir, scopes=None, exclude_dirs=None, max_files=10000):
+    """Capture bounded sorted list of existing files in work_dir (or scoped subpaths) for non-Git rollback."""
+    if not work_dir or not os.path.isdir(work_dir):
+        return []
+    real_cwd = os.path.realpath(os.path.abspath(work_dir))
+    excluded_real = []
+    for ex in exclude_dirs or ():
+        if ex:
+            try:
+                excluded_real.append(os.path.realpath(os.path.abspath(str(ex))))
+            except OSError:
+                pass
+
+    def _is_excluded(abs_p):
+        return any(_path_within(ex_d, abs_p) for ex_d in excluded_real)
+
+    found = []
+    seen = set()
+
+    def _record_file(abs_file):
+        if len(found) >= max_files or os.path.islink(abs_file):
+            return
+        real_f = os.path.realpath(abs_file)
+        if not os.path.isfile(real_f) or not _path_within(real_cwd, real_f) or _is_excluded(real_f):
+            return
+        key = os.path.normcase(real_f)
+        if key not in seen:
+            seen.add(key)
+            found.append(real_f)
+
+    roots = []
+    if scopes:
+        for raw_p in _split_scope_tokens(scopes):
+            raw_os = raw_p.replace("/", os.sep)
+            cand = os.path.abspath(raw_os) if os.path.isabs(raw_os) else os.path.abspath(os.path.join(real_cwd, raw_os))
+            real_cand = os.path.realpath(cand)
+            if _path_within(real_cwd, real_cand):
+                roots.append((cand, real_cand))
+    else:
+        roots.append((real_cwd, real_cwd))
+
+    for cand, real_cand in roots:
+        if len(found) >= max_files:
+            break
+        if os.path.isfile(real_cand):
+            _record_file(cand)
+        elif os.path.isdir(real_cand):
+            for dirpath, dirs, files in os.walk(real_cand, topdown=True, followlinks=False):
+                if len(found) >= max_files:
+                    break
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs)
+                    if d not in SKIP_SCAN_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                    and not _is_excluded(os.path.realpath(os.path.join(dirpath, d)))
+                ]
+                for fname in sorted(files):
+                    _record_file(os.path.join(dirpath, fname))
+                    if len(found) >= max_files:
+                        break
+    return found
+
+
+def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50 * 1024 * 1024):
     """Save lightweight copies of touched files so Discard rollback works even outside Git repos."""
     saved = []
     if not file_paths or not backup_dir:
@@ -4948,9 +5514,11 @@ def snapshot_workspace_files(work_dir, file_paths, backup_dir):
     os.makedirs(backup_dir, exist_ok=True)
     for raw_p in file_paths:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
-        if not abs_p or not os.path.isfile(abs_p):
+        if not abs_p or not os.path.isfile(abs_p) or os.path.islink(abs_p):
             continue
         try:
+            if max_file_bytes and os.path.getsize(abs_p) > max_file_bytes:
+                continue
             rel = os.path.relpath(abs_p, work_dir)
             if rel.startswith(".."):
                 rel = os.path.basename(abs_p)
@@ -5013,19 +5581,106 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
     return saved
 
 
-def restore_workspace_files(saved_entries):
-    """Restore files saved by snapshot_workspace_files when a round regresses."""
+def merge_nongit_backup_entries(base_entries, overlay_entries):
+    """Merge non-Git backup records by normalized source path so earlier snapshots remain restorable."""
+    merged = {}
+    order = []
+    for seq in (base_entries or (), overlay_entries or ()):
+        for entry in seq:
+            if not isinstance(entry, dict) or not entry.get("src"):
+                continue
+            key = os.path.normcase(os.path.realpath(str(entry["src"])))
+            if key not in merged:
+                order.append(key)
+            merged[key] = dict(entry)
+    return [merged[k] for k in order]
+
+
+def restore_workspace_files(
+    saved_entries,
+    work_dir=None,
+    baseline_files=None,
+    scopes=None,
+    candidate_files=None,
+    exclude_dirs=None,
+    inventory_limit=10000,
+):
+    """Restore backed-up files and delete newly created stray files when a baseline inventory is supplied."""
     ok = True
+    real_cwd = os.path.realpath(os.path.abspath(work_dir)) if work_dir and os.path.isdir(work_dir) else None
+    restored_norm = set()
+
     for entry in saved_entries or []:
+        if not isinstance(entry, dict):
+            continue
         src = entry.get("src")
         bak = entry.get("backup")
-        if not src or not bak or not os.path.isfile(bak):
+        if not src:
+            continue
+        if entry.get("existed") is False and not bak:
+            try:
+                real_s = os.path.realpath(src)
+                if (real_cwd is None or _path_within(real_cwd, real_s)) and (os.path.isfile(src) or os.path.islink(src)):
+                    os.remove(src)
+                    if real_cwd:
+                        _prune_empty_parent_dirs(src, real_cwd)
+            except OSError:
+                ok = False
+            continue
+        if not bak or not os.path.isfile(bak):
             continue
         try:
             os.makedirs(os.path.dirname(src), exist_ok=True)
             shutil.copy2(bak, src)
+            restored_norm.add(os.path.normcase(os.path.realpath(src)))
         except OSError:
             ok = False
+
+    if real_cwd and baseline_files is not None:
+        baseline_norm = set(restored_norm)
+        for bp in baseline_files:
+            if bp:
+                abs_bp = _resolve_workspace_file(bp, real_cwd)
+                if abs_bp:
+                    baseline_norm.add(os.path.normcase(os.path.realpath(abs_bp)))
+
+        to_inspect = []
+        seen_inspect = set()
+        if len(baseline_files) < int(inventory_limit):
+            for cur_f in snapshot_workspace_inventory(
+                real_cwd,
+                scopes=scopes,
+                exclude_dirs=exclude_dirs,
+                max_files=inventory_limit,
+            ):
+                k = os.path.normcase(cur_f)
+                if k not in seen_inspect:
+                    seen_inspect.add(k)
+                    to_inspect.append(cur_f)
+        for raw_c in candidate_files or ():
+            abs_c = _resolve_workspace_file(raw_c, real_cwd)
+            if not abs_c or not (os.path.isfile(abs_c) or os.path.islink(abs_c)):
+                continue
+            real_c = os.path.realpath(abs_c)
+            if _path_within(real_cwd, real_c):
+                k = os.path.normcase(real_c)
+                if k not in seen_inspect:
+                    seen_inspect.add(k)
+                    to_inspect.append(real_c)
+
+        for cur_f in to_inspect:
+            k = os.path.normcase(os.path.realpath(cur_f))
+            if k in baseline_norm:
+                continue
+            if not _path_within(real_cwd, os.path.realpath(cur_f)):
+                continue
+            try:
+                if os.path.isfile(cur_f) or os.path.islink(cur_f):
+                    os.remove(cur_f)
+                    _prune_empty_parent_dirs(cur_f, real_cwd)
+            except OSError:
+                ok = False
+
     return ok
 
 
@@ -5154,8 +5809,16 @@ def resolve_agent_timeouts(
     }
 
 
-def find_agent_transcript_file(run_id, agent_key, brain_dir=BRAIN_DIR_PATH, conv_id=None, max_dirs=80):
-    """Locate an in-flight agent's transcript.jsonl safely via conv_id or recent [ARENA_TAG] header scan."""
+def find_agent_transcript_file(
+    run_id,
+    agent_key,
+    brain_dir=BRAIN_DIR_PATH,
+    conv_id=None,
+    max_dirs=80,
+    head_bytes=65536,
+    fallback_agent_key=None,
+):
+    """Locate an in-flight agent's transcript.jsonl safely via conv_id or wide (>=64 KB) [ARENA_TAG] scan."""
     if not brain_dir or not os.path.isdir(brain_dir):
         return None
     real_base = os.path.realpath(brain_dir)
@@ -5169,9 +5832,14 @@ def find_agent_transcript_file(run_id, agent_key, brain_dir=BRAIN_DIR_PATH, conv
         except (OSError, ValueError):
             pass
 
-    if not run_id or not agent_key:
+    if not run_id or not (agent_key or fallback_agent_key):
         return None
-    tag_needle = f"[ARENA_TAG run={run_id} agent={agent_key}]"
+    tag_needle = f"[ARENA_TAG run={run_id} agent={agent_key}]" if agent_key else ""
+    fb_needle = (
+        f"[ARENA_TAG run={run_id} agent={fallback_agent_key}]"
+        if fallback_agent_key and fallback_agent_key != agent_key
+        else ""
+    )
     try:
         dirs = []
         for name in os.listdir(brain_dir):
@@ -5180,26 +5848,39 @@ def find_agent_transcript_file(run_id, agent_key, brain_dir=BRAIN_DIR_PATH, conv
             full = os.path.join(brain_dir, name)
             if not os.path.isdir(full):
                 continue
+            tr_path = os.path.join(full, ".system_generated", "logs", "transcript.jsonl")
             try:
-                dirs.append((os.path.getmtime(full), full))
+                mtime = os.path.getmtime(full)
+                if os.path.isfile(tr_path):
+                    mtime = max(mtime, os.path.getmtime(tr_path))
+                dirs.append((mtime, tr_path))
             except OSError:
                 continue
         dirs.sort(reverse=True)
     except OSError:
         return None
 
-    for _, dpath in dirs[:max_dirs]:
-        tr_path = os.path.join(dpath, ".system_generated", "logs", "transcript.jsonl")
+    min_head = max(65536, int(head_bytes or 65536))
+    max_first_line = max(min_head, 262144)
+    fallback_hit = None
+    for _, tr_path in dirs[:max_dirs]:
         if not os.path.isfile(tr_path):
             continue
         try:
             with open(tr_path, "rb") as f:
-                head = f.read(6144).decode("utf-8", errors="ignore")
-            if tag_needle in head:
+                first_line = f.readline(max_first_line)
+                if len(first_line) < min_head:
+                    raw_head = first_line + f.read(min_head - len(first_line))
+                else:
+                    raw_head = first_line
+            head = raw_head.decode("utf-8", errors="ignore")
+            if tag_needle and tag_needle in head:
                 return os.path.realpath(tr_path)
+            if fb_needle and fallback_hit is None and fb_needle in head:
+                fallback_hit = os.path.realpath(tr_path)
         except OSError:
             continue
-    return None
+    return fallback_hit
 
 
 def read_transcript_progress_signature(transcript_path):
@@ -5214,7 +5895,7 @@ def read_transcript_progress_signature(transcript_path):
 
 
 def _kill_process_tree_silent(proc):
-    """Kill a timed-out subprocess and all its descendants silently (zero visible window, zero zombies)."""
+    """Kill a timed-out subprocess and all its descendants silently (Windows taskkill + POSIX killpg)."""
     if proc is None:
         return
     try:
@@ -5226,6 +5907,12 @@ def _kill_process_tree_silent(proc):
                 timeout=5,
                 creationflags=NO_WINDOW_FLAGS,
             )
+        elif os.name != "nt" and proc.pid and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, getattr(signal, "SIGKILL", 9))
+            except ProcessLookupError:
+                pass
     except Exception:
         pass
     try:
@@ -5239,18 +5926,24 @@ def _kill_process_tree_silent(proc):
 
 
 def run_subprocess_bounded(cmd, *, timeout=15, cwd=None, env=None, input_data=None, text=True):
-    """Run a child process silently with strict timeout and guaranteed process-tree cleanup on timeout."""
+    """Run a child process silently with strict timeout, UTF-8 decoding, and guaranteed process-tree cleanup."""
     bound = max(0.2, float(timeout))
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=bool(text),
-        creationflags=NO_WINDOW_FLAGS,
-    )
+    popen_kwargs = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": bool(text),
+    }
+    if text:
+        popen_kwargs["encoding"] = "utf-8"
+        popen_kwargs["errors"] = "replace"
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = NO_WINDOW_FLAGS
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(input=input_data, timeout=bound)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)

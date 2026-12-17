@@ -40,6 +40,19 @@ const uiHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
 
 const APP_URI = 'ui://foxswarm/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
+const MAX_MCP_ARTIFACT_BYTES = 600 * 1024; // 600 KiB raw -> <= 800 KiB base64 (< 1 MiB MCP CallToolResult cap)
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const MUTABLE_PREFS_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
 const server = new Server(
   { name: 'foxswarm', version: '1.0.0' },
@@ -56,19 +69,33 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
       _meta: {
         ui: {
           prefersBorder: false,
+          csp: {},
         },
       },
     },
   ],
 }));
 
-let _cachedHtml = { mtime: 0, text: '' };
+let _cachedHtml = { key: '', text: '' };
 function readUiHtmlCached() {
-  const mt = statSync(uiHtmlPath).mtimeMs;
-  if (_cachedHtml.mtime !== mt || !_cachedHtml.text) {
-    _cachedHtml = { mtime: mt, text: readFileSync(uiHtmlPath, 'utf8') };
+  try {
+    const st = statSync(uiHtmlPath);
+    const key = `${st.mtimeMs}:${st.size}`;
+    if (_cachedHtml.key !== key || !_cachedHtml.text) {
+      const text = readFileSync(uiHtmlPath, 'utf8');
+      if (!text) {
+        throw new Error('empty_bundle');
+      }
+      _cachedHtml = { key, text };
+    }
+    return _cachedHtml.text;
+  } catch (err) {
+    if (_cachedHtml.text) {
+      return _cachedHtml.text;
+    }
+    const code = err?.code || 'ERR_UI_BUNDLE';
+    throw new Error(`FoxSwarm UI bundle unavailable (${code}). Rebuild ui/foxswarm.html via node ui/build_ui.mjs.`);
   }
-  return _cachedHtml.text;
 }
 
 server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
@@ -85,6 +112,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
         _meta: {
           ui: {
             prefersBorder: false,
+            csp: {},
           },
         },
       },
@@ -108,6 +136,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: {
         ui: {
           resourceUri: APP_URI,
@@ -132,6 +161,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           strict: { type: 'boolean' },
         },
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
     {
@@ -146,6 +176,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ['runId'],
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
     {
@@ -160,6 +191,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ['runId'],
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
     {
@@ -173,6 +205,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ['runId', 'artifactId'],
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
     {
@@ -187,6 +220,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           graphView: { type: 'string', enum: ['steps', 'network'] },
         },
       },
+      annotations: MUTABLE_PREFS_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
   ],
@@ -198,9 +232,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === 'open_foxswarm') {
     const runs = listRuns();
-    const targetId = args.runId || runs[0]?.run_id || null;
+    const explicitRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
+    const targetId = explicitRunId || runs[0]?.run_id || null;
     const summary = {
       run_id: targetId,
+      explicit: Boolean(explicitRunId),
       runs_count: runs.length,
       latest_status: runs[0]?.status || 'idle',
     };
@@ -237,7 +273,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       uiPrefs: getUiPrefs(),
     };
     return {
-      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      content: [
+        {
+          type: 'text',
+          text: `Listed ${runs.length} FoxSwarm run${runs.length === 1 ? '' : 's'}${strict ? ' (scoped)' : ''}.`,
+        },
+      ],
       structuredContent: payload,
     };
   }
@@ -249,7 +290,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!snap) {
       return {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: 'run_not_found' }) }],
+        content: [{ type: 'text', text: `Run not found: ${runId || '(empty)'}.` }],
+        structuredContent: { error: 'run_not_found' },
       };
     }
     const uiPrefs = getUiPrefs();
@@ -257,13 +299,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (clientEtag && compositeEtag && clientEtag === compositeEtag) {
       const unchangedPayload = { unchanged: true };
       return {
-        content: [{ type: 'text', text: JSON.stringify(unchangedPayload) }],
+        content: [{ type: 'text', text: `Run ${runId} unchanged.` }],
         structuredContent: unchangedPayload,
       };
     }
     const out = { ...snap, etag: compositeEtag, ui_prefs: uiPrefs };
     return {
-      content: [{ type: 'text', text: JSON.stringify(out) }],
+      content: [
+        {
+          type: 'text',
+          text: `Loaded run ${out.run_id || runId} (${out.status || 'unknown'}, ${(out.agents || []).length} agents).`,
+        },
+      ],
       structuredContent: out,
     };
   }
@@ -274,9 +321,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (typeof args.focusMode === 'boolean') patch.focusMode = args.focusMode;
     if (typeof args.hideInactive === 'boolean') patch.hideInactive = args.hideInactive;
     if (args.graphView === 'steps' || args.graphView === 'network') patch.graphView = args.graphView;
-    const prefs = Object.keys(patch).length > 0 ? setUiPrefs(patch) : getUiPrefs();
+    const isUpdate = Object.keys(patch).length > 0;
+    const prefs = isUpdate ? setUiPrefs(patch) : getUiPrefs();
     return {
-      content: [{ type: 'text', text: JSON.stringify({ prefs }) }],
+      content: [
+        {
+          type: 'text',
+          text: `${isUpdate ? 'Updated' : 'Loaded'} FoxSwarm UI preferences (graphView=${prefs.graphView}).`,
+        },
+      ],
       structuredContent: { prefs },
     };
   }
@@ -287,18 +340,46 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       String(args.agentId || ''),
       String(args.convId || '')
     );
+    const evCount = Array.isArray(chat?.events) ? chat.events.length : 0;
+    const stepCount = Number(chat?.stepCount || 0);
     return {
-      content: [{ type: 'text', text: JSON.stringify(chat) }],
+      content: [
+        {
+          type: 'text',
+          text: `Loaded agent transcript (${evCount} events, ${stepCount} steps).`,
+        },
+      ],
       structuredContent: chat,
     };
   }
 
   if (name === 'foxswarm_get_artifact') {
-    const art = readSafeArtifact(String(args.runId || ''), String(args.artifactId || ''));
+    const art = readSafeArtifact(String(args.runId || ''), String(args.artifactId || ''), {
+      maxBytes: MAX_MCP_ARTIFACT_BYTES,
+      returnTooLarge: true,
+    });
     if (!art) {
       return {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: 'artifact_not_found' }) }],
+        content: [{ type: 'text', text: 'Artifact not found or blocked by security policy.' }],
+        structuredContent: { error: 'artifact_not_found' },
+      };
+    }
+    if (art.error === 'artifact_too_large' || !art.buffer || art.buffer.length > MAX_MCP_ARTIFACT_BYTES) {
+      const sizeBytes = Number(art.size ?? art.buffer?.length ?? 0);
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Artifact exceeds 600 KiB MCP payload cap (${sizeBytes} bytes).`,
+          },
+        ],
+        structuredContent: {
+          error: 'artifact_too_large',
+          size: sizeBytes,
+          maxBytes: MAX_MCP_ARTIFACT_BYTES,
+        },
       };
     }
     const payload = {
@@ -309,7 +390,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       dataUri: art.dataUri,
     };
     return {
-      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      content: [
+        {
+          type: 'text',
+          text: `Loaded artifact ${art.filename} (${art.mime}, ${art.buffer.length} bytes).`,
+        },
+      ],
       structuredContent: payload,
     };
   }

@@ -218,7 +218,9 @@ git_safety = bool(args.get("git_safety", True))
 backup_safety = bool(args.get("backup_safety", True))
 save_memory = bool(args.get("save_memory", True))
 requires_concrete_proof = bool(args.get("requires_concrete_proof", apply_to_workspace))
-require_visual_proof = bool(args.get("require_visual_proof", apply_to_workspace and is_visual_studio))
+require_visual_proof = bool(
+    args.get("require_visual_proof", requires_concrete_proof and apply_to_workspace and is_visual_studio)
+)
 _raw_visual_ab = args.get("visual_ab", "auto")
 if isinstance(_raw_visual_ab, bool):
     enable_visual_ab = _raw_visual_ab
@@ -254,6 +256,7 @@ local_runtimes_line = arena_core.format_local_runtimes_line(
 repo_accel = arena_core.detect_large_repo_and_accelerators(cwd, installed_skill_names, enabled_mcp_names)
 
 _ws_sig_line = ", ".join(workspace_signals[:6]) if workspace_signals else "Standard directory"
+mcp_routing_hint = str(studio_blend.get("mcp_routing_hint") or workspace_facts.get("mcp_routing_hint") or "").strip()
 _conv_compact = (
     arena_core.truncate_clean_boundary(arena_core._strip_raw_md_symbols(conversation_context), 600)
     if conversation_context
@@ -264,6 +267,7 @@ worker_workspace_block = (
     f"- Active workspace (cwd): {cwd}\n"
     f"- Workspace signals: {_ws_sig_line}\n"
     + (f"- {local_runtimes_line}\n" if local_runtimes_line else "")
+    + (f"- {mcp_routing_hint}\n" if mcp_routing_hint else "")
     + (f"\n{repo_accel['context_block'].strip()}\n" if repo_accel.get("context_block") else "")
 )
 shared_context_block = (
@@ -342,6 +346,7 @@ async def await_with_stall_watchdog(
     tag_agent_key,
     *,
     get_conv_id=None,
+    fallback_tag_key=None,
     stall_timeout_s=None,
     hard_timeout_s=None,
     poll_interval_s=None,
@@ -377,6 +382,7 @@ async def await_with_stall_watchdog(
                     run_id,
                     tag_agent_key,
                     conv_id=cid,
+                    fallback_agent_key=fallback_tag_key,
                 )
             if transcript_path is not None:
                 sig = arena_core.read_transcript_progress_signature(transcript_path)
@@ -456,14 +462,16 @@ async def safe_run_agent(
         },
     )
     last_err = ""
+    base_prompt = prompt
     active_tag_key = agent_key
-    tagged_prompt = arena_core.attach_arena_tag(prompt, run_id, active_tag_key)
+    tagged_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
     active_prompt = tagged_prompt
     active_type = chosen_type
     omit_type_kw = False
     fallback_used = False
     workspace_fallback_used = False
     stall_recovery_attempt = 0
+    retry_seq = 0
     was_stalled = False
     attempt = 0
     transient_attempt = 0
@@ -622,14 +630,13 @@ async def safe_run_agent(
                     f"[ANTI-HANG] Agent '{role}' stopped after {exc.kind} ({dur:.1f}s); "
                     "launching 1 focused recovery attempt with bounded timeouts."
                 )
-                active_prompt = arena_core.attach_arena_tag(
+                base_prompt = (
                     "Recovery Mode: The prior attempt froze silently without completing. "
                     "Skip redundant exploration, execute ONLY your core assignment directly, put strict bounded timeouts "
                     "on every shell command or probe, and call finish promptly.\n\n"
-                    f"{prompt}",
-                    run_id,
-                    active_tag_key,
+                    f"{prompt}"
                 )
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
             log(f"[ANTI-HANG] Agent '{role}' timed out ({exc.kind}); releasing peer wave and handing off to fallback.")
             break
@@ -648,11 +655,22 @@ async def safe_run_agent(
                 error=last_err,
                 type_name=active_type,
             )
-            if active_type != "self" and not fallback_used and arena_core.is_unsupported_agent_type_error(exc):
-                fallback_used = True
-                omit_type_kw = isinstance(exc, TypeError) and "type_name" in last_err.lower()
-                log(f"[ROUTING-FALLBACK] Agent '{role}' unavailable as '{active_type}'; retrying once as 'self'.")
-                active_type = "self"
+            is_type_kw_err = isinstance(exc, TypeError) and "type_name" in last_err.lower()
+            if arena_core.is_unsupported_agent_type_error(exc) and (
+                (active_type != "self" and not fallback_used) or not omit_type_kw
+            ):
+                if active_type != "self" and not is_type_kw_err and not fallback_used:
+                    fallback_used = True
+                    log(f"[ROUTING-FALLBACK] Agent '{role}' unavailable as '{active_type}'; retrying once as 'self'.")
+                    active_type = "self"
+                else:
+                    fallback_used = True
+                    omit_type_kw = True
+                    log(f"[ROUTING-FALLBACK] Harness rejected type_name for '{role}'; retrying once without type_name.")
+                    active_type = "self"
+                retry_seq += 1
+                active_tag_key = f"{agent_key}_r{retry_seq}"
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
             if active_workspace != "inherit" and not workspace_fallback_used and arena_core.is_workspace_share_error(exc):
                 workspace_fallback_used = True
@@ -661,17 +679,21 @@ async def safe_run_agent(
                     "retrying once with workspace='inherit'."
                 )
                 active_workspace = "inherit"
-                active_prompt = arena_core.attach_arena_tag(
+                retry_seq += 1
+                active_tag_key = f"{agent_key}_r{retry_seq}"
+                base_prompt = (
                     "Workspace fallback: Isolated share workspace is unavailable; running on inherit. "
                     "Do NOT edit shared workspace files directly; return exact unified diff patches and test plan in solution.\n\n"
-                    f"{prompt}",
-                    run_id,
-                    active_tag_key,
+                    f"{prompt}"
                 )
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
             if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
                 backoff_s = 2.0 * (2 ** transient_attempt)
                 transient_attempt += 1
+                retry_seq += 1
+                active_tag_key = f"{agent_key}_r{retry_seq}"
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 log(
                     f"[AUTO-RETRY] Agent '{role}' hit transient transport error; "
                     f"retrying in {int(backoff_s)}s (attempt {transient_attempt}/{max_transient})."
@@ -679,6 +701,10 @@ async def safe_run_agent(
                 await asyncio.sleep(backoff_s)
                 continue
             attempt += 1
+            if attempt < attempts:
+                retry_seq += 1
+                active_tag_key = f"{agent_key}_r{retry_seq}"
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
     emit_live(
         "agent_finished",
         {
@@ -717,8 +743,12 @@ async def safe_call_stateful_agent(
     role,
     model_label,
     detail_fr="",
+    fallback_tag_key=None,
+    known_conv_id=None,
 ):
     agent_key = next_agent_key(phase_name)
+    if handle is None:
+        return {"ok": False, "label": role, "error": "stateful agent handle unavailable"}
     emit_live(
         "agent_started",
         {
@@ -731,16 +761,27 @@ async def safe_call_stateful_agent(
     )
     t0 = time.monotonic()
     tagged_turn = arena_core.attach_arena_tag(turn_prompt, run_id, agent_key)
+    turn_call = None
     try:
+        turn_call = handle(tagged_turn, schema)
         val = await await_with_stall_watchdog(
-            handle(tagged_turn, schema),
+            turn_call,
             phase_name,
             role,
             agent_key,
-            get_conv_id=lambda: getattr(handle, "conversation_id", None),
+            get_conv_id=lambda _h=handle, _t=turn_call, _k=known_conv_id: (
+                getattr(_t, "conversation_id", None)
+                or getattr(_h, "conversation_id", None)
+                or _k
+            ),
+            fallback_tag_key=fallback_tag_key,
         )
         dur = round(time.monotonic() - t0, 2)
-        conv_id = getattr(handle, "conversation_id", None)
+        conv_id = (
+            getattr(turn_call, "conversation_id", None)
+            or getattr(handle, "conversation_id", None)
+            or known_conv_id
+        )
         telemetry.record(
             phase_name=phase_name,
             role=role,
@@ -899,8 +940,14 @@ pre_run_git_files = set()
 best_git_tree = None
 best_git_files = set()
 pre_run_nongit_backup = []
+pre_run_nongit_inventory = None
 best_nongit_backup = []
+best_nongit_inventory = None
+nongit_backup_scopes = None
+has_verified_keep = bool(state.get("stage_3_completed_rounds"))
+workspace_dirty_unverified = False
 tech_judge_handle = None
+tech_judge_state = {"conv_id": None}
 effective_goal_title = arg_goal_title
 effective_goal_subtitle = arg_goal_subtitle
 
@@ -1080,6 +1127,19 @@ try:
 
         _skills_idx_plain = arena_core._strip_raw_md_symbols(filtered_skills_index) if filtered_skills_index else "- (none installed yet; rely on built-in studio rubrics)"
         _past_lessons_plain = arena_core._strip_raw_md_symbols(past_lessons) if past_lessons else "- (none)"
+        _recommended_skill_lines = arena_core.resolve_skill_paths_for_prompt(
+            studio_blend["mandatory_local_skills"],
+            workspace_facts.get("installed_skills"),
+        )
+        _studio_mcp_line = (
+            ", ".join(
+                (f"{m['server']} ({', '.join(m['tools'][:4])})" if m.get("tools") else m["server"])
+                for m in studio_blend["mandatory_mcp_servers"]
+            )
+            if studio_blend["mandatory_mcp_servers"]
+            else "(none)"
+        )
+        _director_mcp_hint_line = f"\n- {mcp_routing_hint}" if mcp_routing_hint else ""
         director_prompt = f"""Role: Creative & Technical Director (FoxSwarm)
 
 Execute fast, surgical, world-class scoping in ONE focused turn.
@@ -1094,15 +1154,15 @@ Detected Environment
 - Execution mode context: requested={requested_execution_mode}, preliminary={execution_mode}, apply_to_workspace={apply_to_workspace}, git_enabled={git_enabled}
 {repo_accel["context_block"] if repo_accel.get("context_block") else ""}
 Recommended Studio Skills
-Read ONLY the 2 to 4 highest-impact SKILL.md files under {arena_core.SKILLS_ROOT} if present:
-{arena_core.format_markdown_bullets(studio_blend['mandatory_local_skills'])}
+Read ONLY the 2 to 4 highest-impact SKILL.md files below via read_file (exact discovered paths):
+{arena_core.format_markdown_bullets(_recommended_skill_lines)}
 
 Installed Skills Index (Filtered)
 {_skills_idx_plain}
 
 Installed MCP Servers & Studio Tools
 - Active MCP servers: {', '.join(enabled_mcps) if enabled_mcps else '(none)'}
-- Studio recommended MCPs: {', '.join(m['server'] for m in studio_blend['mandatory_mcp_servers']) if studio_blend['mandatory_mcp_servers'] else '(none)'}
+- Studio recommended MCPs: {_studio_mcp_line}{_director_mcp_hint_line}
 
 Studio Rules, Gates & Anti-Patterns
 {studio_rules_text}
@@ -1374,10 +1434,33 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
 
     pre_run_nongit_backup = list(state.get("pre_run_nongit_backup") or [])
-    if direct_disjoint_write and backup_safety and not git_enabled and not state.get("champion_v1"):
-        pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(cwd, list(disjoint_check.get("resolved_paths") or []), os.path.join(runs_dir, run_id, "backups", "pre_run_disjoint"))
+    pre_run_nongit_inventory = state.get("pre_run_nongit_inventory")
+    best_nongit_inventory = state.get("best_nongit_inventory", pre_run_nongit_inventory)
+    nongit_backup_scopes = list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else None
+    if apply_to_workspace and backup_safety and not git_enabled and not state.get("champion_v1"):
+        pre_bak_dir = os.path.join(
+            runs_dir,
+            run_id,
+            "backups",
+            "pre_run_disjoint" if direct_disjoint_write else "pre_run_workspace",
+        )
+        pre_run_nongit_inventory = arena_core.snapshot_workspace_inventory(
+            cwd,
+            scopes=nongit_backup_scopes,
+            exclude_dirs=[runs_dir],
+        )
+        if direct_disjoint_write:
+            pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(cwd, nongit_backup_scopes, pre_bak_dir)
+        else:
+            pre_run_nongit_backup = arena_core.snapshot_workspace_files(cwd, pre_run_nongit_inventory, pre_bak_dir)
         best_nongit_backup = best_nongit_backup or list(pre_run_nongit_backup)
-        state.update({"direct_disjoint_write": True, "pre_run_nongit_backup": pre_run_nongit_backup})
+        best_nongit_inventory = list(pre_run_nongit_inventory)
+        state.update({
+            "direct_disjoint_write": direct_disjoint_write,
+            "pre_run_nongit_backup": pre_run_nongit_backup,
+            "pre_run_nongit_inventory": pre_run_nongit_inventory,
+            "best_nongit_inventory": best_nongit_inventory,
+        })
         persist_state(run_id, state)
 
     # -----------------------------------------------------------------------
@@ -1488,6 +1571,8 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         waves_run = max(1, waves_run)
         log("Stage 2 resumed from checkpoint.")
     else:
+        if apply_to_workspace:
+            workspace_dirty_unverified = True
         all_candidates = []
         stalled_or_failed_tracks = []
         pending_angles = list(angles)
@@ -1552,6 +1637,8 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                     else f"Role: Specialist · {a['name']}\n\n"
                     "Deliver a sharp, non-generic solution honoring every ownership boundary and constraint."
                 )
+                curated_vocab_block = ("\n" + curated_vocab_md.strip() + "\n") if curated_vocab_md else ""
+                grounding_block = ("\n" + grounding_md.strip() + "\n") if grounding_md else ""
                 return await safe_run_agent(
                     "stage_2_compete",
                     f"""{worker_header}
@@ -1569,7 +1656,7 @@ Deliverable Contract
 {fallback_mission_block}{scoped_contracts_block}
 Look-Dev & Quality Bar
 {look_dev_snippet}
-{f"\n{curated_vocab_md.strip()}\n" if curated_vocab_md else ""}{f"\n{grounding_md.strip()}\n" if grounding_md else ""}
+{curated_vocab_block}{grounding_block}
 Working Rules
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
 {speed_rule_worker}
@@ -1621,8 +1708,16 @@ Working Rules
         if not all_candidates:
             if git_enabled and pre_run_git_tree:
                 arena_core.restore_git_tree(git_root, temp_git_index, pre_run_git_tree, pre_run_git_files)
-            elif pre_run_nongit_backup:
-                arena_core.restore_workspace_files(pre_run_nongit_backup)
+                workspace_dirty_unverified = False
+            elif pre_run_nongit_backup or pre_run_nongit_inventory is not None:
+                arena_core.restore_workspace_files(
+                    pre_run_nongit_backup,
+                    work_dir=cwd,
+                    baseline_files=pre_run_nongit_inventory,
+                    scopes=nongit_backup_scopes,
+                    exclude_dirs=[runs_dir],
+                )
+                workspace_dirty_unverified = False
             raise RuntimeError("All competitors failed.")
 
         current_track_entries = arena_core.write_all_track_files(
@@ -1827,6 +1922,8 @@ Constraints & Isolation
             f"Fuse the strongest breakthroughs across ALL {len(current_track_entries)} specialist tracks into ONE cohesive, production-ready Champion v1."
         )
 
+        video_fast_line = f"- Video keyframes-first: {video_fast_rule}" if video_fast_rule else ""
+        track_files_heading = "Parallel Module Patch Files" if is_parallel_builders else "Specialist Track Files"
         synth_res = await safe_run_agent(
             "stage_2_synth",
             f"""{synth_header}
@@ -1838,10 +1935,10 @@ Execution Mandate
 {opt_brief_line}
 - Visual proof: {visual_artifact_rule}
 - Visual A/B: {visual_ab_rule}
-{f"- Video keyframes-first: {video_fast_rule}" if video_fast_rule else ""}
+{video_fast_line}
 - Look-Dev bar: {look_dev_brief}
 {inline_req_block}{worker_workspace_block}{compact_contracts_block}{missing_tracks_block}
-{'Parallel Module Patch Files' if is_parallel_builders else 'Specialist Track Files'} ({len(current_track_entries)} Files, Read Every File via read_file)
+{track_files_heading} ({len(current_track_entries)} Files, Read Every File via read_file)
 {lead_track_index}
 
 Constraints & Isolation
@@ -1902,6 +1999,7 @@ Constraints & Isolation
                     f"- Variant {v.get('label', '?')}: {v.get('artifact_path', '')} ({v.get('concept', '')})"
                     for v in ab_check["verified"]
                 )
+                ab_bench_line = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
                 ab_res = await safe_run_agent(
                     "stage_2_visual_ab",
                     f"""Role: Real-Pixel Visual A/B Art Director
@@ -1911,7 +2009,7 @@ Mandatory: Open EVERY verified artifact image below with read_file and compare t
 Mission & Project Dossier
 - Goal: {goal_line}
 - Look-Dev bar: {look_dev_brief}
-{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+{ab_bench_line}
 {opt_brief_line}
 
 Verified A/B Variants on Disk
@@ -1992,10 +2090,7 @@ Choose the strongest pixel direction and list up to 3 micro-details worth borrow
         ],
     }
 
-    if judges_count >= 2:
-        tech_judge_handle = agent(
-            arena_core.attach_arena_tag(
-                f"""Role: Engineering & Proof Judge (FoxSwarm)
+    tech_judge_system_prompt = f"""Role: Engineering & Proof Judge (FoxSwarm)
 
 Fast read-only technical audit across all rounds (1 to 2 min max). Rely on unforgeable 0-token local preflight probes, git diff, and targeted file reads. NEVER re-run heavy multi-minute full network scans, full builds, or full video renders.
 
@@ -2012,16 +2107,40 @@ Constraints & Isolation
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
 - DON'T penalize invisible internal code comments, private naming preferences, or formatting nitpicks when user-facing output, tests, and code quality are clean. INSTEAD score strictly on correctness, verified proofs, security boundaries, and user-visible craft, returning minor_polish_issues: [] when nothing improves user experience. BECAUSE nitpick deductions unfairly fail clean builds and waste Improver rounds.
 - DON'T put minor optional polish tweaks in blocking_issues or anti_patterns_triggered. INSTEAD place real critical defects there and reserve minor_polish_issues (-1 pt each, max -3, never triggers a hard cap) for real user-visible micro-polish only. BECAUSE severity discipline keeps scoring fair and calibrated.
-""",
-                run_id,
-                "stage_3_tech_judge",
-            ),
-            schema=judge_schema,
-            role="Engineering & Proof Judge",
-            type_name="self",
-            workspace="inherit",
-            model=model_tier,
-        )
+"""
+    if judges_count >= 2:
+        _tagged_tech_sys = arena_core.attach_arena_tag(tech_judge_system_prompt, run_id, "stage_3_tech_judge")
+        try:
+            tech_judge_handle = agent(
+                _tagged_tech_sys,
+                schema=judge_schema,
+                role="Engineering & Proof Judge",
+                type_name="self",
+                workspace="inherit",
+                model=model_tier,
+            )
+        except Exception as exc:
+            if arena_core.is_unsupported_agent_type_error(exc):
+                try:
+                    tech_judge_handle = agent(
+                        _tagged_tech_sys,
+                        schema=judge_schema,
+                        role="Engineering & Proof Judge",
+                        workspace="inherit",
+                        model=model_tier,
+                    )
+                except Exception as exc2:
+                    log(
+                        "[ANTI-CRASH] Stateful Engineering & Proof Judge handle unavailable "
+                        f"({arena_core.strip_long_dashes(str(exc2))[:120]}); falling back to stateless per-round judge."
+                    )
+                    tech_judge_handle = None
+            else:
+                log(
+                    "[ANTI-CRASH] Stateful Engineering & Proof Judge handle unavailable "
+                    f"({arena_core.strip_long_dashes(str(exc))[:120]}); falling back to stateless per-round judge."
+                )
+                tech_judge_handle = None
 
     start_round = 1
     current_candidate = best_champion
@@ -2029,6 +2148,9 @@ Constraints & Isolation
     best_min_score = 0
     best_avg_score = 0.0
     best_verdicts = []
+    best_ranking = {}
+    best_preflight = {}
+    best_preflight_md = ""
     experiment_log = []
     stagnation_count = 0
     last_preflight = {}
@@ -2041,14 +2163,22 @@ Constraints & Isolation
         best_min_score = int(state.get("best_min_score", 0))
         best_avg_score = float(state.get("best_avg_score", 0.0))
         best_verdicts = state.get("best_verdicts", [])
+        best_ranking = state.get("best_ranking") or arena_core.compute_round_ranking(best_verdicts)
+        best_preflight = state.get("best_preflight") or {}
+        best_preflight_md = state.get("best_preflight_md") or (
+            arena_core.format_preflight_markdown(best_preflight) if best_preflight else ""
+        )
         experiment_log = state.get("experiment_log", [])
         stagnation_count = int(state.get("stagnation_count", 0))
         best_nongit_backup = state.get("best_nongit_backup", best_nongit_backup)
+        best_nongit_inventory = state.get("best_nongit_inventory", best_nongit_inventory)
+        has_verified_keep = True
         log(f"Stage 3 resumed from Round {start_round} (best score={best_min_score}/100).")
 
     effective_max_rounds = max_rounds
     express_r3_used = False
     round_idx = start_round
+    bench_standards_bullet = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
     while round_idx <= effective_max_rounds:
         base_pct = 72 if round_idx == 1 else (86 if round_idx == 2 else 94)
         emit_live(
@@ -2074,6 +2204,7 @@ Constraints & Isolation
             run_id=run_id,
             round_idx=round_idx,
             runs_dir=runs_dir,
+            require_visual_proof=require_visual_proof,
         )
         last_preflight = preflight
         emit_live("preflight_done", {"round": round_idx, **preflight})
@@ -2114,7 +2245,7 @@ Audit Mandate
 - Look-Dev bar: {look_dev_brief}
 {opt_brief_line}
 - {speed_rule_judge}
-{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+{bench_standards_bullet}
 - Visual & probe rule: {vis_inspect_rule}
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
 - Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
@@ -2174,7 +2305,7 @@ Fresh-eyes fast read-only audit (1 to 2 min max). {speed_rule_judge}
 Audit Mandate
 - Goal: {goal_line}
 - Look-Dev bar: {look_dev_brief}
-{f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""}
+{bench_standards_bullet}
 {opt_brief_line}
 - Visual & probe rule: {vis_inspect_rule}
 - Strict world benchmark required: {strict_world_benchmark}.
@@ -2193,13 +2324,29 @@ Scoring Rules & Constraints
 
             async def run_dual_judge(slot):
                 if slot == "tech":
-                    return await safe_call_stateful_agent(
-                        tech_judge_handle,
+                    if tech_judge_handle is not None:
+                        res_t = await safe_call_stateful_agent(
+                            tech_judge_handle,
+                            f"stage_3_r{round_idx}_judge",
+                            tech_turn_prompt,
+                            judge_schema,
+                            role=f"R{round_idx} · Engineering & Proof Judge",
+                            model_label=model_tier,
+                            detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
+                            fallback_tag_key="stage_3_tech_judge",
+                            known_conv_id=tech_judge_state["conv_id"],
+                        )
+                        if res_t.get("conversation_id"):
+                            tech_judge_state["conv_id"] = res_t["conversation_id"]
+                        return res_t
+                    return await safe_run_agent(
                         f"stage_3_r{round_idx}_judge",
-                        tech_turn_prompt,
+                        f"{tech_judge_system_prompt}\n\n{tech_turn_prompt}",
                         judge_schema,
                         role=f"R{round_idx} · Engineering & Proof Judge",
-                        model_label=model_tier,
+                        workspace="inherit",
+                        model=model_tier,
+                        retries=0,
                         detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
                     )
                 j_title = "World Benchmark Judge" if slot == "bench" else {3: "Adversarial Edge-Case & Security Judge", 4: "Spec Traceability & UX Flow Judge"}.get(int(slot.split("_", 1)[1]), f"Independent Specialist Judge #{slot.split('_', 1)[1]}")
@@ -2232,7 +2379,7 @@ Scoring Rules & Constraints
             strict_benchmark=strict_world_benchmark,
             deliverable_text=_deliverable_text(current_candidate),
             disk_dash_hits=preflight["disk_long_dashes"],
-            require_visual_proof=bool(requires_concrete_proof and preflight["visual_artifacts"]["required"]),
+            require_visual_proof=bool(require_visual_proof),
             verified_visual_artifacts=preflight["visual_artifacts"]["verified"],
             static_errors=preflight["static_checks"],
             animation_quality=preflight.get("animation_quality"),
@@ -2250,6 +2397,11 @@ Scoring Rules & Constraints
             best_avg_score = ranking["avg_score"]
             best_champion = current_candidate
             best_verdicts = verdicts
+            best_ranking = ranking
+            best_preflight = preflight
+            best_preflight_md = preflight_md
+            has_verified_keep = True
+            workspace_dirty_unverified = False
             stagnation_count = 0
             if git_enabled:
                 snap_tree, snap_files = arena_core.snapshot_git_tree(git_root, temp_git_index)
@@ -2258,20 +2410,42 @@ Scoring Rules & Constraints
                     git_action = f"checkpoint:{snap_tree[:8]}"
             elif apply_to_workspace and backup_safety:
                 bak_dir = os.path.join(runs_dir, run_id, "backups", f"round_{round_idx}")
-                bak_paths = arena_core._dedupe_str_list(list(current_candidate.get("files_touched") or []) + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else []))
+                bak_paths = arena_core._dedupe_str_list(
+                    list(current_candidate.get("files_touched") or [])
+                    + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [])
+                )
                 saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir)
+                best_nongit_inventory = arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=nongit_backup_scopes,
+                    exclude_dirs=[runs_dir],
+                )
                 if saved_bak:
-                    best_nongit_backup = saved_bak
+                    best_nongit_backup = arena_core.merge_nongit_backup_entries(
+                        best_nongit_backup or pre_run_nongit_backup,
+                        saved_bak,
+                    )
                     git_action = f"backup:{len(saved_bak)}files"
+                elif not best_nongit_backup and pre_run_nongit_backup:
+                    best_nongit_backup = list(pre_run_nongit_backup)
         else:
             decision = "DISCARD"
             stagnation_count += 1
             if git_enabled and best_git_tree:
                 ok_r = arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
                 git_action = f"rollback:{best_git_tree[:8]}({'ok' if ok_r else 'err'})"
-            elif best_nongit_backup:
-                ok_r = arena_core.restore_workspace_files(best_nongit_backup)
+                workspace_dirty_unverified = False
+            elif best_nongit_backup or best_nongit_inventory is not None:
+                ok_r = arena_core.restore_workspace_files(
+                    best_nongit_backup,
+                    work_dir=cwd,
+                    baseline_files=best_nongit_inventory,
+                    scopes=nongit_backup_scopes,
+                    candidate_files=current_candidate.get("files_touched") or [],
+                    exclude_dirs=[runs_dir],
+                )
                 git_action = f"backup_restore({'ok' if ok_r else 'err'})"
+                workspace_dirty_unverified = False
 
         round_entry = {
             "round": round_idx,
@@ -2306,9 +2480,13 @@ Scoring Rules & Constraints
         state["best_min_score"] = best_min_score
         state["best_avg_score"] = best_avg_score
         state["best_verdicts"] = best_verdicts
+        state["best_ranking"] = best_ranking
+        state["best_preflight"] = best_preflight
+        state["best_preflight_md"] = best_preflight_md
         state["experiment_log"] = experiment_log
         state["stagnation_count"] = stagnation_count
         state["best_nongit_backup"] = best_nongit_backup
+        state["best_nongit_inventory"] = best_nongit_inventory
         persist_state(run_id, state)
 
         benchmark_gate_ok = ranking["all_benchmarks_passed"] if strict_world_benchmark else True
@@ -2325,12 +2503,13 @@ Scoring Rules & Constraints
             break
 
         if round_idx == effective_max_rounds:
+            kept_ranking = best_ranking or ranking
             if not express_r3_used and arena_core.should_run_express_round_3(
-                ranking, target_score, profile_name, wall_elapsed_s=wall_elapsed_s, max_wall_minutes=max_wall_minutes
+                kept_ranking, target_score, profile_name, wall_elapsed_s=wall_elapsed_s, max_wall_minutes=max_wall_minutes
             ):
                 express_r3_used = True
                 effective_max_rounds += 1
-                log(f"Express Round 3 activated (score {ranking['min_score']}/100 close to {target_score}/100, <= 2 polish points).")
+                log(f"Express Round 3 activated (best kept score {kept_ranking['min_score']}/100 close to {target_score}/100, <= 2 polish points).")
             else:
                 log("Maximum rounds reached; keeping best verified champion.")
                 break
@@ -2346,6 +2525,32 @@ Scoring Rules & Constraints
                 "detail_fr": "Inspecting captures and fixing every Jury finding surgically",
             },
         )
+        if decision == "DISCARD" and best_verdicts:
+            improver_verdicts = best_verdicts
+            improver_preflight = best_preflight or preflight
+            improver_preflight_md = best_preflight_md or preflight_md
+            discard_issues = arena_core._dedupe_str_list(
+                [b for v in verdicts for b in (v.get("blocking_issues") or [])]
+                + [a for v in verdicts for a in (v.get("anti_patterns_triggered") or [])]
+            )[:4]
+            discard_bullets = (
+                "\n" + arena_core.format_markdown_bullets(discard_issues, max_item_chars=180)
+                if discard_issues
+                else ""
+            )
+            discard_note_block = (
+                f"\nRollback Notice (Round {round_idx} Discarded)\n"
+                f"Round {round_idx} regressed (min {ranking['min_score']}/100, {ranking['blocking_total']} blocker(s)) "
+                f"and the workspace was rolled back to best_champion (min {best_min_score}/100). "
+                "The Jury findings and preflight below reflect the restored best_champion on disk; "
+                f"do NOT repeat what Round {round_idx} broke:{discard_bullets}\n"
+            )
+        else:
+            improver_verdicts = verdicts
+            improver_preflight = preflight
+            improver_preflight_md = preflight_md
+            discard_note_block = ""
+
         fix_briefs = [
             {
                 "judge": v["judge"],
@@ -2362,7 +2567,7 @@ Scoring Rules & Constraints
                 "anti_patterns": v["anti_patterns_triggered"],
                 "surgical_fix_instructions": v.get("surgical_fix_instructions", ""),
             }
-            for v in verdicts
+            for v in improver_verdicts
         ]
         imp_ws_note = (
             "Update the real workspace files cleanly on top of the best champion, run verification checks ONCE "
@@ -2372,7 +2577,7 @@ Scoring Rules & Constraints
             else "Return the complete upgraded deliverable in `deliverable` strictly resolving every blocking issue."
         )
 
-        vis_to_inspect = preflight["visual_artifacts"]["verified"]
+        vis_to_inspect = (improver_preflight.get("visual_artifacts") or {}).get("verified") or []
         if vis_to_inspect:
             imp_vision_rule = (
                 "Vision-First Mandate\n"
@@ -2413,8 +2618,8 @@ Scoring Rules & Constraints
 
 Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
 {imp_followup_block}
-{critique_md}
-{preflight_md}
+{critique_md}{discard_note_block}
+{improver_preflight_md}
 {imp_vision_rule}
 Mission & Project Dossier
 - Goal: {goal_line}
@@ -2431,6 +2636,8 @@ Constraints & Execution Rule
 - DON'T emit em-dashes/en-dashes or personal user paths. INSTEAD keep portable paths and zero long dashes. BECAUSE preflight probes auto-cap anti-patterns at 75/100.
 - Execution rule: {imp_ws_note}
 """
+        if apply_to_workspace:
+            workspace_dirty_unverified = True
         imp_res = await safe_run_agent(
             f"stage_3_r{round_idx}_improve",
             imp_prompt,
@@ -2442,6 +2649,18 @@ Constraints & Execution Rule
             detail_fr="Fixing every Jury note and re-verifying silently",
         )
         if not imp_res["ok"]:
+            if apply_to_workspace:
+                if git_enabled and best_git_tree:
+                    arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
+                elif best_nongit_backup or best_nongit_inventory is not None:
+                    arena_core.restore_workspace_files(
+                        best_nongit_backup,
+                        work_dir=cwd,
+                        baseline_files=best_nongit_inventory,
+                        scopes=nongit_backup_scopes,
+                        exclude_dirs=[runs_dir],
+                    )
+                workspace_dirty_unverified = False
             log("Surgical Improver failed; stopping cleanly on best verified champion.")
             break
         current_candidate = arena_core.sanitize_payload_dashes(imp_res["value"])
@@ -2510,7 +2729,7 @@ Constraints & Execution Rule
         "require_visual_proof": require_visual_proof,
         "visual_ab_enabled": enable_visual_ab,
         "ab_visual_decision": ab_visual_decision,
-        "preflight_final": last_preflight,
+        "preflight_final": best_preflight or last_preflight,
         "memory_updated": memory_saved,
         "best_min_score": best_min_score,
         "best_avg_score": best_avg_score,
@@ -2572,14 +2791,41 @@ except BaseException as exc:
         is_cancel = exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit") or "cancel" in str(exc).lower()
         term_status = "cancelled" if is_cancel else "failed"
         err_msg = f"{exc_name}: {str(exc)[:220]}"
+        rollback_action = "none"
+        if apply_to_workspace and (not has_verified_keep or workspace_dirty_unverified):
+            try:
+                if git_enabled:
+                    rb_tree = pre_run_git_tree if not has_verified_keep else (best_git_tree or pre_run_git_tree)
+                    rb_files = pre_run_git_files if not has_verified_keep else (best_git_files if best_git_tree else pre_run_git_files)
+                    if rb_tree:
+                        ok_rb = arena_core.restore_git_tree(git_root, temp_git_index, rb_tree, rb_files)
+                        rollback_action = f"git_rollback:{rb_tree[:8]}({'ok' if ok_rb else 'err'})"
+                elif backup_safety:
+                    rb_bak = pre_run_nongit_backup if not has_verified_keep else (best_nongit_backup or pre_run_nongit_backup)
+                    rb_inv = pre_run_nongit_inventory if not has_verified_keep else (
+                        best_nongit_inventory if best_nongit_inventory is not None else pre_run_nongit_inventory
+                    )
+                    if rb_bak or rb_inv is not None:
+                        ok_rb = arena_core.restore_workspace_files(
+                            rb_bak,
+                            work_dir=cwd,
+                            baseline_files=rb_inv,
+                            scopes=nongit_backup_scopes,
+                            exclude_dirs=[runs_dir],
+                        )
+                        rollback_action = f"nongit_rollback({'ok' if ok_rb else 'err'})"
+            except Exception as rb_exc:
+                rollback_action = f"rollback_err:{str(rb_exc)[:80]}"
         state["status"] = term_status
         state["error"] = err_msg
+        state["rollback_action"] = rollback_action
         persist_state(run_id, state)
         emit_live(
             "run_finished",
             {
                 "status": term_status,
                 "error": err_msg,
+                "rollback_action": rollback_action,
                 "approved": False,
                 "summary_fr": "Swarm cancelled by user" if is_cancel else f"Swarm stopped ({exc_name})",
             },
@@ -2588,7 +2834,7 @@ except BaseException as exc:
             run_id,
             term_status,
             raw_task=raw_task,
-            extra={"profile": profile_name, "error": err_msg},
+            extra={"profile": profile_name, "error": err_msg, "rollback_action": rollback_action},
             runs_dir=runs_dir,
         )
     except Exception:

@@ -26,7 +26,7 @@
   <!-- Strict per-chat Swarm-style empty state -->
   <section id="emptyShell" class="empty-shell hidden">
     <div class="empty-card">
-      <img id="emptyFoxImg" class="empty-mascot" src="" alt="Sleeping fox">
+      <img id="emptyFoxImg" class="empty-mascot" alt="Sleeping fox">
       <h2 class="empty-title">No FoxSwarm run in this conversation</h2>
       <p class="empty-body">Open this pane from a conversation to see its FoxSwarm run. Runs started there appear here automatically; start one with <code>/foxswarm</code>.</p>
       <p class="empty-hint"><span class="empty-watch-dot" aria-hidden="true"></span>Watching for a FoxSwarm run</p>
@@ -44,6 +44,13 @@
             <span class="live-dot" aria-hidden="true"></span>
             <span id="liveLabel">Idle</span>
           </span>
+          <button type="button" id="notifyToggleBtn" class="notify-btn" aria-pressed="true" title="Background notifications enabled (click to mute)" aria-label="Background notifications enabled (click to mute)">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path class="notify-bell" d="M4.5 6.8a3.5 3.5 0 0 1 7 0c0 2.6.9 3.6 1.5 4.2H3c.6-.6 1.5-1.6 1.5-4.2"/>
+              <path class="notify-bell" d="M6.6 13.1a1.6 1.6 0 0 0 2.8 0"/>
+              <line class="notify-slash" x1="2.3" y1="2.3" x2="13.7" y2="13.7"/>
+            </svg>
+          </button>
         </div>
       </div>
 
@@ -132,6 +139,7 @@
               </div>
               <div class="focus-foot">
                 <span id="focusClock" class="focus-clock tnum"></span>
+                <span id="focusNeedsCue" class="focus-needs-cue" aria-hidden="true"></span>
               </div>
             </div>
           </div>
