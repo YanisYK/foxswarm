@@ -17,6 +17,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -35,13 +36,90 @@ jobs:
         run: python -m pip install --quiet pyyaml pillow
 
       - name: Install Node dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: Run Node.js backend & UI invariant tests
         run: node --test tests/backend_core.test.mjs
 
       - name: Run Python orchestrator & Jury test suite
         run: python skills/foxswarm/scripts/test_foxswarm.py
+
+      - name: Check UI bundle budget, assets & no-bell invariants
+        run: |
+          python - << 'EOF'
+          import json, pathlib, re, sys
+
+          errors = []
+
+          pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
+          node_eng = str((pkg.get("engines") or {}).get("node", ""))
+          m_eng = re.match(r"^>=(\d+)\.(\d+)(?:\.(\d+))?$", node_eng)
+          if not m_eng or (int(m_eng.group(1)), int(m_eng.group(2))) < (22, 5):
+              errors.append(f"Expected package.json engines.node >=22.5.0, got {node_eng!r}")
+
+          bundle_path = pathlib.Path("ui/foxswarm.html")
+          if not bundle_path.is_file():
+              errors.append("Missing offline bundle: ui/foxswarm.html")
+              bundle_txt = ""
+              bundle_size = 0
+          else:
+              bundle_size = bundle_path.stat().st_size
+              max_bytes = 4 * 1024 * 1024
+              if bundle_size <= 0 or bundle_size >= max_bytes:
+                  errors.append(f"ui/foxswarm.html size {bundle_size} bytes outside (0, {max_bytes})")
+              bundle_txt = bundle_path.read_text(encoding="utf-8", errors="ignore")
+              if "data:video/webm" in bundle_txt:
+                  errors.append("Forbidden base64 WebM video found in ui/foxswarm.html")
+
+          bell_tag_re = re.compile(
+              r"<(?:button|input|a)\b[^>]*(?:id|class|aria-label|title)\s*=\s*[\"'][^\"']*(?:notif[-_]?bell|bell[-_]?btn|bellBtn|sound[-_]?(?:btn|toggle)|soundBtn|soundToggle|\bbell\b|\bsound\b|\bunmute\b)[^\"']*[\"']",
+              re.IGNORECASE,
+          )
+          bell_js_re = re.compile(
+              r"\b(?:AudioContext|webkitAudioContext)\b|\bnew\s+Audio\s*\(|['\"#](?:bellBtn|notifBell|soundBtn|soundToggle|btnBell|btnSound)['\"]"
+          )
+          ui_targets = [
+              ("ui/shell.html", pathlib.Path("ui/shell.html").read_text(encoding="utf-8", errors="ignore")),
+              ("ui/app.js", pathlib.Path("ui/app.js").read_text(encoding="utf-8", errors="ignore")),
+              ("ui/foxswarm.html", re.sub(r"data:image/[^\"'\s)]+", "data:image/REDACTED", bundle_txt)),
+          ]
+          for label, text in ui_targets:
+              if "\U0001f514" in text or "\U0001f515" in text:
+                  errors.append(f"Forbidden bell emoji found in {label}")
+              if label.endswith(".html") and bell_tag_re.search(text):
+                  errors.append(f"Forbidden bell/sound HTML control found in {label}")
+              if bell_js_re.search(text):
+                  errors.append(f"Forbidden bell/sound JS API or selector found in {label}")
+
+          for removed_png in (
+              "assets/logo_1B_renard.png",
+              "assets/logo_1B_renard_512.png",
+              "assets/logo_C_renard.png",
+              "assets/logo_C_renard_512.png",
+          ):
+              if pathlib.Path(removed_png).exists():
+                  errors.append(f"Unused draft PNG must be removed: {removed_png}")
+          if not pathlib.Path("assets/logo.svg").is_file():
+              errors.append("Missing required brand icon: assets/logo.svg")
+          mascots_dir = pathlib.Path("assets/mascots")
+          webms = sorted(mascots_dir.glob("*.webm"))
+          webps = sorted(mascots_dir.glob("*.webp"))
+          sleep_webps = [p for p in webps if p.stem.endswith("_sleep")]
+          awake_webps = [p for p in webps if not p.stem.endswith("_sleep")]
+          if len(webms) != 11 or len(awake_webps) != 12 or len(sleep_webps) != 11:
+              errors.append(
+                  f"Unexpected mascot counts: webm={len(webms)} (expected 11), "
+                  f"awake_webp={len(awake_webps)} (expected 12), sleep_webp={len(sleep_webps)} (expected 11)"
+              )
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print(
+              f"UI bundle & asset check passed: ui/foxswarm.html={bundle_size} bytes (< 4 MiB), "
+              f"0 bell/sound controls, mascots={len(webms)} webm / {len(awake_webps)} awake + {len(sleep_webps)} sleep webp."
+          )
+          EOF
 
       - name: Validate YAML files under .github/
         run: |
@@ -80,7 +158,7 @@ jobs:
           import os, pathlib, re, sys, urllib.parse
 
           root = pathlib.Path.cwd().resolve()
-          targets = [pathlib.Path("README.md"), pathlib.Path("CONTRIBUTING.md")]
+          targets = [pathlib.Path("README.md"), pathlib.Path("CONTRIBUTING.md"), pathlib.Path("CHANGELOG.md")]
           docs_dir = pathlib.Path("docs")
           docs_files = sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else []
           targets.extend(docs_files)
@@ -285,3 +363,34 @@ jobs:
               sys.exit(1)
           print("Hygiene check passed: 0 long dashes, 0 personal paths.")
           EOF
+
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet pyyaml pillow
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run Node.js backend & UI invariant tests
+        run: node --test tests/backend_core.test.mjs
+
+      - name: Run Python orchestrator & Jury test suite
+        env:
+          PYTHONUTF8: "1"
+        run: python skills/foxswarm/scripts/test_foxswarm.py

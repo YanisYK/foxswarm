@@ -1809,7 +1809,7 @@
         },
         {
           "id": "code_french_hygiene",
-          "check": "French writing hygiene gate: 0 em-dashes (\\u2014) or en-dashes (\\u2013) in French specs, docs, comments, or strategic deliverables."
+          "check": "Typography & writing hygiene gate: 0 em-dashes (\\u2014) or en-dashes (\\u2013) in specs, docs, comments, or strategic deliverables."
         }
       ],
       "world_benchmark_rubric": {
@@ -1899,7 +1899,7 @@
         },
         {
           "id": "gen_french_hygiene",
-          "check": "Zero occurrences of em-dash (\\u2014) or en-dash (\\u2013) in French text, headings, or deliverables."
+          "check": "Zero occurrences of em-dash (\\u2014) or en-dash (\\u2013) in text, headings, or deliverables."
         }
       ],
       "world_benchmark_rubric": {
@@ -1915,7 +1915,7 @@
       "anti_patterns_instant_reject": [
         "Generic AI filler, vague hand-waving, or claiming completion without concrete verification.",
         "Inventing unverified facts, statistics, file paths, or library APIs.",
-        "Any em-dash (\\u2014) or en-dash (\\u2013) in French deliverables."
+        "Any em-dash (\\u2014) or en-dash (\\u2013) in deliverables, headings, or copy."
       ]
     }
   }

@@ -125,6 +125,7 @@ for _st in list(init_user_steps or []) + list(disk_init_steps or []):
 live_followups = []
 
 # Strictly detect studios on raw_task FIRST -> zero Studio Pollution from analogies
+available_binaries = arena_core.detect_available_local_binaries()
 studio_blend = arena_core.detect_and_blend_studios(
     task=raw_task,
     work_dir=cwd,
@@ -132,6 +133,7 @@ studio_blend = arena_core.detect_and_blend_studios(
     enabled_mcp_names=enabled_mcp_names,
     explicit_studios=requested_studios,
     workspace_facts=workspace_facts,
+    available_binaries=available_binaries,
 )
 active_studios = studio_blend["active_studios"]
 is_visual_studio = bool(set(active_studios) & arena_core.VISUAL_STUDIO_IDS)
@@ -247,7 +249,6 @@ wave_size = arena_core.compute_optimal_wave_size(
 
 # Compact reusable Swarm-grade context block shared across ALL downstream agents
 installed_skill_names = arena_core.extract_installed_skill_names(workspace_facts, skills_index_text)
-available_binaries = arena_core.detect_available_local_binaries()
 local_runtimes = arena_core.detect_local_runtime_paths()
 local_runtimes_line = arena_core.format_local_runtimes_line(
     local_runtimes,
@@ -347,6 +348,8 @@ async def await_with_stall_watchdog(
     *,
     get_conv_id=None,
     fallback_tag_key=None,
+    min_mtime=None,
+    initial_sig=None,
     stall_timeout_s=None,
     hard_timeout_s=None,
     poll_interval_s=None,
@@ -367,7 +370,7 @@ async def await_with_stall_watchdog(
     start_mono = time.monotonic()
     last_progress_mono = start_mono
     transcript_path = None
-    last_sig = None
+    last_sig = initial_sig
 
     try:
         while not task.done():
@@ -378,11 +381,13 @@ async def await_with_stall_watchdog(
             elapsed = now - start_mono
             if transcript_path is None:
                 cid = get_conv_id() if callable(get_conv_id) else None
-                transcript_path = arena_core.find_agent_transcript_file(
+                transcript_path = await asyncio.to_thread(
+                    arena_core.find_agent_transcript_file,
                     run_id,
                     tag_agent_key,
                     conv_id=cid,
                     fallback_agent_key=fallback_tag_key,
+                    min_mtime=min_mtime,
                 )
             if transcript_path is not None:
                 sig = arena_core.read_transcript_progress_signature(transcript_path)
@@ -423,6 +428,29 @@ async def await_with_stall_watchdog(
             except BaseException:
                 pass
         raise
+
+
+def _extract_judge_partial(val, phase_name, role, conv_id):
+    if not (isinstance(val, dict) and val.get("score") is not None and ("judge" in phase_name.lower() or "judge" in role.lower())):
+        return None
+    try:
+        return {
+            "judge": str(val.get("judge") or role),
+            "score": int(round(float(val.get("score")))),
+            "score_engineering": val.get("score_engineering"),
+            "score_design": val.get("score_design"),
+            "score_polish": val.get("score_polish"),
+            "verdict": str(val.get("verdict") or ""),
+            "verdict_summary": arena_core.truncate_clean_boundary(
+                str(val.get("verdict_summary") or val.get("verdict_fr") or ""), 240
+            ),
+            "blocking_issues": list(val.get("blocking_issues") or []),
+            "minor_polish_issues": list(val.get("minor_polish_issues") or []),
+            "strengths": list(val.get("strengths") or val.get("points_forts_fr") or []),
+            "conversation_id": conv_id,
+        }
+    except (TypeError, ValueError):
+        return None
 
 
 async def safe_run_agent(
@@ -472,6 +500,8 @@ async def safe_run_agent(
     workspace_fallback_used = False
     stall_recovery_attempt = 0
     retry_seq = 0
+    overall_t0 = time.monotonic()
+    last_conv_id = None
     was_stalled = False
     attempt = 0
     transient_attempt = 0
@@ -486,6 +516,7 @@ async def safe_run_agent(
     cur_hard_lim = base_bounds["hard_timeout_s"]
     while attempt < attempts:
         t0 = time.monotonic()
+        attempt_wall_t0 = time.time()
         a = None
         try:
             if omit_type_kw:
@@ -505,11 +536,14 @@ async def safe_run_agent(
                 role,
                 active_tag_key,
                 get_conv_id=lambda _a=a: getattr(_a, "conversation_id", None),
+                min_mtime=attempt_wall_t0 - 5.0,
                 stall_timeout_s=cur_stall_lim,
                 hard_timeout_s=cur_hard_lim,
             )
             dur = round(time.monotonic() - t0, 2)
             conv_id = getattr(a, "conversation_id", None)
+            if conv_id:
+                last_conv_id = conv_id
             telemetry.record(
                 phase_name=phase_name,
                 role=role,
@@ -534,26 +568,7 @@ async def safe_run_agent(
                     ),
                     220,
                 )
-            judge_partial = None
-            if isinstance(val, dict) and val.get("score") is not None and ("judge" in phase_name.lower() or "judge" in role.lower()):
-                try:
-                    judge_partial = {
-                        "judge": str(val.get("judge") or role),
-                        "score": int(val.get("score")),
-                        "score_engineering": val.get("score_engineering"),
-                        "score_design": val.get("score_design"),
-                        "score_polish": val.get("score_polish"),
-                        "verdict": str(val.get("verdict") or ""),
-                        "verdict_summary": arena_core.truncate_clean_boundary(
-                            str(val.get("verdict_summary") or val.get("verdict_fr") or ""), 240
-                        ),
-                        "blocking_issues": list(val.get("blocking_issues") or []),
-                        "minor_polish_issues": list(val.get("minor_polish_issues") or []),
-                        "strengths": list(val.get("strengths") or val.get("points_forts_fr") or []),
-                        "conversation_id": conv_id,
-                    }
-                except (TypeError, ValueError):
-                    judge_partial = None
+            judge_partial = _extract_judge_partial(val, phase_name, role, conv_id)
             emit_live(
                 "agent_finished",
                 {
@@ -595,6 +610,8 @@ async def safe_run_agent(
             was_stalled = True
             dur = round(time.monotonic() - t0, 2)
             conv_id = getattr(a, "conversation_id", None) if a is not None else None
+            if conv_id:
+                last_conv_id = conv_id
             telemetry.record(
                 phase_name=phase_name,
                 role=role,
@@ -644,6 +661,8 @@ async def safe_run_agent(
             last_err = str(exc)
             dur = round(time.monotonic() - t0, 2)
             conv_id = getattr(a, "conversation_id", None) if a is not None else None
+            if conv_id:
+                last_conv_id = conv_id
             telemetry.record(
                 phase_name=phase_name,
                 role=role,
@@ -718,8 +737,8 @@ async def safe_run_agent(
             "studio_id": studio_id,
             "ok": False,
             "stalled": was_stalled,
-            "duration_s": 0.0,
-            "conversation_id": None,
+            "duration_s": round(time.monotonic() - overall_t0, 2),
+            "conversation_id": last_conv_id,
             "error": last_err[:220],
         },
     )
@@ -745,6 +764,7 @@ async def safe_call_stateful_agent(
     detail_fr="",
     fallback_tag_key=None,
     known_conv_id=None,
+    transient_retries=2,
 ):
     agent_key = next_agent_key(phase_name)
     if handle is None:
@@ -759,131 +779,158 @@ async def safe_call_stateful_agent(
             "detail_fr": detail_fr or f"Auditing with {role}",
         },
     )
-    t0 = time.monotonic()
-    tagged_turn = arena_core.attach_arena_tag(turn_prompt, run_id, agent_key)
-    turn_call = None
-    try:
-        turn_call = handle(tagged_turn, schema)
-        val = await await_with_stall_watchdog(
-            turn_call,
-            phase_name,
-            role,
-            agent_key,
-            get_conv_id=lambda _h=handle, _t=turn_call, _k=known_conv_id: (
-                getattr(_t, "conversation_id", None)
-                or getattr(_h, "conversation_id", None)
-                or _k
-            ),
-            fallback_tag_key=fallback_tag_key,
-        )
-        dur = round(time.monotonic() - t0, 2)
-        conv_id = (
-            getattr(turn_call, "conversation_id", None)
-            or getattr(handle, "conversation_id", None)
-            or known_conv_id
-        )
-        telemetry.record(
-            phase_name=phase_name,
-            role=role,
-            model=model_label,
-            duration_s=dur,
-            ok=True,
-            retries=0,
-            conversation_id=conv_id,
-        )
-        summary_fr = (
-            arena_core.truncate_clean_boundary(
-                str(val.get("verdict_summary") or val.get("verdict_fr") or val.get("verdict") or ""), 220
+    overall_t0 = time.monotonic()
+    max_transient = max(0, int(transient_retries))
+    transient_attempt = 0
+    last_err = ""
+    last_conv_id = getattr(handle, "conversation_id", None) or known_conv_id
+    was_stalled = False
+
+    while True:
+        t0 = time.monotonic()
+        active_key = agent_key if transient_attempt == 0 else f"{agent_key}_r{transient_attempt}"
+        tagged_turn = arena_core.attach_arena_tag(turn_prompt, run_id, active_key)
+        pre_cid = getattr(handle, "conversation_id", None) or known_conv_id or last_conv_id
+        initial_sig = None
+        if pre_cid:
+            pre_path = arena_core.find_agent_transcript_file(run_id, active_key, conv_id=pre_cid)
+            if pre_path:
+                initial_sig = arena_core.read_transcript_progress_signature(pre_path)
+        turn_call = None
+        try:
+            turn_call = handle(tagged_turn, schema)
+            val = await await_with_stall_watchdog(
+                turn_call,
+                phase_name,
+                role,
+                active_key,
+                get_conv_id=lambda _h=handle, _t=turn_call, _k=pre_cid: (
+                    getattr(_t, "conversation_id", None)
+                    or getattr(_h, "conversation_id", None)
+                    or _k
+                ),
+                fallback_tag_key=fallback_tag_key,
+                initial_sig=initial_sig,
             )
-            if isinstance(val, dict)
-            else ""
-        )
-        emit_live(
-            "agent_finished",
-            {
-                "agent_key": agent_key,
-                "stage_id": phase_name,
-                "role": role,
-                "model": model_label,
-                "ok": True,
-                "duration_s": dur,
-                "conversation_id": conv_id,
-                "summary_fr": summary_fr,
-            },
-        )
-        return {"ok": True, "label": role, "value": val, "conversation_id": conv_id}
-    except arena_core.AgentStallError as exc:
-        err = str(exc)
-        dur = round(time.monotonic() - t0, 2)
-        conv_id = getattr(handle, "conversation_id", None)
-        telemetry.record(
-            phase_name=phase_name,
-            role=role,
-            model=model_label,
-            duration_s=dur,
-            ok=False,
-            retries=0,
-            conversation_id=conv_id,
-            error=err,
-            stalled=True,
-        )
-        emit_live(
-            "agent_stalled",
-            {
-                "agent_key": agent_key,
-                "stage_id": phase_name,
-                "role": role,
-                "kind": exc.kind,
-                "elapsed_s": exc.elapsed_s,
-                "idle_s": exc.idle_s,
-                "recovery_attempt": 0,
-            },
-        )
-        emit_live(
-            "agent_finished",
-            {
-                "agent_key": agent_key,
-                "stage_id": phase_name,
-                "role": role,
-                "model": model_label,
-                "ok": False,
-                "stalled": True,
-                "duration_s": dur,
-                "conversation_id": conv_id,
-                "error": err[:220],
-            },
-        )
-        log(f"[ANTI-HANG] Stateful agent '{role}' timed out ({exc.kind}); continuing with remaining judges.")
-        return {"ok": False, "label": role, "stalled": True, "timed_out": True, "error": err[:300]}
-    except Exception as exc:
-        err = str(exc)
-        dur = round(time.monotonic() - t0, 2)
-        conv_id = getattr(handle, "conversation_id", None)
-        telemetry.record(
-            phase_name=phase_name,
-            role=role,
-            model=model_label,
-            duration_s=dur,
-            ok=False,
-            retries=0,
-            conversation_id=conv_id,
-            error=err,
-        )
-        emit_live(
-            "agent_finished",
-            {
-                "agent_key": agent_key,
-                "stage_id": phase_name,
-                "role": role,
-                "model": model_label,
-                "ok": False,
-                "duration_s": dur,
-                "conversation_id": conv_id,
-                "error": err[:220],
-            },
-        )
-        log(f"[ANTI-CRASH] Stateful agent '{role}' skipped: {arena_core.strip_long_dashes(err)[:160]}")
-        return {"ok": False, "label": role, "error": err[:300]}
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = (
+                getattr(turn_call, "conversation_id", None)
+                or getattr(handle, "conversation_id", None)
+                or pre_cid
+            )
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=model_label,
+                duration_s=dur,
+                ok=True,
+                retries=transient_attempt,
+                conversation_id=conv_id,
+            )
+            summary_fr = (
+                arena_core.truncate_clean_boundary(
+                    str(val.get("verdict_summary") or val.get("verdict_fr") or val.get("verdict") or ""), 220
+                )
+                if isinstance(val, dict)
+                else ""
+            )
+            judge_partial = _extract_judge_partial(val, phase_name, role, conv_id)
+            emit_live(
+                "agent_finished",
+                {
+                    "agent_key": agent_key,
+                    "stage_id": phase_name,
+                    "role": role,
+                    "model": model_label,
+                    "ok": True,
+                    "duration_s": dur,
+                    "conversation_id": conv_id,
+                    "summary_fr": summary_fr,
+                    **({"judge_partial": judge_partial} if judge_partial else {}),
+                },
+            )
+            return {"ok": True, "label": role, "value": val, "conversation_id": conv_id}
+        except arena_core.AgentStallError as exc:
+            last_err = str(exc)
+            was_stalled = True
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = getattr(handle, "conversation_id", None) or pre_cid
+            if conv_id:
+                last_conv_id = conv_id
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=model_label,
+                duration_s=dur,
+                ok=False,
+                retries=transient_attempt,
+                conversation_id=conv_id,
+                error=last_err,
+                stalled=True,
+            )
+            emit_live(
+                "agent_stalled",
+                {
+                    "agent_key": agent_key,
+                    "stage_id": phase_name,
+                    "role": role,
+                    "kind": exc.kind,
+                    "elapsed_s": exc.elapsed_s,
+                    "idle_s": exc.idle_s,
+                    "recovery_attempt": 1 if recover_on_stall else 0,
+                },
+            )
+            log(f"[ANTI-HANG] Stateful agent '{role}' timed out ({exc.kind}); handing off cleanly.")
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            dur = round(time.monotonic() - t0, 2)
+            conv_id = getattr(handle, "conversation_id", None) or pre_cid
+            if conv_id:
+                last_conv_id = conv_id
+            telemetry.record(
+                phase_name=phase_name,
+                role=role,
+                model=model_label,
+                duration_s=dur,
+                ok=False,
+                retries=transient_attempt,
+                conversation_id=conv_id,
+                error=last_err,
+            )
+            if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
+                backoff_s = 2.0 * (2 ** transient_attempt)
+                transient_attempt += 1
+                log(
+                    f"[AUTO-RETRY] Stateful agent '{role}' hit transient transport error; "
+                    f"retrying in {int(backoff_s)}s (attempt {transient_attempt}/{max_transient})."
+                )
+                await asyncio.sleep(backoff_s)
+                continue
+            log(f"[ANTI-CRASH] Stateful agent '{role}' skipped: {arena_core.strip_long_dashes(last_err)[:160]}")
+            break
+
+    emit_live(
+        "agent_finished",
+        {
+            "agent_key": agent_key,
+            "stage_id": phase_name,
+            "role": role,
+            "model": model_label,
+            "ok": False,
+            "stalled": was_stalled,
+            "duration_s": round(time.monotonic() - overall_t0, 2),
+            "conversation_id": last_conv_id,
+            "error": last_err[:220],
+        },
+    )
+    return {
+        "ok": False,
+        "label": role,
+        "stalled": was_stalled,
+        "timed_out": was_stalled,
+        "error": last_err[:300],
+    }
 
 
 def persist_state(run_id, state_dict):
@@ -944,10 +991,11 @@ pre_run_nongit_inventory = None
 best_nongit_backup = []
 best_nongit_inventory = None
 nongit_backup_scopes = None
+nongit_inventory_scopes = None
 has_verified_keep = bool(state.get("stage_3_completed_rounds"))
 workspace_dirty_unverified = False
 tech_judge_handle = None
-tech_judge_state = {"conv_id": None}
+tech_judge_state = {"conv_id": None, "handle": None}
 effective_goal_title = arg_goal_title
 effective_goal_subtitle = arg_goal_subtitle
 
@@ -1437,6 +1485,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     pre_run_nongit_inventory = state.get("pre_run_nongit_inventory")
     best_nongit_inventory = state.get("best_nongit_inventory", pre_run_nongit_inventory)
     nongit_backup_scopes = list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else None
+    nongit_inventory_scopes = state.get("nongit_inventory_scopes")
     if apply_to_workspace and backup_safety and not git_enabled and not state.get("champion_v1"):
         pre_bak_dir = os.path.join(
             runs_dir,
@@ -1444,19 +1493,32 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             "backups",
             "pre_run_disjoint" if direct_disjoint_write else "pre_run_workspace",
         )
-        pre_run_nongit_inventory = arena_core.snapshot_workspace_inventory(
+        full_inv = arena_core.snapshot_workspace_inventory(
             cwd,
-            scopes=nongit_backup_scopes,
+            scopes=None,
             exclude_dirs=[runs_dir],
         )
+        if len(full_inv) >= 10000 and nongit_backup_scopes:
+            nongit_inventory_scopes = list(nongit_backup_scopes)
+            pre_run_nongit_inventory = arena_core.snapshot_workspace_inventory(
+                cwd,
+                scopes=nongit_inventory_scopes,
+                exclude_dirs=[runs_dir],
+            )
+        else:
+            nongit_inventory_scopes = None
+            pre_run_nongit_inventory = full_inv
         if direct_disjoint_write:
-            pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(cwd, nongit_backup_scopes, pre_bak_dir)
+            pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(
+                cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir]
+            )
         else:
             pre_run_nongit_backup = arena_core.snapshot_workspace_files(cwd, pre_run_nongit_inventory, pre_bak_dir)
         best_nongit_backup = best_nongit_backup or list(pre_run_nongit_backup)
         best_nongit_inventory = list(pre_run_nongit_inventory)
         state.update({
             "direct_disjoint_write": direct_disjoint_write,
+            "nongit_inventory_scopes": nongit_inventory_scopes,
             "pre_run_nongit_backup": pre_run_nongit_backup,
             "pre_run_nongit_inventory": pre_run_nongit_inventory,
             "best_nongit_inventory": best_nongit_inventory,
@@ -1714,7 +1776,7 @@ Working Rules
                     pre_run_nongit_backup,
                     work_dir=cwd,
                     baseline_files=pre_run_nongit_inventory,
-                    scopes=nongit_backup_scopes,
+                    scopes=nongit_inventory_scopes,
                     exclude_dirs=[runs_dir],
                 )
                 workspace_dirty_unverified = False
@@ -1962,15 +2024,25 @@ Constraints & Isolation
         if synth_res["ok"]:
             best_champion = arena_core.sanitize_payload_dashes(synth_res["value"])
         else:
-            best_champion = {
+            fb_files = (
+                arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=list(disjoint_check.get("resolved_paths") or []),
+                    exclude_dirs=[runs_dir],
+                    max_files=64,
+                )
+                if direct_disjoint_write
+                else []
+            )
+            best_champion = arena_core.sanitize_payload_dashes({
                 "summary": all_candidates[0]["summary"],
                 "merged_from": [all_candidates[0]["angle_name"]],
                 "deliverable": all_candidates[0]["solution"],
-                "files_touched": list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [],
+                "files_touched": fb_files,
                 "rendered_artifacts": [],
                 "ab_variants": [],
                 "self_checks_run": [],
-            }
+            })
 
         # Real-Pixel Visual A/B Selector when >= 2 verified PNGs exist on disk
         if enable_visual_ab:
@@ -2004,7 +2076,7 @@ Constraints & Isolation
                     "stage_2_visual_ab",
                     f"""Role: Real-Pixel Visual A/B Art Director
 
-Mandatory: Open EVERY verified artifact image below with read_file and compare them strictly on REAL PIXELS (hierarchy, optical balance, current flagship studio craft, legibility, contrast, alignment) against the User Request in brief.md.
+Mandatory: Open EVERY verified artifact image below with read_file and compare them strictly on REAL PIXELS (hierarchy, optical balance, current flagship studio craft, legibility, contrast, alignment) against the Goal and Look-Dev bar below (or optional brief.md if needed).
 
 Mission & Project Dossier
 - Goal: {goal_line}
@@ -2141,6 +2213,7 @@ Constraints & Isolation
                     f"({arena_core.strip_long_dashes(str(exc))[:120]}); falling back to stateless per-round judge."
                 )
                 tech_judge_handle = None
+        tech_judge_state["handle"] = tech_judge_handle
 
     start_round = 1
     current_candidate = best_champion
@@ -2324,9 +2397,10 @@ Scoring Rules & Constraints
 
             async def run_dual_judge(slot):
                 if slot == "tech":
-                    if tech_judge_handle is not None:
+                    active_handle = tech_judge_state.get("handle")
+                    if active_handle is not None:
                         res_t = await safe_call_stateful_agent(
-                            tech_judge_handle,
+                            active_handle,
                             f"stage_3_r{round_idx}_judge",
                             tech_turn_prompt,
                             judge_schema,
@@ -2338,6 +2412,25 @@ Scoring Rules & Constraints
                         )
                         if res_t.get("conversation_id"):
                             tech_judge_state["conv_id"] = res_t["conversation_id"]
+                        if res_t.get("ok"):
+                            return res_t
+                        tech_judge_state["handle"] = None
+                        tech_judge_state["conv_id"] = None
+                        if res_t.get("stalled") and recover_on_stall:
+                            log(
+                                f"[ANTI-HANG] Stateful Engineering Judge stalled in Round {round_idx}; "
+                                "retrying once with a fresh stateless Engineering & Proof Judge."
+                            )
+                            return await safe_run_agent(
+                                f"stage_3_r{round_idx}_judge",
+                                f"{tech_judge_system_prompt}\n\n{tech_turn_prompt}",
+                                judge_schema,
+                                role=f"R{round_idx} · Engineering & Proof Judge",
+                                workspace="inherit",
+                                model=model_tier,
+                                retries=0,
+                                detail_fr=f"Fresh stateless engineering recovery audit (round {round_idx})",
+                            )
                         return res_t
                     return await safe_run_agent(
                         f"stage_3_r{round_idx}_judge",
@@ -2349,10 +2442,16 @@ Scoring Rules & Constraints
                         retries=0,
                         detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
                     )
-                j_title = "World Benchmark Judge" if slot == "bench" else {3: "Adversarial Edge-Case & Security Judge", 4: "Spec Traceability & UX Flow Judge"}.get(int(slot.split("_", 1)[1]), f"Independent Specialist Judge #{slot.split('_', 1)[1]}")
+                extra_num = int(slot.split("_", 1)[1]) if slot != "bench" else 2
+                j_title = "World Benchmark Judge" if slot == "bench" else {3: "Adversarial Edge-Case & Security Judge", 4: "Spec Traceability & UX Flow Judge"}.get(extra_num, f"Independent Specialist Judge #{extra_num}")
+                extra_focus = {
+                    3: "\nSpecialist Focus: Probe adversarial edge cases, trust/security boundaries, race conditions, and unhandled error paths.",
+                    4: "\nSpecialist Focus: Verify end-to-end spec-to-code traceability, user flows, and state transitions against every requirement.",
+                }.get(extra_num, "")
+                slot_prompt = bench_prompt if slot == "bench" else (bench_prompt.replace("Role: World Benchmark Judge", f"Role: {j_title}", 1) + extra_focus)
                 return await safe_run_agent(
                     f"stage_3_r{round_idx}_judge",
-                    bench_prompt if slot == "bench" else bench_prompt.replace("Role: World Benchmark Judge", f"Role: {j_title}", 1),
+                    slot_prompt,
                     judge_schema,
                     role=f"R{round_idx} · {j_title}",
                     workspace="inherit",
@@ -2414,10 +2513,10 @@ Scoring Rules & Constraints
                     list(current_candidate.get("files_touched") or [])
                     + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [])
                 )
-                saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir)
+                saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir, exclude_dirs=[runs_dir])
                 best_nongit_inventory = arena_core.snapshot_workspace_inventory(
                     cwd,
-                    scopes=nongit_backup_scopes,
+                    scopes=nongit_inventory_scopes,
                     exclude_dirs=[runs_dir],
                 )
                 if saved_bak:
@@ -2440,7 +2539,7 @@ Scoring Rules & Constraints
                     best_nongit_backup,
                     work_dir=cwd,
                     baseline_files=best_nongit_inventory,
-                    scopes=nongit_backup_scopes,
+                    scopes=nongit_inventory_scopes,
                     candidate_files=current_candidate.get("files_touched") or [],
                     exclude_dirs=[runs_dir],
                 )
@@ -2504,7 +2603,7 @@ Scoring Rules & Constraints
 
         if round_idx == effective_max_rounds:
             kept_ranking = best_ranking or ranking
-            if not express_r3_used and arena_core.should_run_express_round_3(
+            if round_idx >= 2 and not express_r3_used and arena_core.should_run_express_round_3(
                 kept_ranking, target_score, profile_name, wall_elapsed_s=wall_elapsed_s, max_wall_minutes=max_wall_minutes
             ):
                 express_r3_used = True
@@ -2516,6 +2615,11 @@ Scoring Rules & Constraints
 
         # Full-context Vision-First Surgical Improver
         fix_mode = "CREATIVE_FORK" if stagnation_count >= 1 else "SURGICAL_UPGRADE"
+        creative_fork_note = (
+            "\nCreative Fork Mandate: The prior surgical tweak stalled or regressed; replace the brittle root cause with a cleaner approach rather than repeating the same patch.\n"
+            if fix_mode == "CREATIVE_FORK"
+            else ""
+        )
         emit_live(
             "phase_started",
             {
@@ -2617,7 +2721,7 @@ Scoring Rules & Constraints
         imp_prompt = f"""Role: Surgical Improver (Round {round_idx + 1} · {fix_mode})
 
 Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
-{imp_followup_block}
+{creative_fork_note}{imp_followup_block}
 {critique_md}{discard_note_block}
 {improver_preflight_md}
 {imp_vision_rule}
@@ -2657,7 +2761,7 @@ Constraints & Execution Rule
                         best_nongit_backup,
                         work_dir=cwd,
                         baseline_files=best_nongit_inventory,
-                        scopes=nongit_backup_scopes,
+                        scopes=nongit_inventory_scopes,
                         exclude_dirs=[runs_dir],
                     )
                 workspace_dirty_unverified = False
@@ -2671,6 +2775,7 @@ Constraints & Execution Rule
     if tech_judge_handle is not None:
         del tech_judge_handle
         tech_judge_handle = None
+    tech_judge_state["handle"] = None
 
     # -----------------------------------------------------------------------
     # DOMAIN MEMORY UPDATE & FINAL TELEMETRY
@@ -2684,9 +2789,15 @@ Constraints & Execution Rule
     if save_memory and collected_lessons:
         memory_saved = arena_core.append_memory_lessons(raw_task, collected_lessons, studios=active_studios)
 
+    final_approved = bool(
+        best_verdicts
+        and best_min_score >= target_score
+        and int((best_ranking or {}).get("blocking_total", 999)) == 0
+        and (bool((best_ranking or {}).get("all_benchmarks_passed", False)) if strict_world_benchmark else True)
+    )
     summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
     blind_audit = {
-        "approved": best_min_score >= target_score,
+        "approved": final_approved,
         "final_score": best_min_score,
         "verified_evidence": [v.get("verdict_summary") or v.get("verdict_fr") or v.get("verdict", "") for v in best_verdicts],
         "durable_lessons": collected_lessons,
@@ -2765,7 +2876,7 @@ Constraints & Execution Rule
             "rounds_run": len(experiment_log),
             "total_agents_spawned": telemetry_summary["total_agents_spawned"],
             "total_wall_s": telemetry_summary["total_wall_s"],
-            "approved": best_min_score >= target_score,
+            "approved": final_approved,
             "summary_fr": summary_line,
         },
     )
@@ -2810,7 +2921,7 @@ except BaseException as exc:
                             rb_bak,
                             work_dir=cwd,
                             baseline_files=rb_inv,
-                            scopes=nongit_backup_scopes,
+                            scopes=nongit_inventory_scopes,
                             exclude_dirs=[runs_dir],
                         )
                         rollback_action = f"nongit_rollback({'ok' if ok_rb else 'err'})"
@@ -2843,5 +2954,6 @@ except BaseException as exc:
 finally:
     if tech_judge_handle is not None:
         del tech_judge_handle
+    tech_judge_state["handle"] = None
     if temp_git_dir and os.path.exists(temp_git_dir):
         shutil.rmtree(temp_git_dir, ignore_errors=True)

@@ -22,11 +22,14 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  closeSummariesDb,
   ensureSqliteReady,
   getAgentChat,
   getConversationTitle,
   getRunSnapshot,
   getUiPrefs,
+  isValidConvId,
+  isValidRunId,
   listRuns,
   readSafeArtifact,
   resolveRootConversationId,
@@ -41,6 +44,16 @@ const uiHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
 const APP_URI = 'ui://foxswarm/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 const MAX_MCP_ARTIFACT_BYTES = 600 * 1024; // 600 KiB raw -> <= 800 KiB base64 (< 1 MiB MCP CallToolResult cap)
+
+function isSafeRequestedRunId(rawId) {
+  if (typeof rawId !== 'string') return false;
+  const id = rawId.trim();
+  if (!id) return false;
+  if (id === 'demo_live_studio') return true;
+  if (id.startsWith('live_')) return isValidConvId(id.slice(5));
+  if (id.startsWith('chat_')) return isValidConvId(id.slice(5));
+  return isValidRunId(id);
+}
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -228,188 +241,220 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const name = req.params?.name;
-  const args = req.params?.arguments || {};
+  const args =
+    req.params?.arguments && typeof req.params.arguments === 'object' && !Array.isArray(req.params.arguments)
+      ? req.params.arguments
+      : {};
 
-  if (name === 'open_foxswarm') {
-    const runs = listRuns();
-    const explicitRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
-    const targetId = explicitRunId || runs[0]?.run_id || null;
-    const summary = {
-      run_id: targetId,
-      explicit: Boolean(explicitRunId),
-      runs_count: runs.length,
-      latest_status: runs[0]?.status || 'idle',
-    };
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `FoxSwarm ready (${runs.length} run${runs.length === 1 ? '' : 's'} detected).`,
-        },
-      ],
-      structuredContent: summary,
-    };
-  }
-
-  if (name === 'foxswarm_list_runs') {
-    const convId = String(args.convId || '').trim();
-    const rootConvId = convId ? resolveRootConversationId(convId) : '';
-    const strict = Boolean(args.strict);
-    const runs = strict
-      ? convId
-        ? resolveRunsForConversation(convId)
-        : []
-      : listRuns(rootConvId || convId);
-    const chatTitle =
-      (rootConvId ? getConversationTitle(rootConvId) : '') ||
-      (runs[0]?.chat_title || '') ||
-      (convId ? getConversationTitle(convId) : '');
-    const payload = {
-      runs,
-      conversationId: convId || null,
-      rootConversationId: rootConvId || null,
-      chatTitle: chatTitle || null,
-      scoped: Boolean(strict),
-      uiPrefs: getUiPrefs(),
-    };
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `Listed ${runs.length} FoxSwarm run${runs.length === 1 ? '' : 's'}${strict ? ' (scoped)' : ''}.`,
-        },
-      ],
-      structuredContent: payload,
-    };
-  }
-
-  if (name === 'foxswarm_get_run') {
-    const runId = String(args.runId || '');
-    const clientEtag = String(args.etag || '');
-    const snap = getRunSnapshot(runId, { demoStep: args.demoStep ?? null });
-    if (!snap) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: `Run not found: ${runId || '(empty)'}.` }],
-        structuredContent: { error: 'run_not_found' },
+  try {
+    if (name === 'open_foxswarm') {
+      const runs = listRuns();
+      const rawRunId = typeof args.runId === 'string' ? args.runId.trim() : '';
+      const explicitRunId = rawRunId && isSafeRequestedRunId(rawRunId) ? rawRunId : null;
+      const targetId = explicitRunId || runs[0]?.run_id || null;
+      const summary = {
+        run_id: targetId,
+        explicit: Boolean(explicitRunId),
+        runs_count: runs.length,
+        latest_status: runs[0]?.status || 'idle',
       };
-    }
-    const uiPrefs = getUiPrefs();
-    const compositeEtag = `${snap.etag || ''}|p${uiPrefs.updatedAt || 0}`;
-    if (clientEtag && compositeEtag && clientEtag === compositeEtag) {
-      const unchangedPayload = { unchanged: true };
       return {
-        content: [{ type: 'text', text: `Run ${runId} unchanged.` }],
-        structuredContent: unchangedPayload,
-      };
-    }
-    const out = { ...snap, etag: compositeEtag, ui_prefs: uiPrefs };
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `Loaded run ${out.run_id || runId} (${out.status || 'unknown'}, ${(out.agents || []).length} agents).`,
-        },
-      ],
-      structuredContent: out,
-    };
-  }
-
-  if (name === 'foxswarm_prefs') {
-    const patch = {};
-    if (typeof args.showSubagents === 'boolean') patch.showSubagents = args.showSubagents;
-    if (typeof args.focusMode === 'boolean') patch.focusMode = args.focusMode;
-    if (typeof args.hideInactive === 'boolean') patch.hideInactive = args.hideInactive;
-    if (args.graphView === 'steps' || args.graphView === 'network') patch.graphView = args.graphView;
-    const isUpdate = Object.keys(patch).length > 0;
-    const prefs = isUpdate ? setUiPrefs(patch) : getUiPrefs();
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `${isUpdate ? 'Updated' : 'Loaded'} FoxSwarm UI preferences (graphView=${prefs.graphView}).`,
-        },
-      ],
-      structuredContent: { prefs },
-    };
-  }
-
-  if (name === 'foxswarm_get_chat') {
-    const chat = getAgentChat(
-      String(args.runId || ''),
-      String(args.agentId || ''),
-      String(args.convId || '')
-    );
-    const evCount = Array.isArray(chat?.events) ? chat.events.length : 0;
-    const stepCount = Number(chat?.stepCount || 0);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `Loaded agent transcript (${evCount} events, ${stepCount} steps).`,
-        },
-      ],
-      structuredContent: chat,
-    };
-  }
-
-  if (name === 'foxswarm_get_artifact') {
-    const art = readSafeArtifact(String(args.runId || ''), String(args.artifactId || ''), {
-      maxBytes: MAX_MCP_ARTIFACT_BYTES,
-      returnTooLarge: true,
-    });
-    if (!art) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: 'Artifact not found or blocked by security policy.' }],
-        structuredContent: { error: 'artifact_not_found' },
-      };
-    }
-    if (art.error === 'artifact_too_large' || !art.buffer || art.buffer.length > MAX_MCP_ARTIFACT_BYTES) {
-      const sizeBytes = Number(art.size ?? art.buffer?.length ?? 0);
-      return {
-        isError: true,
         content: [
           {
             type: 'text',
-            text: `Artifact exceeds 600 KiB MCP payload cap (${sizeBytes} bytes).`,
+            text: `FoxSwarm ready (${runs.length} run${runs.length === 1 ? '' : 's'} detected).`,
           },
         ],
-        structuredContent: {
-          error: 'artifact_too_large',
-          size: sizeBytes,
-          maxBytes: MAX_MCP_ARTIFACT_BYTES,
-        },
+        structuredContent: summary,
       };
     }
-    const payload = {
-      id: art.id,
-      label: art.label,
-      filename: art.filename,
-      mime: art.mime,
-      dataUri: art.dataUri,
-    };
+
+    if (name === 'foxswarm_list_runs') {
+      const convId = String(args.convId || args.conversationId || '').trim();
+      const rootConvId = convId ? resolveRootConversationId(convId) : '';
+      const strict = Boolean(args.strict);
+      const runs = strict
+        ? convId
+          ? resolveRunsForConversation(convId)
+          : []
+        : listRuns(rootConvId || convId);
+      const chatTitle =
+        (rootConvId ? getConversationTitle(rootConvId) : '') ||
+        (runs[0]?.chat_title || '') ||
+        (convId ? getConversationTitle(convId) : '');
+      const payload = {
+        runs,
+        conversationId: convId || null,
+        rootConversationId: rootConvId || null,
+        chatTitle: chatTitle || null,
+        scoped: Boolean(strict),
+        uiPrefs: getUiPrefs(),
+      };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Listed ${runs.length} FoxSwarm run${runs.length === 1 ? '' : 's'}${strict ? ' (scoped)' : ''}.`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    }
+
+    if (name === 'foxswarm_get_run') {
+      const runId = String(args.runId || '').trim();
+      const clientEtag = String(args.etag || '');
+      const rawStep = args.demoStep;
+      const demoStep =
+        rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep))
+          ? Number(rawStep)
+          : null;
+      const snap = getRunSnapshot(runId, { demoStep });
+      if (!snap) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Run not found: ${runId || '(empty)'}.` }],
+          structuredContent: { error: 'run_not_found' },
+        };
+      }
+      const uiPrefs = getUiPrefs();
+      const compositeEtag = `${snap.etag || ''}|p${uiPrefs.updatedAt || 0}`;
+      if (clientEtag && snap.etag && clientEtag === compositeEtag) {
+        const unchangedPayload = { unchanged: true };
+        return {
+          content: [{ type: 'text', text: `Run ${runId} unchanged.` }],
+          structuredContent: unchangedPayload,
+        };
+      }
+      const out = { ...snap, etag: compositeEtag, ui_prefs: uiPrefs };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Loaded run ${out.run_id || runId} (${out.status || 'unknown'}, ${(out.agents || []).length} agents).`,
+          },
+        ],
+        structuredContent: out,
+      };
+    }
+
+    if (name === 'foxswarm_prefs') {
+      const patch = {};
+      if (typeof args.showSubagents === 'boolean') patch.showSubagents = args.showSubagents;
+      if (typeof args.focusMode === 'boolean') patch.focusMode = args.focusMode;
+      if (typeof args.hideInactive === 'boolean') patch.hideInactive = args.hideInactive;
+      if (args.graphView === 'steps' || args.graphView === 'network') patch.graphView = args.graphView;
+      const isUpdate = Object.keys(patch).length > 0;
+      const prefs = isUpdate ? setUiPrefs(patch) : getUiPrefs();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `${isUpdate ? 'Updated' : 'Loaded'} FoxSwarm UI preferences (graphView=${prefs.graphView}).`,
+          },
+        ],
+        structuredContent: { prefs },
+      };
+    }
+
+    if (name === 'foxswarm_get_chat') {
+      const chat = getAgentChat(
+        String(args.runId || '').trim(),
+        String(args.agentId || '').trim(),
+        String(args.convId || '').trim()
+      );
+      const evCount = Array.isArray(chat?.events) ? chat.events.length : 0;
+      const stepCount = Number(chat?.stepCount || 0);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Loaded agent transcript (${evCount} events, ${stepCount} steps).`,
+          },
+        ],
+        structuredContent: chat,
+      };
+    }
+
+    if (name === 'foxswarm_get_artifact') {
+      const art = readSafeArtifact(String(args.runId || '').trim(), String(args.artifactId || '').trim(), {
+        maxBytes: MAX_MCP_ARTIFACT_BYTES,
+        returnTooLarge: true,
+      });
+      if (!art) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Artifact not found or blocked by security policy.' }],
+          structuredContent: { error: 'artifact_not_found' },
+        };
+      }
+      if (art.error === 'artifact_too_large' || !art.buffer || art.buffer.length > MAX_MCP_ARTIFACT_BYTES) {
+        const sizeBytes = Number(art.size ?? art.buffer?.length ?? 0);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Artifact exceeds 600 KiB MCP payload cap (${sizeBytes} bytes).`,
+            },
+          ],
+          structuredContent: {
+            error: 'artifact_too_large',
+            size: sizeBytes,
+            maxBytes: MAX_MCP_ARTIFACT_BYTES,
+          },
+        };
+      }
+      const payload = {
+        id: art.id,
+        label: art.label,
+        filename: art.filename,
+        mime: art.mime,
+        dataUri: art.dataUri,
+      };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Loaded artifact ${art.filename} (${art.mime}, ${art.buffer.length} bytes).`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    }
+
     return {
-      content: [
-        {
-          type: 'text',
-          text: `Loaded artifact ${art.filename} (${art.mime}, ${art.buffer.length} bytes).`,
-        },
-      ],
-      structuredContent: payload,
+      isError: true,
+      content: [{ type: 'text', text: `Unknown tool: ${name}` }],
+      structuredContent: { error: 'unknown_tool' },
+    };
+  } catch (err) {
+    const code = err?.code ? ` (${err.code})` : '';
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `FoxSwarm tool error${code}.` }],
+      structuredContent: { error: 'internal_error' },
     };
   }
-
-  return {
-    isError: true,
-    content: [{ type: 'text', text: `Unknown tool: ${name}` }],
-  };
 });
 
 async function main() {
   await ensureSqliteReady();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  setImmediate(() => {
+    try {
+      listRuns();
+    } catch {
+      // non-fatal background warmup
+    }
+  });
+  const shutdown = () => {
+    closeSummariesDb();
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 main().catch((err) => {

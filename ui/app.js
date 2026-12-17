@@ -300,6 +300,43 @@
         const json = await r.json();
         return json?.prefs || null;
       },
+      subscribe(opts = {}, onEvent) {
+        const cb = typeof opts === 'function' ? opts : onEvent;
+        const o = typeof opts === 'function' ? {} : opts || {};
+        if (typeof EventSource !== 'function' || typeof cb !== 'function') return () => {};
+        const p = new URLSearchParams();
+        if (o.runId) p.set('runId', String(o.runId).trim());
+        if (o.convId) p.set('convId', String(o.convId).trim());
+        let es = null, disposed = false, opened = false, errs = 0;
+        const emit = (ev) => { if (!disposed) try { cb(ev); } catch {} };
+        try { es = new EventSource(p.toString() ? `/api/stream?${p}` : '/api/stream'); }
+        catch (error) { emit({ type: 'error', closed: true, error }); return () => {}; }
+        const onMsg = (e) => {
+          opened = true; errs = 0;
+          const t = e.type === 'message' ? 'update' : e.type;
+          let data = {};
+          if (t !== 'open' && e?.data) { try { data = JSON.parse(e.data); } catch { data = { raw: e.data }; } }
+          emit(t === 'open' ? { type: 'open' } : { type: t, data });
+        };
+        const onErr = () => {
+          if (disposed) return;
+          const closed = es.readyState === 2 || (!opened && ++errs >= 3);
+          emit({ type: 'error', closed });
+          if (closed) unsubscribe();
+        };
+        const evs = ['open', 'ping', 'update', 'message'];
+        function unsubscribe() {
+          if (disposed) return;
+          disposed = true;
+          if (!es) return;
+          for (const k of evs) try { es.removeEventListener(k, onMsg); } catch {}
+          try { es.removeEventListener('error', onErr); es.close(); } catch {}
+          es = null;
+        }
+        for (const k of evs) es.addEventListener(k, onMsg);
+        es.addEventListener('error', onErr);
+        return unsubscribe;
+      },
       canOpenNativeConversation() {
         return Boolean(window.sidecar?.ui?.toggleConversation);
       },
@@ -360,10 +397,6 @@
     showSubagents: Boolean(initialLocalPrefs?.showSubagents),
     hideInactive: Boolean(initialLocalPrefs?.hideInactive),
     graphView: initialLocalPrefs?.graphView === 'network' ? 'network' : 'steps',
-    notifyEnabled:
-      initialLocalPrefs && typeof initialLocalPrefs.notifyEnabled === 'boolean'
-        ? initialLocalPrefs.notifyEnabled
-        : true,
     prefsUpdatedAt: Number(initialLocalPrefs?.updatedAt || 0),
     tasksOpen: null, // null = smart default (open when <= 5 tasks, compact collapsed bar when > 5)
     snap: null,
@@ -374,7 +407,6 @@
     lastMembersHtml: '',
     lastMembersStructSig: '',
     lastJuryHistorySig: '',
-    lastArtsSig: '',
     juryRenderSeq: 0,
     refreshSeq: 0,
     previewSeq: 0,
@@ -384,12 +416,10 @@
     focusExpanded: false,
     focusPointerInside: false,
     focusViaPointer: false,
-    lastLightboxTrigger: null,
     openAgentId: null,
     openJudgeIdx: null,
     chatCache: new Map(),
     pollTick: 0,
-    comparePct: 50,
     baseElapsed: 0,
     syncedAt: Date.now(),
     refreshInFlight: false,
@@ -1062,17 +1092,11 @@
       state.graphView = nextView;
       if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
     }
-    if (typeof prefs.notifyEnabled === 'boolean' && state.notifyEnabled !== prefs.notifyEnabled) {
-      state.notifyEnabled = prefs.notifyEnabled;
-      syncNotifyToggleButton();
-      if (!state.notifyEnabled) bgNotifier.clearTitle();
-    }
 
     writeLocalPrefs({
       showSubagents: state.showSubagents,
       hideInactive: state.hideInactive,
       graphView: state.graphView,
-      notifyEnabled: state.notifyEnabled,
       updatedAt: state.prefsUpdatedAt,
     });
 
@@ -1094,16 +1118,10 @@
       state.graphView = patch.graphView;
       if (graphCtrl?.setViewMode) graphCtrl.setViewMode(state.graphView);
     }
-    if (typeof patch.notifyEnabled === 'boolean') {
-      state.notifyEnabled = patch.notifyEnabled;
-      syncNotifyToggleButton();
-      if (!state.notifyEnabled) bgNotifier.clearTitle();
-    }
     writeLocalPrefs({
       showSubagents: state.showSubagents,
       hideInactive: state.hideInactive,
       graphView: state.graphView,
-      notifyEnabled: state.notifyEnabled,
       updatedAt: now,
     });
     if (typeof window.ArenaBridge?.setPrefs === 'function') {
@@ -1113,7 +1131,7 @@
         .then((saved) => {
           if (state.prefsUpdatedAt === reqTs && saved && Number(saved.updatedAt || 0) > state.prefsUpdatedAt) {
             state.prefsUpdatedAt = Number(saved.updatedAt);
-            writeLocalPrefs({ ...saved, notifyEnabled: state.notifyEnabled });
+            writeLocalPrefs(saved);
           }
         })
         .catch(() => {});
@@ -1224,16 +1242,6 @@
     }
   }
 
-  function closeLightbox(restoreFocus = true) {
-    const lb = $('lightbox');
-    const wasOpen = Boolean(lb?.classList.contains('is-open'));
-    lb?.classList.remove('is-open');
-    if (restoreFocus && wasOpen && state.lastLightboxTrigger?.isConnected) {
-      state.lastLightboxTrigger.focus();
-    }
-    state.lastLightboxTrigger = null;
-  }
-
   function resetRunScopedState(nextRunId = null) {
     state.runId = nextRunId;
     state.lastEtag = '';
@@ -1243,7 +1251,6 @@
     state.lastMembersHtml = '';
     state.lastMembersStructSig = '';
     state.lastJuryHistorySig = '';
-    state.lastArtsSig = '';
     state.juryRenderSeq += 1;
     state.previewSeq += 1;
     state.tasksOpen = null;
@@ -1261,13 +1268,12 @@
     setFocusIslandExpanded(false, { instantTitle: true });
     focusScheduler.reset();
     bgNotifier.reset();
-    state.comparePct = 50;
     state.lastAnimatedScore = null;
     state.chatCache.clear();
     setGoalCardOpen(false);
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
-    closeLightbox(false);
+    syncSseSubscription();
   }
 
   function isNewLaunchTransition(prevSnap, nextSnap) {
@@ -2275,71 +2281,30 @@
   }
 
   // -------------------------------------------------------------------------
-  // ZERO-SPAM BACKGROUND NOTIFIER (TITLE BADGE + WEB NOTIFICATION + SOFT CHIME)
+  // SILENT BACKGROUND NOTIFIER (UNFOCUSED TITLE BADGE + PASSIVE NOTIFICATION)
   // -------------------------------------------------------------------------
-  let _sharedAudioCtx = null;
-
-  function playGentleWebAudioChime(kind = 'done') {
-    if (typeof window === 'undefined') return false;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (typeof AudioCtx !== 'function') return false;
-    try {
-      if (!_sharedAudioCtx || _sharedAudioCtx.state === 'closed') {
-        _sharedAudioCtx = new AudioCtx();
-      }
-      const ctx = _sharedAudioCtx;
-      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-        ctx.resume().catch(() => {});
-      }
-      const now = ctx.currentTime;
-      const notes = kind === 'needs_user' ? [587.33, 783.99] : [523.25, 659.25];
-      notes.forEach((freq, idx) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const t0 = now + idx * 0.11;
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, t0);
-        gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.linearRampToValueAtTime(0.045, t0 + 0.014);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.24);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(t0);
-        osc.stop(t0 + 0.26);
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   function createBackgroundNotifier(opts = {}) {
+    const docRef = opts.document || opts.doc || (typeof document !== 'undefined' ? document : null);
     const isEnabled = typeof opts.isEnabled === 'function' ? opts.isEnabled : () => true;
     const isUnfocused =
       typeof opts.isUnfocused === 'function'
         ? opts.isUnfocused
         : () => {
-            if (typeof document === 'undefined') return false;
-            if (document.hidden) return true;
-            if (typeof document.hasFocus === 'function') return !document.hasFocus();
+            if (!docRef) return false;
+            if (docRef.hidden) return true;
+            if (typeof docRef.hasFocus === 'function') return !docRef.hasFocus();
             return false;
           };
     const getTitle =
       typeof opts.getTitle === 'function'
         ? opts.getTitle
-        : () => (typeof document !== 'undefined' ? String(document.title || '') : '');
+        : () => (docRef ? String(docRef.title || '') : '');
     const setTitle =
       typeof opts.setTitle === 'function'
         ? opts.setTitle
         : (nextTitle) => {
-            if (typeof document !== 'undefined') document.title = String(nextTitle || '');
+            if (docRef) docRef.title = String(nextTitle || '');
           };
-    const playChimeFn =
-      typeof opts.playChime === 'function'
-        ? opts.playChime
-        : typeof opts.onChime === 'function'
-          ? opts.onChime
-          : playGentleWebAudioChime;
     const onNotify = typeof opts.onNotify === 'function' ? opts.onNotify : null;
     const onNotificationClick = typeof opts.onNotificationClick === 'function' ? opts.onNotificationClick : null;
 
@@ -2410,7 +2375,7 @@
       const nowCompleted = isCompletedStatus(snap, nextStatus);
       const runCompletedTransition = wasRunning && nowCompleted;
 
-      // Always advance tracking baseline so events seen while focused/muted never replay later
+      // Always advance tracking baseline so events seen while focused never replay later
       lastRunId = nextRunId || lastRunId;
       lastStatus = nextStatus;
       seenNeedsUserIds = currentNeedsIds;
@@ -2481,15 +2446,6 @@
         }
       }
 
-      let chimed = false;
-      if (typeof playChimeFn === 'function') {
-        try {
-          chimed = playChimeFn(kind) !== false;
-        } catch {
-          chimed = false;
-        }
-      }
-
       const ev = {
         type: kind,
         title: titleText,
@@ -2497,7 +2453,6 @@
         docTitle,
         agentIds: newNeedsIds,
         notified: webNotified,
-        chimed,
       };
       lastEvent = ev;
       if (onNotify) {
@@ -2531,20 +2486,7 @@
     };
   }
 
-  function syncNotifyToggleButton() {
-    const btn = $('notifyToggleBtn');
-    if (!btn) return;
-    const enabled = Boolean(state.notifyEnabled);
-    btn.setAttribute('aria-pressed', String(enabled));
-    const label = enabled
-      ? 'Background notifications enabled (click to mute)'
-      : 'Background notifications muted (click to enable)';
-    btn.title = label;
-    btn.setAttribute('aria-label', label);
-  }
-
   const bgNotifier = createBackgroundNotifier({
-    isEnabled: () => Boolean(state.notifyEnabled),
     baseTitle: 'FoxSwarm',
     onNotificationClick: (ev) => {
       if (ev?.type === 'needs_user' && ev.agentIds?.[0] && state.snap) {
@@ -2584,16 +2526,27 @@
     }
 
     const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
-    if ($('membersTabCount')) {
-      $('membersTabCount').textContent = realAgents.length > 0 ? String(realAgents.length) : '';
+    const membersCountEl = $('membersTabCount');
+    const nextMembersTxt = realAgents.length > 0 ? String(realAgents.length) : '';
+    let tabCountsChanged = false;
+    if (membersCountEl && membersCountEl.textContent !== nextMembersTxt) {
+      membersCountEl.textContent = nextMembersTxt;
+      tabCountsChanged = true;
     }
     const vCount = (snap.verdicts || []).length;
-    $('juryTabCount').textContent = vCount > 0 ? String(vCount) : '';
-    requestAnimationFrame(() => updateTabIndicator(false));
+    const juryCountEl = $('juryTabCount');
+    const nextJuryTxt = vCount > 0 ? String(vCount) : '';
+    if (juryCountEl && juryCountEl.textContent !== nextJuryTxt) {
+      juryCountEl.textContent = nextJuryTxt;
+      tabCountsChanged = true;
+    }
+    if (tabCountsChanged) {
+      requestAnimationFrame(() => updateTabIndicator(false));
+    }
   }
 
   // -------------------------------------------------------------------------
-  // TAB 1: OVERVIEW (GOAL + QUEUED FOLLOW-UPS + TASKS + JURY SCORE + AGENT GROUPS)
+  // TAB 1: OVERVIEW (GOAL + TASKS + JURY SCORE + AGENT GROUPS)
   // -------------------------------------------------------------------------
   const TILE_BY_MASCOT_KEY = {
     directeur: 'var(--ar-tile-gold)',
@@ -2621,7 +2574,7 @@
     if (status === 'in_progress') {
       return taskSpinnerSvg(16);
     }
-    if (status === 'failed') {
+    if (status === 'failed' || status === 'error') {
       return '<svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.3"/><path d="M5.8 5.8 10.2 10.2M10.2 5.8 5.8 10.2"/></svg>';
     }
     return '<svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6" opacity="0.5"/></svg>';
@@ -2639,24 +2592,18 @@
     const goal = snap.goal_card || {
       title: displayChatTitle(snap),
       subtitle: shortHeadline(snap),
-      queued_requests: [],
       is_pending: false,
     };
     const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
-    const queued = Array.isArray(goal.queued_requests)
-      ? goal.queued_requests.map((q) => String(q || '').trim()).filter(Boolean)
-      : [];
     const goalPending = isGoalCardPending(goal);
-    if (goalPending && queued.length === 0) {
+    if (goalPending) {
       setGoalCardOpen(false);
       state.lastGoalSig = '';
       return;
     }
-    const titleTxt = goalPending
-      ? displayChatTitle(snap) || 'Follow-up queued'
-      : String(goal.title || displayChatTitle(snap) || '').trim();
-    const subTxt = goalPending ? '' : String(goal.subtitle || '').trim();
-    if (!titleTxt && tasks.length === 0 && queued.length === 0) {
+    const titleTxt = String(goal.title || displayChatTitle(snap) || '').trim();
+    const subTxt = String(goal.subtitle || '').trim();
+    if (!titleTxt && tasks.length === 0) {
       setGoalCardOpen(false);
       state.lastGoalSig = '';
       return;
@@ -2665,7 +2612,7 @@
     const wasOpen = shell ? shell.classList.contains('is-open') : !el.classList.contains('hidden');
     const isTasksOpen = state.tasksOpen === null ? tasks.length <= 5 : Boolean(state.tasksOpen);
     const isRunning = snap.status === 'running';
-    const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, queued, tasks]);
+    const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, tasks]);
     if (goalSig === state.lastGoalSig) {
       if (!wasOpen) {
         if (shell) void shell.offsetHeight;
@@ -2678,16 +2625,6 @@
       return;
     }
     state.lastGoalSig = goalSig;
-
-    const queuedHtml =
-      queued.length > 0
-        ? `<ul class="goal-queue" aria-label="Queued follow-up requests">${queued
-            .map(
-              (q) =>
-                `<li class="goal-queue-item" title="${esc(q)}"><span class="goal-queue-tag">+ Follow-up:</span>${esc(q)}</li>`
-            )
-            .join('')}</ul>`
-        : '';
 
     let tasksBlockHtml = '';
     if (tasks.length > 0) {
@@ -2714,13 +2651,18 @@
           const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
             ? TILE_BY_MASCOT_KEY[mKey]
             : 'var(--ar-fill)';
-          const showSummary = t.summary && t.summary.toLowerCase() !== String(t.title || '').toLowerCase();
+          const isRec = Boolean(t.recovered_by_integrator && st === 'done');
+          const rawSub = isRec
+            ? String(t.detail || t.summary || 'Recovered by Integrator').trim() || 'Recovered by Integrator'
+            : String(t.summary || t.detail || '').trim();
+          const subTxt = isRec && /stalled/i.test(rawSub) ? 'Recovered by Integrator' : rawSub;
+          const showSummary = Boolean(subTxt) && subTxt.toLowerCase() !== String(t.title || '').toLowerCase();
           return `
-            <li class="task-item ${st === 'done' ? 'is-done' : ''}">
-              <span class="task-status-ico ${esc(st)}">${taskStatusSvg(st)}</span>
+            <li class="task-item task-row${st === 'done' ? ' is-done' : ''}${isRec ? ' is-recovered' : ''}">
+              <span class="task-status-ico ${esc(st)}${isRec ? ' is-recovered' : ''}"${isRec ? ' title="Recovered by Integrator"' : ''}>${taskStatusSvg(st)}</span>
               <div class="task-body">
                 <div class="task-title">${esc(t.title || 'Step')}</div>
-                ${showSummary ? `<div class="task-summary">${esc(t.summary)}</div>` : ''}
+                ${showSummary ? `<div class="task-summary${isRec ? ' task-recovered-sub' : ''}">${esc(subTxt)}</div>` : ''}
               </div>
               <span class="task-mascot" style="background:${esc(tileBg)}" title="${esc(t.agent_role || 'Agent')}">
                 <img src="${esc(mascotSrc(mKey, false))}" alt="${esc(t.agent_role || 'Agent')}">
@@ -2757,7 +2699,6 @@
       <div class="goal-eyebrow">Goal</div>
       <h2 class="goal-title">${esc(titleTxt)}</h2>
       ${showSub ? `<p class="goal-sub${isRunning ? ' is-shimmer' : ''}">${esc(subTxt)}</p>` : ''}
-      ${queuedHtml}
       ${tasksBlockHtml}
     `;
 
@@ -2976,25 +2917,6 @@
     if (director) return [director];
     const prepFirst = pool.find((a) => !isTrackWorker(a) && (a.stage_id === 's1_director' || a.stage_id === 's0_init' || a.stage_id === 'v4_1_arch'));
     return prepFirst ? [prepFirst] : [];
-  }
-
-  function renderInactiveToggleSection(list, snap) {
-    const hintLabel = state.showSubagents ? 'Hide' : 'Show';
-    return `
-      <section class="group-block">
-        <button type="button" class="retired-toggle" id="subagentsToggleBtn" aria-expanded="${String(state.showSubagents)}">
-          <span>Inactive</span>
-          <span class="retired-sep" aria-hidden="true">·</span>
-          <em class="tnum">${list.length}</em>
-          <span class="retired-sep" aria-hidden="true">·</span>
-          <span class="retired-hint">${esc(hintLabel)}</span>
-          <svg class="retired-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4.5 6.5 8 10l3.5-3.5"/>
-          </svg>
-        </button>
-        ${state.showSubagents ? `<div class="agent-list">${list.map((a) => renderAgentRow(a, snap)).join('')}</div>` : ''}
-      </section>
-    `;
   }
 
   function classifyOverviewBucket(ag) {
@@ -3636,210 +3558,6 @@
   }
 
   // -------------------------------------------------------------------------
-  // TAB 2: BOARD (SWARM SHARED FEED WITH @MENTIONS & DOM MEMOIZATION)
-  // -------------------------------------------------------------------------
-  const BOARD_KIND_LABEL = {
-    brief: 'Brief',
-    handoff: 'Handoff',
-    verdict: 'Verdict',
-    update: 'Update',
-    steering: 'Steering',
-  };
-
-  function boardAuthorHandle(post) {
-    const role = String(post?.author_role || '').trim();
-    const low = role.toLowerCase();
-    const aid = String(post?.author_id || '').toLowerCase();
-    if (aid === 'user_steering' || low === 'user') {
-      return '@user';
-    }
-    if (
-      aid === 'live_lead' ||
-      low.includes('chef d') ||
-      low.includes('orchestr') ||
-      low.includes('directeur') ||
-      low.includes('director') ||
-      low.includes('affûteur') ||
-      low.includes('affuteur') ||
-      low.includes('sharpen')
-    ) {
-      return '@orchestrator';
-    }
-    if (low.includes('détecteur') || low.includes('detecteur') || low.includes('routeur') || low.includes('router') || low.includes('studios')) {
-      return '@studios';
-    }
-    if (low.includes('ancrage') || low.includes('ground') || low.includes('mobbin') || low.includes('référence') || low.includes('reference')) {
-      return '@grounding';
-    }
-    if (low.includes('sélecteur') || low.includes('selecteur') || low.includes('selector') || low.includes('visuel') || low.includes('visual') || low.includes('a/b')) {
-      return '@visual';
-    }
-    if (low.includes('fusion') || low.includes('synth') || low.includes('finale') || low.includes('champion')) {
-      return '@champion';
-    }
-    if (low.includes('avocat') || low.includes('diable') || low.includes('devil') || low.includes('advocate')) {
-      return '@advocate';
-    }
-    if (low.includes('juge') || low.includes('judge') || low.includes('jury') || low.includes('benchmark')) {
-      return '@jury';
-    }
-    const clean = role
-      .replace(/^R\d+\s*·\s*/i, '')
-      .replace(/^V\d+\s*·\s*/i, '')
-      .replace(/\(.*?\)/g, ' ')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-    const tokens = clean.split(/\s+/).filter(Boolean);
-    if (!tokens.length) return '@agent';
-    const two = tokens.slice(0, 2).join('-');
-    return `@${two.length <= 20 ? two : tokens[0].slice(0, 16)}`;
-  }
-
-  function isBoardTrackAuthor(post) {
-    const r = String(post?.author_role || '').toLowerCase();
-    const aid = String(post?.author_id || '').toLowerCase();
-    return /^v\d+\s*·/.test(r) || r.includes('piste') || r.includes('track') || aid.includes('compete') || /^demo_c\d/.test(aid);
-  }
-
-  function isBoardJuryPost(post) {
-    if (!post) return false;
-    if (post.kind === 'verdict') return true;
-    const low = String(post.author_role || '').toLowerCase();
-    if (low.includes('juge') || low.includes('judge') || low.includes('jury') || low.includes('avocat') || low.includes('advocate') || low.includes('devil') || low.includes('benchmark')) {
-      return true;
-    }
-    return (post.mentions || []).some((m) => m === '@jury' || m === '@advocate' || m === '@avocat');
-  }
-
-  function renderBoard(snap) {
-    const feedEl = $('boardFeed');
-    if (!feedEl) return;
-    const allPosts = (Array.isArray(snap?.board_posts) ? snap.board_posts : []).filter(
-      (p) => p && !/^(APPROVE|REVISE|REJECT)\.?$/i.test(String(p.body_fr || '').trim())
-    );
-
-    document.querySelectorAll('[data-board-filter]').forEach((btn) => {
-      btn.setAttribute('aria-pressed', String(btn.getAttribute('data-board-filter') === state.boardFilter));
-    });
-
-    const filtered = allPosts.filter((p) => {
-      if (state.boardFilter === 'mentions' && (!Array.isArray(p.mentions) || p.mentions.length === 0)) {
-        return false;
-      }
-      if (state.boardFilter === 'jury' && !isBoardJuryPost(p)) {
-        return false;
-      }
-      if (state.boardMention) {
-        const needle = state.boardMention.toLowerCase();
-        const inMentions = (p.mentions || []).some((m) => String(m).toLowerCase() === needle);
-        const authorHandle = boardAuthorHandle(p);
-        const byAuthor =
-          authorHandle === needle ||
-          (needle === '@chef' && authorHandle === '@orchestrator') ||
-          (needle === '@orchestrator' && authorHandle === '@chef') ||
-          ((needle === '@tracks' || needle === '@pistes') && isBoardTrackAuthor(p));
-        if (!inMentions && !byAuthor) return false;
-      }
-      return true;
-    });
-
-    const isFiltered = state.boardFilter !== 'all' || Boolean(state.boardMention);
-    const countEl = $('boardCount');
-    if (countEl) {
-      const noun = allPosts.length === 1 ? 'post' : 'posts';
-      countEl.textContent = isFiltered
-        ? `${filtered.length}/${allPosts.length} ${noun}`
-        : `${allPosts.length} ${noun}`;
-    }
-
-    const activeBar = $('boardActiveMentionBar');
-    if (activeBar) {
-      if (state.boardMention) {
-        activeBar.classList.remove('hidden');
-        activeBar.innerHTML = `
-          <span class="board-filter-label">Active filter <span class="board-filter-pill">${esc(state.boardMention)}</span></span>
-          <button type="button" class="board-clear-btn" data-clear-board-mention>Clear</button>
-        `;
-      } else {
-        activeBar.classList.add('hidden');
-        activeBar.innerHTML = '';
-      }
-    }
-
-    const boardSig = JSON.stringify([
-      snap?.run_id || '',
-      state.boardFilter,
-      state.boardMention,
-      filtered.map((p) => `${p.id}|${p.seq}|${p.author_status}|${p.kind}|${(p.mentions || []).join(',')}|${p.body_fr}|${p.ts || ''}|${p.author_conversation_id || ''}`),
-    ]);
-    if (boardSig === state.lastBoardSig) return;
-    state.lastBoardSig = boardSig;
-
-    if (allPosts.length === 0) {
-      feedEl.innerHTML =
-        '<div class="wait-card">No agent board activity yet. Briefs, handoffs, and verdicts will appear here live with @mentions.</div>';
-      return;
-    }
-
-    if (filtered.length === 0) {
-      feedEl.innerHTML = `
-        <div class="wait-card board-empty-filtered">
-          <p class="board-empty-text">No posts match the selected filter.</p>
-          <button type="button" class="graph-empty-reset" data-reset-board-filters>Show all</button>
-        </div>
-      `;
-      return;
-    }
-
-    feedEl.innerHTML = filtered
-      .map((p) => {
-        const isRunning = p.author_status === 'running';
-        const m = mascotForAgent({ id: p.author_id, role: p.author_role, status: p.author_status }, !isRunning);
-        const clk = formatClockHHMM(p.ts);
-        const kindLabel = BOARD_KIND_LABEL[p.kind] || 'Update';
-        const mentions = Array.isArray(p.mentions) ? p.mentions.filter(Boolean) : [];
-        const mentionsHtml = mentions.length
-          ? `<div class="board-mentions">${mentions
-              .map((tag) => {
-                const isTagOn = state.boardMention && state.boardMention.toLowerCase() === String(tag).toLowerCase();
-                return `<button type="button" class="mention-chip" data-board-mention="${esc(tag)}" aria-pressed="${String(Boolean(isTagOn))}">${esc(tag)}</button>`;
-              })
-              .join('')}</div>`
-          : '';
-        const footHtml = p.author_conversation_id
-          ? `<div class="board-foot"><button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(p.author_conversation_id)}">Open chat</button></div>`
-          : '';
-        const matchCls = state.boardMention ? ' is-mention-match' : '';
-
-        return `
-          <article class="board-post${matchCls}" data-board-post="${esc(p.id)}">
-            <div class="board-post-head">
-              <span class="board-av" style="background:${esc(m.tile)}">
-                ${mascotMediaHtml(m, m.shortRole)}
-                ${isRunning ? '<span class="row-dot running" aria-hidden="true"></span>' : ''}
-              </span>
-              <div class="board-author-wrap">
-                <span class="board-author" title="${esc(p.author_role)}">${esc(p.author_role)}</span>
-                <span class="board-kind">${esc(kindLabel)}</span>
-              </div>
-              <span class="board-meta tnum">
-                ${clk ? `<span class="board-time">${esc(clk)}</span>` : ''}
-                <span class="board-seq">#${esc(p.seq)}</span>
-              </span>
-            </div>
-            ${mentionsHtml}
-            <p class="board-body">${esc(p.body_fr)}</p>
-            ${footHtml}
-          </article>
-        `;
-      })
-      .join('');
-  }
-
-  // -------------------------------------------------------------------------
   // TAB 4: JURY OPTION A (OUTPUT QUALITY + REAL EVOLUTION + 3 PILLAR BARS)
   // -------------------------------------------------------------------------
   function scopeJuryRoundsForRun(exps, latestRunId) {
@@ -4042,154 +3760,6 @@
       </div>
       ${timingsHtml}
     `;
-  }
-
-  function describeVisualArtifact(a) {
-    const rawName = String(a?.label || a?.id || '').replace(/\.[a-z0-9]+$/i, '');
-    const low = rawName.toLowerCase();
-
-    const widthMatch = low.match(/(?:^|[_-])(300|320|360|375|390|420|430|768|1024|1280|1440|1920)(?:[_-]|$)/);
-    const widthVal = widthMatch ? Number(widthMatch[1]) : null;
-    const formatTxt =
-      widthVal === 300 || widthVal === 320
-        ? `Ultra-narrow pane, ${widthVal} px`
-        : widthVal === 420
-          ? 'Side pane, 420 px'
-          : widthVal === 1440
-            ? 'Full screen, 1440 px'
-            : widthVal
-              ? `Width ${widthVal} px`
-              : '';
-
-    const isLight = low.includes('light') || low.includes('clair');
-    const isDark = low.includes('dark') || low.includes('sombre');
-    const themeTxt = isLight ? 'Light theme' : isDark ? 'Dark theme' : '';
-    const suffix = [formatTxt, themeTxt].filter(Boolean).join(' · ');
-
-    if (low.includes('graph') && (low.includes('network') || low.includes('reseau'))) {
-      return {
-        title: `Network graph${widthVal ? ` · ${widthVal} px` : ''}`,
-        desc: `Verifies radial Network view, curved edges, and exchange count badges${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
-        pairGroup: `graph_network_${widthVal || 'std'}`,
-        pairSide: isLight ? 'light' : 'dark',
-      };
-    }
-    if (low.includes('graph') && (low.includes('steps') || low.includes('etapes'))) {
-      return {
-        title: `Steps graph${widthVal ? ` · ${widthVal} px` : ''}`,
-        desc: `Verifies the 4 lanes (Prep, Tracks, Champion, Jury), handoff edges, and zero vertical whitespace${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
-        pairGroup: `graph_steps_${widthVal || 'std'}`,
-        pairSide: isLight ? 'light' : 'dark',
-      };
-    }
-    if (low.includes('graph') && (low.includes('hide') || low.includes('inactive'))) {
-      return {
-        title: `Idle graph${widthVal ? ` · ${widthVal} px` : ''}`,
-        desc: 'Verifies graph legibility when all agents are completed or idle.',
-        pairGroup: null,
-        pairSide: null,
-      };
-    }
-    if (low.includes('drawer') || low.includes('tiroir')) {
-      return {
-        title: `Agent drawer${widthVal ? ` · ${widthVal} px` : ''}`,
-        desc: `Confirms long file paths and summaries wrap cleanly without overflow${formatTxt ? ` (${formatTxt.toLowerCase()})` : ''}.`,
-        pairGroup: null,
-        pairSide: null,
-      };
-    }
-    if (low.includes('board') || low.includes('echang')) {
-      return {
-        title: `Board tab${suffix ? ` · ${suffix}` : ''}`,
-        desc: 'Verifies shared agent feed, clickable @mentions, filters, and mascots.',
-        pairGroup: `board_${widthVal || 'std'}${low.includes('filtered') ? '_filtered' : ''}`,
-        pairSide: isLight ? 'light' : 'dark',
-      };
-    }
-    if (low.includes('overview') || low.includes('accueil')) {
-      const subKey = low.includes('noscore') ? '_noscore' : low.includes('menu') ? '_menu' : '';
-      return {
-        title: `Overview${suffix ? ` · ${suffix}` : ''}`,
-        desc: isLight
-          ? 'Verifies light-theme legibility: goal, queued follow-ups, tasks, active agents, and Dynamic Island.'
-          : 'Verifies Goal card, active tasks, Live status pill, active agents, and spacing.',
-        pairGroup: `overview_${widthVal || 'std'}${subKey}`,
-        pairSide: isLight ? 'light' : 'dark',
-      };
-    }
-    if (low.includes('jury')) {
-      return {
-        title: `Jury tab${suffix ? ` · ${suffix}` : ''}`,
-        desc: 'Verifies Output quality pillar bars and judge verdicts.',
-        pairGroup: `jury_${widthVal || 'std'}`,
-        pairSide: isLight ? 'light' : 'dark',
-      };
-    }
-    if (low.includes('mascot') || low.includes('live2d')) {
-      return {
-        title: 'Mascot verification sheet',
-        desc: 'Checks sharpness, transparency, and smooth looping of 2D animated mascots.',
-        pairGroup: null,
-        pairSide: null,
-      };
-    }
-    if (low.includes('island') || low.includes('focus')) {
-      return {
-        title: `Dynamic Island${low.includes('idle') ? ' · Idle' : ' · Live'}`,
-        desc: low.includes('idle')
-          ? 'Confirms the island retracts cleanly to 0px when no agent is running.'
-          : 'Confirms smooth spring reveal of the live activity island below tabs.',
-        pairGroup: 'island_state',
-        pairSide: low.includes('idle') ? 'idle' : 'live',
-      };
-    }
-    if (low.includes('contact_sheet') || low.includes('poster')) {
-      return {
-        title: 'Video keyframe contact sheet',
-        desc: 'Verifies composition, pacing, and sharpness across main scenes before approval.',
-        pairGroup: null,
-        pairSide: null,
-      };
-    }
-
-    const cleanReadable = rawName
-      .replace(/^(qa|v\d+|screen|capture)[_-]*/i, '')
-      .replace(/[_-]+/g, ' ')
-      .trim();
-    const prettyTitle = cleanReadable
-      ? cleanReadable.charAt(0).toUpperCase() + cleanReadable.slice(1)
-      : 'Verification capture';
-    return {
-      title: suffix ? `${prettyTitle} · ${suffix}` : prettyTitle,
-      desc: 'Rendered capture inspected by the Jury to confirm zero visual defects.',
-      pairGroup: null,
-      pairSide: null,
-    };
-  }
-
-  function findComparablePair(items) {
-    // Only offer the Before/After slider when two captures genuinely share the exact same view & viewport!
-    const byGroup = new Map();
-    for (const item of items) {
-      if (!item.meta?.pairGroup) continue;
-      const arr = byGroup.get(item.meta.pairGroup) || [];
-      arr.push(item);
-      byGroup.set(item.meta.pairGroup, arr);
-    }
-    for (const [, arr] of byGroup) {
-      if (arr.length < 2) continue;
-      const darkOrLive = arr.find((x) => x.meta.pairSide === 'dark' || x.meta.pairSide === 'live');
-      const lightOrIdle = arr.find((x) => x.meta.pairSide === 'light' || x.meta.pairSide === 'idle');
-      if (darkOrLive && lightOrIdle && darkOrLive !== lightOrIdle) {
-        return {
-          left: darkOrLive,
-          right: lightOrIdle,
-          leftTag: darkOrLive.meta.pairSide === 'live' ? 'Live' : 'Dark theme',
-          rightTag: lightOrIdle.meta.pairSide === 'idle' ? 'Idle' : 'Light theme',
-        };
-      }
-    }
-    return null;
   }
 
   function renderVerdictDetailsHtml(v, target) {
@@ -4652,7 +4222,6 @@
     setFocusIslandOpen(false);
     setGoalCardOpen(false);
     bgNotifier.reset();
-    closeLightbox(false);
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
     $('appShell').classList.add('hidden');
@@ -4697,12 +4266,14 @@
       state.snap = null;
       state.lastEtag = '';
       showEmptyState();
+      syncSseSubscription();
       return;
     }
 
     $('emptyShell').classList.add('hidden');
     await refresh(true);
     applyFocusVisibility();
+    syncSseSubscription();
   }
 
   async function refresh(force = false, opts = {}) {
@@ -4863,6 +4434,10 @@
     } finally {
       if (rSeq === state.refreshSeq) {
         state.refreshInFlight = false;
+        if (ssePendingRefresh && !isHidden()) {
+          ssePendingRefresh = false;
+          queueMicrotask(() => { if (!state.refreshInFlight) refresh(false); });
+        }
       }
     }
   }
@@ -4884,37 +4459,6 @@
         target.focus();
       }
     });
-  });
-
-  $('notifyToggleBtn')?.addEventListener('click', () => {
-    const next = !state.notifyEnabled;
-    state.notifyEnabled = next;
-    syncNotifyToggleButton();
-    if (!next) {
-      bgNotifier.clearTitle();
-    }
-    const now = Math.max(Date.now(), state.prefsUpdatedAt + 1);
-    state.prefsUpdatedAt = now;
-    writeLocalPrefs({
-      showSubagents: state.showSubagents,
-      hideInactive: state.hideInactive,
-      graphView: state.graphView,
-      notifyEnabled: state.notifyEnabled,
-      updatedAt: now,
-    });
-    if (
-      next &&
-      typeof Notification !== 'undefined' &&
-      Notification.permission === 'default' &&
-      typeof Notification.requestPermission === 'function'
-    ) {
-      try {
-        const permPromise = Notification.requestPermission();
-        if (permPromise && typeof permPromise.catch === 'function') permPromise.catch(() => {});
-      } catch {
-        // ignore permission prompt restrictions in sandboxed views
-      }
-    }
   });
 
   $('heroCard')?.addEventListener('click', () => {
@@ -5119,42 +4663,6 @@
       return;
     }
 
-    const bf = e.target.closest('[data-board-filter]');
-    if (bf && state.snap) {
-      const nextF = bf.getAttribute('data-board-filter') || 'all';
-      if (state.boardFilter !== nextF) {
-        state.boardFilter = nextF;
-        state.lastBoardSig = '';
-        renderBoard(state.snap);
-      }
-      return;
-    }
-
-    const bm = e.target.closest('[data-board-mention]');
-    if (bm && state.snap) {
-      const tag = bm.getAttribute('data-board-mention') || '';
-      state.boardMention =
-        state.boardMention && state.boardMention.toLowerCase() === tag.toLowerCase() ? '' : tag;
-      state.lastBoardSig = '';
-      renderBoard(state.snap);
-      return;
-    }
-
-    if (e.target.closest('[data-clear-board-mention]') && state.snap) {
-      state.boardMention = '';
-      state.lastBoardSig = '';
-      renderBoard(state.snap);
-      return;
-    }
-
-    if (e.target.closest('[data-reset-board-filters]') && state.snap) {
-      state.boardFilter = 'all';
-      state.boardMention = '';
-      state.lastBoardSig = '';
-      renderBoard(state.snap);
-      return;
-    }
-
     const agRow = e.target.closest('[data-click-agent]');
     if (agRow && state.snap) {
       const aid = agRow.getAttribute('data-click-agent');
@@ -5179,11 +4687,6 @@
       cancelFocusEnterTimer();
       state.focusPointerInside = false;
       setFocusIslandExpanded(false);
-    }
-    if (e.key === 'Escape' && state.tab === 'board' && state.boardMention && state.snap) {
-      state.boardMention = '';
-      state.lastBoardSig = '';
-      renderBoard(state.snap);
     }
     if ((e.key === 'Enter' || e.key === ' ') && e.target?.matches?.('[data-click-agent],[data-click-judge]')) {
       e.preventDefault();
@@ -5219,6 +4722,38 @@
   });
 
   let pollTimerId = 0;
+  let sseUnsub = null, sseTargetKey = '', sseHealthy = false, sseUnavailable = false, ssePendingRefresh = false;
+
+  function stopSseSubscription() {
+    if (typeof sseUnsub === 'function') try { sseUnsub(); } catch {}
+    sseUnsub = null; sseTargetKey = ''; sseHealthy = false; ssePendingRefresh = false;
+  }
+
+  function syncSseSubscription() {
+    if (sseUnavailable || typeof window.ArenaBridge?.subscribe !== 'function' || window.ArenaBridge.getMode?.() !== 'http') return;
+    const convId = currentConversationId(), runId = state.runId || '', key = `${runId}|${convId}`;
+    if (sseUnsub && sseTargetKey === key) return;
+    stopSseSubscription();
+    sseTargetKey = key;
+    sseUnsub = window.ArenaBridge.subscribe({ runId, convId }, (ev) => {
+      if (!ev || typeof ev !== 'object') return;
+      if (ev.type === 'open' || ev.type === 'ping') {
+        if (!sseHealthy) { sseHealthy = true; scheduleAdaptivePoll(false); }
+      } else if (ev.type === 'update') {
+        if (!sseHealthy) { sseHealthy = true; scheduleAdaptivePoll(false); }
+        if (state.refreshInFlight) ssePendingRefresh = true;
+        else refresh(false);
+      } else if (ev.type === 'error') {
+        const was = sseHealthy;
+        sseHealthy = false;
+        if (ev.closed) { sseUnavailable = true; sseUnsub = null; sseTargetKey = ''; }
+        if (was) scheduleAdaptivePoll(false);
+      }
+    });
+  }
+
+  window.addEventListener('pagehide', stopSseSubscription);
+
   function scheduleAdaptivePoll(immediateBoost = false) {
     if (pollTimerId) clearTimeout(pollTimerId);
     const isActive =
@@ -5228,11 +4763,11 @@
           getNeedsUserCount(state.snap) > 0 ||
           (state.snap?.agents || []).some((a) => a && !a.is_planned && a.status === 'running')));
     const hiddenNow = isHidden();
-    const bgNotifyWatch = Boolean(hiddenNow && state.notifyEnabled && isActive);
-    const delayMs = bgNotifyWatch ? 3500 : isActive ? 800 : 2500;
+    const bgTitleWatch = Boolean(hiddenNow && isActive);
+    const delayMs = sseHealthy ? 8000 : bgTitleWatch ? 3500 : isActive ? 800 : 2500;
     pollTimerId = setTimeout(async () => {
       const stillHidden = isHidden();
-      if (!state.refreshInFlight && (!stillHidden || (state.notifyEnabled && isActive))) {
+      if (!state.refreshInFlight && (!stillHidden || isActive)) {
         await refresh(false, { allowHidden: stillHidden });
       }
       scheduleAdaptivePoll(false);
@@ -5250,7 +4785,6 @@
   });
 
   async function boot() {
-    syncNotifyToggleButton();
     setFocusIslandOpen(false);
     await window.ArenaBridge.init({
       onRunSelected: (runId, meta) => {
@@ -5265,6 +4799,7 @@
           clearTimeout(pollTimerId);
           pollTimerId = 0;
         }
+        stopSseSubscription();
         cancelFocusEnterTimer();
         focusScheduler.cancel();
         if (graphCtrl?.destroy) graphCtrl.destroy();
@@ -5292,7 +4827,16 @@
     scheduleAdaptivePoll(false);
   }
 
+  const BOARD_KIND_LABEL = {
+    brief: 'Brief',
+    handoff: 'Handoff',
+    verdict: 'Verdict',
+    update: 'Update',
+    steering: 'Steering',
+  };
+
   window.FoxSwarmUi = {
+    BOARD_KIND_LABEL,
     classifyMemberStatus,
     canShowOverviewHero,
     buildFocusIslandPayload,

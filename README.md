@@ -91,12 +91,12 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 
 ## Live Monitor
 
-FoxSwarm ships a read-only visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and 12 animated WebP/WebM pixel mascots in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same read-only run engine (`shared/`) with ETag-based change detection.
+FoxSwarm ships a read-only visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same read-only run engine (`shared/`) with live SSE push (`GET /api/stream` in HTTP mode) and ETag-based change detection.
 
-- **Overview**: Compact live status pill (Dynamic Island), active specialist telemetry, phase timeline, and 1-click links into active agent transcripts.
-- **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) grouped into wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
+- **Overview**: Single-surface Dynamic Island status pill with amber **Needs you** priority alerts, enlarged pixel mascots, active specialist telemetry, calm **Recovered by Integrator** task tracking, and 1-click links into active agent transcripts.
+- **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) with **Needs you** agents pinned first and wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
 - **Graph (`Steps` & `Network`)**: Switch between a 4-lane pipeline flow with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
-- **Jury**: Structured `Engineering`, `Design`, and `Polish` sub-scores, phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, and blocking issue tracking.
+- **Jury**: Current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
 
 <p align="center">
   <img src="marketing/github/four-tabs-overview.png" alt="FoxSwarm four-tab monitor showing Overview, Members, Graph, and Jury views" width="100%" />
@@ -125,16 +125,27 @@ Every verdict pairs deterministic 0-token preflight results with criterion-by-cr
 ### Prerequisites
 
 - [Google Antigravity](https://antigravity.google) with plugins enabled
-- Node.js `>= 20` (for the Sidecar Aux Pane and MCP App server)
-- Python `>= 3.10` (for the `/foxswarm` workflow orchestrator and preflight suite)
+- Node.js `>= 22.5` (for the Sidecar Aux Pane, built-in `node:sqlite`, and MCP App server)
+- Python `>= 3.10` (for the `/foxswarm` workflow orchestrator and preflight suite; Python 3.12+ matches CI)
+- [Bun](https://bun.sh) (optional; required only when rebuilding `ui/foxswarm.html` via `node ui/build_ui.mjs`)
 
 ### Installation
 
 1. Clone FoxSwarm into your Antigravity plugins directory and install MCP server dependencies:
 
+**macOS / Linux:**
+
 ```bash
 git clone https://github.com/YanisYK/foxswarm.git ~/.gemini/config/plugins/foxswarm
 cd ~/.gemini/config/plugins/foxswarm
+npm install
+```
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/YanisYK/foxswarm.git "$env:USERPROFILE\.gemini\config\plugins\foxswarm"
+cd "$env:USERPROFILE\.gemini\config\plugins\foxswarm"
 npm install
 ```
 
@@ -155,14 +166,14 @@ Open **FoxSwarm** from the link emitted at launch, the right side panel (`+` Aux
 
 ### Optional Ecosystem Accelerators
 
-FoxSwarm runs out of the box with **zero external dependencies**. When any of the optional skills or MCP servers below are installed in your Antigravity environment, FoxSwarm discovers and delegates to them automatically (storing run history and lessons locally under `~/.gemini/foxswarm/`):
+FoxSwarm runs out of the box with **zero external dependencies** and automatically discovers any local skills or MCP servers installed in your Antigravity environment (storing run history and lessons locally under `~/.gemini/foxswarm/`). Below are curated optional tools that pair especially well with FoxSwarm by domain:
 
-| Domain | Auto-Detected Optional Skills & MCP Servers |
-| --- | --- |
-| **UI, Design & Motion** | `mobbin`, `60fps`, `21st-ui`, `figma`, `playwright`, `chrome-devtools`, `better-ui` |
-| **Large Codebases & Docs** | `codegraph`, `graphify`, `context7`, `sonarqube` |
-| **Video & Audio** | `ffmpeg-skill`, `remotion`, `hyperframes`, `elevenlabs`, `google-flow` |
-| **3D, CAD & Games** | `blender`, `cad`, `openscad`, `orcaslicer`, `godot-mcp`, `threejs-*`, `game-feel` |
+| Domain | Optional Tools | What It Unlocks |
+| --- | --- | --- |
+| **Web, UI & Design** | `playwright`, `chrome-devtools`, `figma`, `mobbin`, `60fps` | Headless multi-viewport visual QA, Lighthouse/accessibility audits, Figma-to-code fidelity, and real UI/motion references |
+| **Engineering & Codebases** | `context7`, `codegraph`, `sonarqube`, `coderabbit` | Up-to-date framework docs, fast large-repo mapping, and automated security/quality audits |
+| **Video, Motion & Audio** | `remotion`, `hyperframes`, `ffmpeg-skill`, `elevenlabs` | Programmatic 60fps videos, frame-by-frame visual QA, `-14 LUFS` loudness probes, and studio voice/SFX |
+| **3D & Interactive WebGL** | `threejs`, `blender` | Interactive 3D web scenes and headless multi-angle 3D studio renders |
 
 ---
 
@@ -189,7 +200,7 @@ foxswarm/
 ├── mcp/                         # Full-screen MCP App server (ui://foxswarm/app.html over stdio)
 ├── shared/                      # Shared read-only run snapshot, SQLite index & transcript engine
 ├── ui/                          # Zero-framework UI sources & single-file bundle builder
-├── assets/                      # Brand logo & 12 animated WebP/WebM pixel mascots
+├── assets/                      # Brand SVG logo & pixel mascots (11 animated + 1 static awake, 11 sleeping; 23 WebP sprites)
 ├── tests/                       # Automated Node.js backend & UI invariant test suite
 ├── docs/                        # Architecture & workflow stage specifications
 └── marketing/                   # Launch visuals for GitHub & social previews
@@ -201,7 +212,7 @@ foxswarm/
 # Install MCP server dependencies
 npm install
 
-# Rebuild the bundled single-file MCP App UI
+# Rebuild the bundled single-file MCP App UI (requires Bun on PATH)
 node ui/build_ui.mjs
 
 # Optional: launch the standalone local monitor on http://127.0.0.1:4389

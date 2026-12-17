@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { get as httpGet } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1066,9 +1067,11 @@ describe('FoxSwarm v1.0 - rebrand, portability, overlaid requests, cancellation 
     for (const label of ['Overview', 'Members', 'Graph', 'Jury', 'Steps', 'Network', 'Handoff', 'Revision loop', 'Active', 'Live']) {
       assert.ok(shellHtml.includes(label), `shell.html must contain "${label}"`);
     }
-    for (const label of ['Output quality', 'Engineering', 'Design', 'Polish', 'Open chat', 'Cancelled', '+ Follow-up:']) {
+    for (const label of ['Output quality', 'Engineering', 'Design', 'Polish', 'Open chat', 'Cancelled']) {
       assert.ok(appJs.includes(label), `app.js must contain "${label}"`);
     }
+    assert.equal(appJs.includes('+ Follow-up:'), false, 'GOAL card must not render noisy + Follow-up: chat lines');
+    assert.equal(appJs.includes('goal-queue'), false, 'GOAL card must not emit .goal-queue markup');
     assert.equal(shellHtml.includes('id="backupCard"'), false, 'Automatic backups card must stay backend-only');
     assert.equal(appJs.includes('Automatic backups'), false, 'Automatic backups list must not render in Jury UI');
     assert.equal(appJs.includes('Team directory'), false, 'Redundant Team directory button must not render in Overview');
@@ -5154,9 +5157,9 @@ describe('FoxSwarm P0 - security, mascot allowlist, MCP payload/cap, SEP-1865 br
 });
 
 // ---------------------------------------------------------------------------
-// FoxSwarm v34: Needs-you priority, background notifications & larger Overview mascots
+// FoxSwarm v34/v35: Needs-you priority, silent title notifier, bell/sound removal & larger Overview mascots
 // ---------------------------------------------------------------------------
-describe('FoxSwarm v34: Needs-you priority, background notifications & larger Overview mascots', () => {
+describe('FoxSwarm v34/v35: Needs-you priority, silent title notifier, bell/sound removal & larger Overview mascots', () => {
   const eq = assert.strictEqual;
   const neq = assert.notStrictEqual;
   const ok = assert.ok;
@@ -5553,6 +5556,66 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
     assertValidNeedsUserSchema(snapOv, 'overlayLiveParentChat needs_user');
     ok(snapOv.needs_user_count >= 1, 'overlayLiveParentChat must expose needs_user_count >= 1');
     eq(snapOv.agents.find((a) => a.id === 'live_lead')?.needs_user, true, 'overlayLiveParentChat must mark live_lead needs_user: true');
+
+    // 6. Direct detectAgentNeedsUser edge cases: terminal/cancel guard, multi-turn isolation, explicit waiting status & reason sanitization
+    for (const terminalStatus of ['done', 'approved', 'cancelled', 'canceled']) {
+      const termRes = core.detectAgentNeedsUser(
+        [
+          { step_index: 1, type: 'USER_INPUT', created_at: iso(50), content: 'Ship build' },
+          {
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            created_at: iso(52),
+            tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Old question?', options: ['Yes', 'No'] }] } }],
+          },
+        ],
+        terminalStatus,
+        'Waiting for user approval'
+      );
+      eq(termRes.needs_user, false, `terminal status "${terminalStatus}" must NEVER flag needs_user`);
+      eq(termRes.needs_user_reason, '', `terminal status "${terminalStatus}" must return empty reason`);
+    }
+
+    const cancelStepRes = core.detectAgentNeedsUser(
+      [
+        { step_index: 1, type: 'USER_INPUT', created_at: iso(50), content: 'Run deploy' },
+        { step_index: 2, type: 'GOAL_CANCELLED', created_at: iso(53), content: 'Tool execution was cancelled' },
+      ],
+      'running',
+      ''
+    );
+    eq(cancelStepRes.needs_user, false, 'GOAL_CANCELLED trailing step must NOT flag needs_user');
+
+    const multiTurnRes = core.detectAgentNeedsUser(
+      [
+        { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: 'Turn 1' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(41),
+          tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Stale turn 1 question?', options: ['A', 'B'] }] } }],
+        },
+        { step_index: 3, type: 'USER_INPUT', created_at: iso(50), content: 'Turn 2 fresh request' },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(51),
+          tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }],
+        },
+      ],
+      'running',
+      'Reading ui/app.js'
+    );
+    eq(multiTurnRes.needs_user, false, 'prior turn ask_question must NOT leak across a new USER_INPUT boundary');
+
+    const longReasonRaw = `Approve production rollout ${String.fromCharCode(8212)} extra detailed confirmation prompt exceeding sixty four characters limit`;
+    const waitStatusRes = core.detectAgentNeedsUser([], 'WAITING_FOR_USER', longReasonRaw);
+    eq(waitStatusRes.needs_user, true, 'explicit WAITING_FOR_USER status with empty steps must flag needs_user');
+    ok(
+      waitStatusRes.needs_user_reason.length > 0 && waitStatusRes.needs_user_reason.length <= 64,
+      `needs_user_reason must be 1..64 chars, got len=${waitStatusRes.needs_user_reason.length}`
+    );
+    eq(/[\u2013\u2014]/.test(waitStatusRes.needs_user_reason), false, 'detectAgentNeedsUser must strip em/en dashes from reason');
   });
 
   it('(b) verifies buildFocusIslandPayload needs_user #1 ranking and createBackgroundNotifier unfocused transition lifecycle in VM', () => {
@@ -5649,22 +5712,21 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
     eq(pNormal.agentId, 'w2_latest');
     eq(Boolean(pNormal.needsUser ?? pNormal.needs_user ?? pNormal.isNeedsYou), false);
 
-    // 2. VM behavioral test: createBackgroundNotifier(opts)
+    // 2. VM behavioral test: silent createBackgroundNotifier(opts) (unfocused document.title badges, 0 audio, 0 permission prompts)
     const notifierFn = extractAppFunction(appJs, 'createBackgroundNotifier');
     ok(notifierFn, 'ui/app.js must define pure factory function createBackgroundNotifier(opts)');
     const notifierParts = [];
-    for (const helperName of ['stripLongDashes', 'shortName', 'playGentleWebAudioChime', 'playSoftChime', 'playNotifyChime', 'playNotificationChime']) {
+    for (const helperName of ['stripLongDashes', 'shortName', 'isAgentNeedsUser']) {
       const h = extractAppFunction(appJs, helperName);
       if (h) notifierParts.push(h);
     }
     notifierParts.push(notifierFn, 'this.createBackgroundNotifier = createBackgroundNotifier;');
 
-    function spawnNotifierHarness({ permission = 'granted', unfocused = true, enabled = true } = {}) {
+    function spawnNotifierHarness({ permission = 'granted', unfocused = true, noNotificationApi = false } = {}) {
       let isUnfocusedVal = unfocused;
-      let isEnabledVal = enabled;
-      let callbackChimeCount = 0;
-      let audioCtxCount = 0;
+      let audioCtxCreations = 0;
       let permRequestCalls = 0;
+      let focusWinCalls = 0;
       const notifications = [];
       const winListeners = new Map();
       const docListeners = new Map();
@@ -5686,8 +5748,9 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         return Promise.resolve(MockNotification.permission);
       };
 
-      class MockAudioContext {
+      class SpyAudioContext {
         constructor() {
+          audioCtxCreations++;
           this.currentTime = 0;
           this.state = 'running';
           this.destination = {};
@@ -5696,7 +5759,7 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
           return Promise.resolve();
         }
         createOscillator() {
-          audioCtxCount++;
+          audioCtxCreations++;
           return {
             type: 'sine',
             frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
@@ -5713,6 +5776,7 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         }
       }
 
+      const notifCtor = noNotificationApi ? undefined : MockNotification;
       const mockDoc = {
         title: 'FoxSwarm',
         get hidden() {
@@ -5725,11 +5789,13 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         removeEventListener() {},
       };
       const mockWin = {
-        Notification: MockNotification,
-        AudioContext: MockAudioContext,
-        webkitAudioContext: MockAudioContext,
+        Notification: notifCtor,
+        AudioContext: SpyAudioContext,
+        webkitAudioContext: SpyAudioContext,
         document: mockDoc,
-        focus() {},
+        focus() {
+          focusWinCalls++;
+        },
         addEventListener(type, fn) {
           (winListeners.get(type) || winListeners.set(type, []).get(type)).push(fn);
         },
@@ -5740,27 +5806,21 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         window: mockWin,
         globalThis: mockWin,
         document: mockDoc,
-        Notification: MockNotification,
-        AudioContext: MockAudioContext,
+        Notification: notifCtor,
+        AudioContext: SpyAudioContext,
+        webkitAudioContext: SpyAudioContext,
         console,
         setTimeout,
         clearTimeout,
       };
-      runInNewContext(notifierParts.join('\n'), sb, { filename: 'ui/app.js#v34-notifier' });
+      runInNewContext(notifierParts.join('\n'), sb, { filename: 'ui/app.js#v35-silent-notifier' });
 
-      const chimeSpy = () => {
-        callbackChimeCount++;
-      };
       const inst = sb.createBackgroundNotifier({
         isUnfocused: () => isUnfocusedVal,
-        isEnabled: () => isEnabledVal,
         document: mockDoc,
         doc: mockDoc,
-        Notification: MockNotification,
-        NotificationCtor: MockNotification,
-        playChime: chimeSpy,
-        onChime: chimeSpy,
-        chime: chimeSpy,
+        Notification: notifCtor,
+        NotificationCtor: notifCtor,
         baseTitle: 'FoxSwarm',
         getBaseTitle: () => 'FoxSwarm',
         cooldownMs: 0,
@@ -5791,9 +5851,6 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         setUnfocused: (v) => {
           isUnfocusedVal = Boolean(v);
         },
-        setEnabled: (v) => {
-          isEnabledVal = Boolean(v);
-        },
         setPermission: (p) => {
           MockNotification.permission = p;
         },
@@ -5803,17 +5860,20 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         get notifications() {
           return notifications;
         },
-        get chimeTotal() {
-          return callbackChimeCount + audioCtxCount;
+        get audioCtxCreations() {
+          return audioCtxCreations;
         },
         get permRequestCalls() {
           return permRequestCalls;
+        },
+        get focusWinCalls() {
+          return focusWinCalls;
         },
       };
     }
 
     // 2a. Suppresses initial boot hydration (even if unfocused + already needs_user or already done)
-    const bootNeeds = spawnNotifierHarness({ permission: 'granted', unfocused: true, enabled: true });
+    const bootNeeds = spawnNotifierHarness({ permission: 'granted', unfocused: true });
     bootNeeds.feed({
       run_id: 'r_boot_need',
       etag: 'e0',
@@ -5823,11 +5883,11 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
       agents: [{ id: 'a_boot', role: 'W1 · Boot', conversation_id: 'c_boot', status: 'running', needs_user: true, needs_user_reason: 'Awaiting approval' }],
     });
     eq(bootNeeds.notifications.length, 0, 'initial hydration snapshot must NEVER dispatch Notification');
-    eq(bootNeeds.chimeTotal, 0, 'initial hydration snapshot must NEVER trigger chime');
+    eq(bootNeeds.audioCtxCreations, 0, 'silent notifier must NEVER instantiate AudioContext');
     eq(bootNeeds.title, 'FoxSwarm', 'initial hydration snapshot must NEVER modify document.title');
     eq(bootNeeds.permRequestCalls, 0, 'notifier must NEVER request Notification permission on boot');
 
-    const bootDone = spawnNotifierHarness({ permission: 'granted', unfocused: true, enabled: true });
+    const bootDone = spawnNotifierHarness({ permission: 'granted', unfocused: true });
     bootDone.feed({
       run_id: 'r_boot_done',
       etag: 'e0',
@@ -5838,11 +5898,11 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
       agents: [{ id: 'a_done', role: 'W1 · Done', status: 'done', needs_user: false, needs_user_reason: '' }],
     });
     eq(bootDone.notifications.length, 0, 'booting into an already-done run must suppress notifications');
-    eq(bootDone.chimeTotal, 0);
+    eq(bootDone.audioCtxCreations, 0);
     eq(bootDone.title, 'FoxSwarm');
 
-    // 2b. Fires on real transition to new needs_user while unfocused, deduplicates repeat polls, restores title on focus
-    const needH = spawnNotifierHarness({ permission: 'granted', unfocused: true, enabled: true });
+    // 2b. Fires silent document.title transition on new needs_user while unfocused, deduplicates repeat polls, restores title on focus
+    const needH = spawnNotifierHarness({ permission: 'granted', unfocused: true });
     needH.feed({
       run_id: 'r_need',
       etag: 'e1',
@@ -5852,6 +5912,7 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
       agents: [{ id: 'w1', role: 'W1 · Builder', conversation_id: 'c1', status: 'running', needs_user: false, needs_user_reason: '' }],
     });
     eq(needH.notifications.length, 0);
+    eq(needH.title, 'FoxSwarm');
 
     const blockedSnap1 = {
       run_id: 'r_need',
@@ -5865,22 +5926,25 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
       ],
     };
     needH.feed(blockedSnap1);
-    eq(needH.notifications.length, 1, 'new needs_user agent while unfocused must dispatch 1 Web Notification');
-    ok(needH.chimeTotal >= 1, 'new needs_user agent while unfocused must trigger soft audio chime');
-    neq(needH.title, 'FoxSwarm', 'unfocused needs_user alert must add document.title badge');
-    const chimeAfterFirst = needH.chimeTotal;
+    ok(needH.notifications.length <= 1, 'optional passive Notification must fire at most once for a single needs_user transition');
+    eq(needH.audioCtxCreations, 0, 'unfocused needs_user transition must stay 100% silent (0 AudioContext)');
+    eq(needH.permRequestCalls, 0, 'notifier must NEVER call Notification.requestPermission()');
+    neq(needH.title, 'FoxSwarm', 'unfocused needs_user alert must update document.title badge');
+    ok(/needs\s*you/i.test(needH.title), `unfocused needs_user title badge must mention Needs you, got "${needH.title}"`);
+    eq(/[\u2013\u2014]/.test(needH.title), false, 'document.title badge must have 0 em/en dashes');
+    const notifAfterFirst = needH.notifications.length;
 
     // Repeat polls for the same needs_user agent must deduplicate
     needH.feed({ ...blockedSnap1, etag: 'e3' });
     needH.feed({ ...blockedSnap1, etag: 'e4' });
-    eq(needH.notifications.length, 1, 'repeat polls for same needs_user agent must deduplicate');
-    eq(needH.chimeTotal, chimeAfterFirst, 'repeat polls must not replay audio chime');
+    eq(needH.notifications.length, notifAfterFirst, 'repeat polls for same needs_user agent must deduplicate');
+    eq(needH.audioCtxCreations, 0, 'repeat polls must stay 100% silent');
 
-    // Focus restores clean original document.title
+    // Focus restores clean original document.title immediately
     needH.triggerFocus();
-    eq(needH.title, 'FoxSwarm', 'focusing window must restore clean document.title');
+    eq(needH.title, 'FoxSwarm', 'focusing window must restore clean document.title immediately');
 
-    // New needs_user while FOCUSED must stay silent
+    // New needs_user while FOCUSED must stay completely silent
     needH.feed({
       run_id: 'r_need',
       etag: 'e5',
@@ -5892,11 +5956,11 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         { id: 'w3_focused', role: 'W3 · Focused', conversation_id: 'c3', status: 'running', needs_user: true, needs_user_reason: 'Confirm port' },
       ],
     });
-    eq(needH.notifications.length, 1, 'transitions while focused must NEVER fire background notifications');
-    eq(needH.chimeTotal, chimeAfterFirst, 'transitions while focused must NEVER replay chime');
+    eq(needH.notifications.length, notifAfterFirst, 'transitions while focused must NEVER fire background notifications');
+    eq(needH.audioCtxCreations, 0, 'transitions while focused must stay silent');
     eq(needH.title, 'FoxSwarm', 'transitions while focused must NEVER badge document.title');
 
-    // Unfocus again + another brand-new needs_user agent fires cleanly
+    // Unfocus again + another brand-new needs_user agent updates title silently
     needH.setUnfocused(true);
     needH.feed({
       run_id: 'r_need',
@@ -5910,13 +5974,18 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         { id: 'w4_new', role: 'W4 · Reviewer', conversation_id: 'c4', status: 'running', needs_user: true, needs_user_reason: 'Approve diff' },
       ],
     });
-    eq(needH.notifications.length, 2, 'distinct new needs_user agent while unfocused must fire');
-    ok(needH.chimeTotal > chimeAfterFirst);
+    eq(needH.notifications.length, notifAfterFirst === 1 ? 2 : 0, 'distinct new needs_user agent while unfocused must stay consistent with passive Notification mode');
+    eq(needH.audioCtxCreations, 0, 'distinct new needs_user alert must stay 100% silent');
     neq(needH.title, 'FoxSwarm');
+    ok(/needs\s*you/i.test(needH.title), `re-unfocused needs_user title badge must mention Needs you, got "${needH.title}"`);
+    if (needH.notifications.length > 0 && typeof needH.notifications.at(-1).instance.onclick === 'function') {
+      needH.notifications.at(-1).instance.onclick();
+      eq(needH.title, 'FoxSwarm', 'clicking passive Notification must clear document.title immediately');
+    }
 
-    // 2c. running -> done and running -> approved while unfocused fire once, deduplicate, and clear title on focus
+    // 2c. running -> done and running -> approved while unfocused set silent [Done] title badge once, deduplicate, and clear on focus
     for (const endStatus of ['done', 'approved']) {
-      const doneH = spawnNotifierHarness({ permission: 'granted', unfocused: true, enabled: true });
+      const doneH = spawnNotifierHarness({ permission: 'granted', unfocused: true });
       doneH.feed({
         run_id: `r_${endStatus}`,
         etag: 'e1',
@@ -5935,10 +6004,12 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         goal_card: { title: `Run ${endStatus}` },
         agents: [{ id: 'w1', role: 'W1 · Builder', status: 'done', needs_user: false, needs_user_reason: '' }],
       });
-      eq(doneH.notifications.length, 1, `running -> ${endStatus} while unfocused must fire 1 notification`);
-      ok(doneH.chimeTotal >= 1, `running -> ${endStatus} while unfocused must trigger chime`);
+      ok(doneH.notifications.length <= 1, `running -> ${endStatus} while unfocused must fire at most 1 passive Notification`);
+      eq(doneH.audioCtxCreations, 0, `running -> ${endStatus} while unfocused must stay 100% silent`);
+      eq(doneH.permRequestCalls, 0);
       neq(doneH.title, 'FoxSwarm', `running -> ${endStatus} while unfocused must badge document.title`);
-      const doneChime = doneH.chimeTotal;
+      ok(/done|approved/i.test(doneH.title), `running -> ${endStatus} title badge must indicate Done, got "${doneH.title}"`);
+      const doneNotifCount = doneH.notifications.length;
 
       // Repeat poll deduplicates
       doneH.feed({
@@ -5951,70 +6022,113 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
         goal_card: { title: `Run ${endStatus}` },
         agents: [{ id: 'w1', role: 'W1 · Builder', status: 'done', needs_user: false, needs_user_reason: '' }],
       });
-      eq(doneH.notifications.length, 1, `repeat ${endStatus} poll must deduplicate`);
-      eq(doneH.chimeTotal, doneChime);
+      eq(doneH.notifications.length, doneNotifCount, `repeat ${endStatus} poll must deduplicate`);
       doneH.triggerFocus();
-      eq(doneH.title, 'FoxSwarm');
+      eq(doneH.title, 'FoxSwarm', 'focus must restore clean document.title after completion');
+
+      // Re-unfocusing and receiving another poll for the already-finished run must NOT re-badge
+      doneH.setUnfocused(true);
+      doneH.feed({
+        run_id: `r_${endStatus}`,
+        etag: 'e4',
+        status: endStatus,
+        best_min_score: 96,
+        current_run_jury_done: true,
+        needs_user_count: 0,
+        goal_card: { title: `Run ${endStatus}` },
+        agents: [{ id: 'w1', role: 'W1 · Builder', status: 'done', needs_user: false, needs_user_reason: '' }],
+      });
+      eq(doneH.title, 'FoxSwarm', `repeat ${endStatus} poll after focus must NOT re-badge document.title`);
+      eq(doneH.notifications.length, doneNotifCount);
+      eq(doneH.audioCtxCreations, 0);
     }
 
-    // 2d. Respects disabled mute (isEnabled() === false -> 0 notifications, 0 chimes, 0 title badge)
-    const muteH = spawnNotifierHarness({ permission: 'granted', unfocused: true, enabled: false });
-    muteH.feed({
-      run_id: 'r_mute',
+    // 2d. Cancelled transition and clean run_id switch stay completely silent (zero fake Done/Needs-you badge)
+    const cancelH = spawnNotifierHarness({ permission: 'granted', unfocused: true });
+    cancelH.feed({
+      run_id: 'r_cancel',
       etag: 'e1',
       status: 'running',
       needs_user_count: 0,
       agents: [{ id: 'w1', role: 'W1', status: 'running', needs_user: false, needs_user_reason: '' }],
     });
-    muteH.feed({
-      run_id: 'r_mute',
+    cancelH.feed({
+      run_id: 'r_cancel',
       etag: 'e2',
-      status: 'running',
-      needs_user_count: 1,
-      agents: [
-        { id: 'w1', role: 'W1', status: 'running', needs_user: false, needs_user_reason: '' },
-        { id: 'w2_m', role: 'W2', status: 'running', needs_user: true, needs_user_reason: 'Needs approval' },
-      ],
-    });
-    muteH.feed({
-      run_id: 'r_mute',
-      etag: 'e3',
-      status: 'done',
+      status: 'cancelled',
       needs_user_count: 0,
-      agents: [{ id: 'w1', role: 'W1', status: 'done', needs_user: false, needs_user_reason: '' }],
+      agents: [{ id: 'w1', role: 'W1', status: 'cancelled', needs_user: false, needs_user_reason: '' }],
     });
-    eq(muteH.notifications.length, 0, 'disabled mute must suppress Web Notification');
-    eq(muteH.chimeTotal, 0, 'disabled mute must suppress chime');
-    eq(muteH.title, 'FoxSwarm', 'disabled mute must suppress document.title badge');
+    eq(cancelH.title, 'FoxSwarm', 'running -> cancelled must NOT badge document.title');
+    eq(cancelH.notifications.length, 0, 'running -> cancelled must NOT fire passive Notification');
+    eq(cancelH.audioCtxCreations, 0);
 
-    // 2e. Permission gating: default/denied suppresses Web Notification without calling requestPermission(), while still updating title & chime
-    const permH = spawnNotifierHarness({ permission: 'default', unfocused: true, enabled: true });
-    permH.feed({
-      run_id: 'r_perm',
+    // Switching to another already-completed run while unfocused re-hydrates silently
+    cancelH.feed({
+      run_id: 'r_other_done',
       etag: 'e1',
-      status: 'running',
+      status: 'done',
+      best_min_score: 95,
       needs_user_count: 0,
-      agents: [{ id: 'w1', role: 'W1', status: 'running', needs_user: false, needs_user_reason: '' }],
+      agents: [{ id: 'w2', role: 'W2', status: 'done', needs_user: false, needs_user_reason: '' }],
     });
-    permH.feed({
-      run_id: 'r_perm',
-      etag: 'e2',
-      status: 'running',
-      needs_user_count: 1,
-      agents: [{ id: 'w2_p', role: 'W2', status: 'running', needs_user: true, needs_user_reason: 'Approve step' }],
-    });
-    eq(permH.notifications.length, 0, 'Web Notification must NOT fire when Notification.permission !== granted');
-    eq(permH.permRequestCalls, 0, 'notifier must NEVER auto-call Notification.requestPermission()');
-    neq(permH.title, 'FoxSwarm', 'document.title badge must still update when permission is default');
-    ok(permH.chimeTotal >= 1, 'chime callback must still run when permission is default');
+    eq(cancelH.title, 'FoxSwarm', 'switching to a different run_id must re-hydrate silently');
+    eq(cancelH.notifications.length, 0);
+    eq(cancelH.audioCtxCreations, 0);
+
+    // 2e. Permission gating: default, denied, and absent Notification API never prompt or throw, yet still update silent document.title
+    for (const cfg of [
+      { label: 'permission=default', permission: 'default', noNotificationApi: false },
+      { label: 'permission=denied', permission: 'denied', noNotificationApi: false },
+      { label: 'missing Notification API', permission: 'denied', noNotificationApi: true },
+    ]) {
+      const permH = spawnNotifierHarness({ permission: cfg.permission, unfocused: true, noNotificationApi: cfg.noNotificationApi });
+      permH.feed({
+        run_id: 'r_perm',
+        etag: 'e1',
+        status: 'running',
+        needs_user_count: 0,
+        agents: [{ id: 'w1', role: 'W1', status: 'running', needs_user: false, needs_user_reason: '' }],
+      });
+      permH.feed({
+        run_id: 'r_perm',
+        etag: 'e2',
+        status: 'running',
+        needs_user_count: 1,
+        agents: [{ id: 'w2_p', role: 'W2', status: 'running', needs_user: true, needs_user_reason: 'Approve step' }],
+      });
+      eq(permH.notifications.length, 0, `${cfg.label}: Web Notification must NOT fire unless permission === granted`);
+      eq(permH.permRequestCalls, 0, `${cfg.label}: notifier must NEVER call Notification.requestPermission()`);
+      eq(permH.audioCtxCreations, 0, `${cfg.label}: notifier must NEVER instantiate AudioContext`);
+      ok(permH.title !== 'FoxSwarm' && /needs\s*you/i.test(permH.title), `${cfg.label}: silent document.title badge must still update`);
+      permH.triggerFocus();
+      eq(permH.title, 'FoxSwarm', `${cfg.label}: focus must restore clean document.title`);
+
+      permH.setUnfocused(true);
+      permH.feed({
+        run_id: 'r_perm',
+        etag: 'e3',
+        status: 'done',
+        needs_user_count: 0,
+        agents: [{ id: 'w2_p', role: 'W2', status: 'done', needs_user: false, needs_user_reason: '' }],
+      });
+      eq(permH.notifications.length, 0, `${cfg.label}: completion must NOT dispatch Notification`);
+      eq(permH.audioCtxCreations, 0);
+      ok(permH.title !== 'FoxSwarm' && /done/i.test(permH.title), `${cfg.label}: silent [Done] title badge must update`);
+      permH.triggerFocus();
+      eq(permH.title, 'FoxSwarm');
+    }
   });
 
-  it('(c) enforces zero search inputs, #notifyToggleBtn, .is-needs-you, .row-needs-badge, enlarged #panel-overview mascots, bundle budget, 0 BOM, 0 long dashes & portable sidecarName', () => {
-    const [sh, css, appJs, backendMjs, bun, self] = [
+  it('(c) enforces zero search inputs, complete bell/sound removal, clean header pill, .is-needs-you, .row-needs-badge, enlarged #panel-overview mascots, bundle budget, 0 BOM, 0 long dashes & portable paths', () => {
+    const [sh, css, appJs, graphJs, bridgeMjs, backendMjs, mcpMjs, bun, self] = [
       ['ui', 'shell.html'],
       ['ui', 'styles.css'],
       ['ui', 'app.js'],
+      ['ui', 'graph.js'],
+      ['ui', 'bridge_entry.mjs'],
       ['shared', 'backend_core.mjs'],
+      ['mcp', 'foxswarm_app_server.mjs'],
       ['ui', 'foxswarm.html'],
       ['tests', 'backend_core.test.mjs'],
     ].map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
@@ -6033,28 +6147,47 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
     }
     eq(/<input\b[^>]*type\s*=\s*["']text["']/i.test(sh), false, 'ui/shell.html must not add any text search input');
 
-    // 2. Monochrome header bell toggle #notifyToggleBtn beside #liveStatus (.live-pill) in .header-right + persistence + export
-    const hdrRightBody = extractDivByClass(sh, 'header-right') || extractDivByClass(sh, 'hdr-right');
-    ok(hdrRightBody !== null, 'ui/shell.html must define .header-right container');
-    ok(
-      hdrRightBody.includes('id="notifyToggleBtn"') &&
-        (hdrRightBody.includes('id="liveStatus"') || hdrRightBody.includes('id="livePill"')) &&
-        hdrRightBody.includes('live-pill'),
-      '.header-right must place #notifyToggleBtn beside #liveStatus (.live-pill)'
-    );
-    const bellBtnMatch = sh.match(/<button\b([^>]*\bid="notifyToggleBtn"[^>]*)>([\s\S]*?)<\/button>/i);
-    ok(bellBtnMatch, 'ui/shell.html must render <button id="notifyToggleBtn">');
-    ok(/type="button"/i.test(bellBtnMatch[1]), '#notifyToggleBtn must have type="button"');
-    ok(/class="[^"]*\bnotify-btn\b[^"]*"/i.test(bellBtnMatch[1]), '#notifyToggleBtn must have class notify-btn');
-    ok(/aria-pressed="true"/i.test(bellBtnMatch[1]), '#notifyToggleBtn must default to aria-pressed="true"');
-    ok(/\btitle="[^"]+"/i.test(bellBtnMatch[1]) && /\baria-label="[^"]+"/i.test(bellBtnMatch[1]), '#notifyToggleBtn must have title and aria-label');
-    ok(/<svg\b/i.test(bellBtnMatch[2]), '#notifyToggleBtn must contain an SVG bell icon');
-    ok(bun.includes('id="notifyToggleBtn"') && bun.includes('notify-btn'), 'compiled bundle must include #notifyToggleBtn');
+    // 2. Bell & Sound Complete Removal Contract across UI sources and compiled bundle + uncluttered header right pill
+    const forbiddenBellSoundTokens = [
+      'notifyToggleBtn',
+      'notify-btn',
+      'playSoftNotificationChime',
+      'playGentleWebAudioChime',
+      'AudioContext',
+      'webkitAudioContext',
+      'createOscillator',
+      'notifyEnabled',
+      'requestPermission',
+    ];
+    for (const [label, txt] of [
+      ['ui/shell.html', sh],
+      ['ui/styles.css', css],
+      ['ui/app.js', appJs],
+      ['ui/foxswarm.html', bun],
+    ]) {
+      for (const tok of forbiddenBellSoundTokens) {
+        eq(txt.includes(tok), false, `${label} must have ZERO occurrences of removed bell/sound token "${tok}"`);
+      }
+    }
 
-    ok(css.includes('.notify-btn') && css.includes('aria-pressed="false"'), 'styles.css must style .notify-btn and muted aria-pressed="false" state');
-    ok(/\.notify-btn[^{]*:focus-visible/.test(css), 'styles.css must define :focus-visible on .notify-btn');
-    for (const tok of ['notifyToggleBtn', 'notifyEnabled', 'foxswarm_ui_prefs_v1', 'createBackgroundNotifier', 'FoxSwarmUi', 'requestPermission']) {
-      ok(appJs.includes(tok) && bun.includes(tok), `app.js & bundle must include ${tok}`);
+    for (const [label, htmlDoc] of [
+      ['ui/shell.html', sh],
+      ['ui/foxswarm.html', bun],
+    ]) {
+      const hdrRightBody = extractDivByClass(htmlDoc, 'hdr-right') || extractDivByClass(htmlDoc, 'header-right');
+      ok(hdrRightBody !== null, `${label} must define .hdr-right / .header-right container`);
+      ok(
+        (hdrRightBody.includes('id="livePill"') || hdrRightBody.includes('id="liveStatus"')) &&
+          hdrRightBody.includes('live-pill'),
+        `${label} header right container must contain the Live status pill`
+      );
+      eq(/<button\b/i.test(hdrRightBody), false, `${label} header right container must contain ONLY the Live status pill (zero buttons)`);
+      eq(/<svg\b/i.test(hdrRightBody), false, `${label} header right container must contain ZERO bell/audio SVG icons`);
+    }
+
+    // Silent createBackgroundNotifier must remain exported on window.FoxSwarmUi
+    for (const tok of ['createBackgroundNotifier', 'FoxSwarmUi']) {
+      ok(appJs.includes(tok) && bun.includes(tok), `app.js & bundle must export ${tok}`);
     }
 
     // 3. Needs-you Dynamic Island & row badges (.is-needs-you, .row-needs-badge) + backend schema tokens
@@ -6182,16 +6315,253 @@ describe('FoxSwarm v34: Needs-you priority, background notifications & larger Ov
     }
 
     const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
     for (const [label, txt] of [
       ['ui/shell.html', sh],
       ['ui/styles.css', css],
       ['ui/app.js', appJs],
+      ['ui/graph.js', graphJs],
+      ['ui/bridge_entry.mjs', bridgeMjs],
       ['shared/backend_core.mjs', backendMjs],
       [`sidecars/${sidecarName}/main.mjs`, sidecarSrc],
+      ['mcp/foxswarm_app_server.mjs', mcpMjs],
       ['ui/foxswarm.html', bun],
-      ['tests/backend_core.test.mjs', self],
     ]) {
       eq(/[\u2013\u2014]/.test(txt), false, `${label} must contain 0 em-dashes or en-dashes`);
+      eq(personalPathRe.test(txt), false, `${label} must contain 0 hardcoded personal paths`);
     }
+    eq(/[\u2013\u2014]/.test(self), false, 'tests/backend_core.test.mjs must contain 0 em-dashes or en-dashes');
+  });
+});
+
+// FoxSwarm v36: Recovered by Integrator, incremental transcript reader & Sidecar SSE
+describe('FoxSwarm v36: Recovered by Integrator, incremental transcript reader & Sidecar SSE', () => {
+  const eq = assert.strictEqual, neq = assert.notStrictEqual, deq = assert.deepStrictEqual, ok = assert.ok;
+  const t0 = Date.now() - 90000, iso = (s) => new Date(t0 + s * 1000).toISOString();
+  const ev = (s, type, data) => ({ ts: iso(s), type, data });
+  const ag = (agent_key, stage_id, role, extra = {}) => ({ agent_key, stage_id, role, ...extra });
+  const writeRun = (id, evs) => {
+    const dir = join(fakeRunsDir, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+  const taskFor = (tasks, key, sub) =>
+    (tasks || []).find((t) => t.agent_id === key || t.id === key || String(t.id || '').includes(key) || String(t.title || '').includes(sub));
+
+  const openSse = (port, path, ms = 5000) =>
+    new Promise((resolve, reject) => {
+      let done = false, closing = false, buf = '', onFrame = null;
+      const events = [];
+      const ct = setTimeout(() => { if (!done) { done = true; try { req.destroy(); } catch {} reject(new Error(`SSE timeout ${path}`)); } }, ms);
+      ct.unref?.();
+      const req = httpGet({ hostname: '127.0.0.1', port, path, agent: false, headers: { Accept: 'text/event-stream' } }, (res) => {
+        clearTimeout(ct); res.setEncoding('utf8'); res.on('error', () => {});
+        res.on('data', (c) => {
+          buf += c;
+          const parts = buf.split(/\r?\n\r?\n/);
+          buf = parts.pop() || '';
+          for (const blk of parts) {
+            let event = 'message', data = '';
+            for (const ln of blk.split(/\r?\n/)) {
+              if (ln.startsWith('event:')) event = ln.slice(6).trim();
+              else if (ln.startsWith('data:')) data += (data ? '\n' : '') + ln.slice(5).trimStart();
+            }
+            if (data || event !== 'message') { const it = { event, data }; events.push(it); onFrame?.(it); }
+          }
+        });
+        done = true;
+        resolve({
+          statusCode: res.statusCode, headers: res.headers, events,
+          waitFor(name, after = 0, waitMs = 5000) {
+            const hit = events.filter((e) => e.event === name);
+            if (hit.length > after) return Promise.resolve(hit[after]);
+            return new Promise((r, j) => {
+              const t = setTimeout(() => { onFrame = null; j(new Error(`SSE timeout "${name}"`)); }, waitMs);
+              t.unref?.();
+              onFrame = (it) => { if (it.event === name && events.filter((x) => x.event === name).length > after) { clearTimeout(t); onFrame = null; r(it); } };
+            });
+          },
+          async close() {
+            closing = true; onFrame = null;
+            try { res.destroy(); req.destroy(); } catch {}
+            await Promise.race([once(res, 'close').catch(() => {}), new Promise((r) => setTimeout(r, 120).unref?.())]);
+          },
+        });
+      });
+      req.on('error', (err) => { clearTimeout(ct); if (!done && !closing) { done = true; reject(err); } });
+    });
+
+  it('(a) projects stalled wave workers as Recovered by Integrator on Lead Integrator success and preserves real errors on failure/cancel', () => {
+    const K1 = 'stage_2_compete_1', K2 = 'stage_2_compete_2', KS = 'stage_2_synth';
+    const w1 = (x) => ag(K1, 'stage_2_compete', 'W1 · HealthyWorker', x);
+    const w2 = (x) => ag(K2, 'stage_2_compete', 'W2 · StalledWorker', x);
+    const syn = (x) => ag(KS, KS, 'Lead Integrator', x);
+    const wave = (start) => [
+      ev(0, 'run_started', { active_studios: ['code_strategy', 'apps_web_ui'], target_score: 93, ...start }),
+      ev(2, 'agent_started', w1()), ev(2, 'agent_started', w2()),
+      ev(18, 'agent_finished', w1({ ok: true, duration_s: 16 })),
+      ev(20, 'agent_stalled', w2({ kind: 'stall', recovery_attempt: 0 })),
+      ev(21, 'agent_finished', w2({ ok: false, stalled: true, duration_s: 0, error: 'Stalled with no progress' })),
+    ];
+    const chk = (snap, k, sub, st, rec) => { const t = taskFor(snap.tasks, k, sub); ok(t, k); deq([t.status, Boolean(t.recovered_by_integrator)], [st, rec]); return t; };
+
+    const pConv = 'f3600001-1111-4222-8333-444455550001', okRun = '20261218_001000_v36_recovered_ok';
+    const baseOk = [...wave({ parent_conversation_id: pConv, raw_task: 'v36 recovery' }), ev(24, 'agent_started', syn())];
+    writeRun(okRun, baseOk);
+    const s0 = core.getRunSnapshot(okRun);
+    chk(s0, K2, 'StalledWorker', 'error', false);
+
+    const midOk = [...baseOk, ev(45, 'agent_finished', syn({ ok: true, duration_s: 21 })), ev(46, 'agent_started', ag('stage_3_r1_judge', 'stage_3_r1_judge', 'R1 · Tech'))];
+    writeRun(okRun, midOk);
+    const s1 = core.getRunSnapshot(okRun);
+    neq(s1.etag, s0.etag);
+    eq(chk(s1, K2, 'StalledWorker', 'done', true).detail, 'Recovered by Integrator');
+    chk(s1, K1, 'HealthyWorker', 'done', false); chk(s1, KS, 'Lead Integrator', 'done', false);
+
+    writeRun(okRun, [...midOk, ev(60, 'round_judged', { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Tech', score: 96, blocking_issues: [] }] }), ev(62, 'run_finished', { best_min_score: 96 })]);
+    for (const rid of [okRun, `chat_${pConv}`]) {
+      const s = core.getRunSnapshot(rid);
+      eq(chk(s, K2, 'StalledWorker', 'done', true).detail, 'Recovered by Integrator');
+      chk(s, K1, 'HealthyWorker', 'done', false);
+    }
+
+    const failRun = '20261218_001100_v36_integrator_failed';
+    const failBase = [...wave({ raw_task: 'Failed synth' }), ev(24, 'agent_started', syn()), ev(34, 'agent_finished', syn({ ok: false, duration_s: 10, error: 'Integration failed' }))];
+    for (const evs of [failBase, [...failBase, ev(36, 'run_finished', { status: 'failed', ok: false, error: 'Integration failed' })]]) {
+      writeRun(failRun, evs);
+      const sf = core.getRunSnapshot(failRun);
+      neq(chk(sf, K2, 'StalledWorker', 'error', false).detail, 'Recovered by Integrator');
+      chk(sf, KS, 'Lead Integrator', 'error', false);
+    }
+
+    const cancelRun = '20261218_001200_v36_cancelled_error';
+    writeRun(cancelRun, [...wave({ raw_task: 'Cancelled run' }), ev(25, 'run_finished', { status: 'cancelled' })]);
+    const sc = core.getRunSnapshot(cancelRun);
+    eq(sc.status, 'cancelled');
+    neq(chk(sc, K2, 'StalledWorker', 'error', false).detail, 'Recovered by Integrator');
+  });
+
+  it('(b) reads >256KB transcripts incrementally on append (including partial lines) matching full parse and resets cleanly on truncate/replace', () => {
+    const uid = (n) => `f3600002-1111-4222-8333-44445555000${n}`, cid = uid(1);
+    const jl = (step_index, type, s, rest) => JSON.stringify({ step_index, type, created_at: iso(s), ...rest });
+    const txPath = (id) => { const d = join(fakeBrainDir, id, '.system_generated', 'logs'); mkdirSync(d, { recursive: true }); return join(d, 'transcript.jsonl'); };
+    const norm = (s) => ({
+      status: s?.status, goal: [s?.goal_card?.title, s?.goal_card?.subtitle], tasks: s?.tasks, needs: s?.needs_user_count,
+      agents: (s?.agents || []).map(({ conversation_id, updated_at, source_run_id, run_id, duration_s, ...r }) => r),
+      posts: (s?.board_posts || []).map(({ id, author_conversation_id, ...r }) => r),
+    });
+    const parity = (n, text) => {
+      const refId = uid(n);
+      writeFileSync(txPath(refId), text, 'utf8');
+      const snap = core.buildLiveConversationSnapshot(cid), tr = core.readAgentTranscript(cid, 60);
+      deq(norm(snap), norm(core.buildLiveConversationSnapshot(refId)));
+      deq(tr.events, core.readAgentTranscript(refId, 60).events);
+      return { snap, tr };
+    };
+    const makeBig = (title, n, doneTxt = null) => {
+      const lines = [jl(1, 'USER_INPUT', 1, { content: `<USER_REQUEST>/foxswarm ${title}</USER_REQUEST>` })], pad = 'a'.repeat(1750);
+      for (let i = 0; i < n; i++) lines.push(jl(i + 2, 'PLANNER_RESPONSE', 2, { thinking: `Réseau vérifié ${i} ${pad}` }));
+      lines.push(doneTxt ? jl(n + 2, 'PLANNER_RESPONSE', 10, { content: doneTxt }) : jl(n + 2, 'PLANNER_RESPONSE', 10, {
+        tool_calls: [{ name: 'update_focus', args: { focus: '"Init >256KB"' } }, { name: 'update_steps', args: { steps: JSON.stringify([{ title: 'Head', status: 'done' }, { title: 'Delta', status: 'in_progress' }]) } }],
+      }));
+      return `${lines.join('\n')}\n`;
+    };
+
+    const file = txPath(cid), base = makeBig('Incremental reader', 175);
+    ok(Buffer.byteLength(base, 'utf8') > 262144);
+    writeFileSync(file, base, 'utf8');
+    const s0 = core.buildLiveConversationSnapshot(cid);
+    deq([s0.status, s0.goal_card.title.includes('Incremental reader'), core.readAgentTranscript(cid, 60).exists], ['running', true, true]);
+
+    const d1 = `${jl(180, 'PLANNER_RESPONSE', 25, { tool_calls: [{ name: 'update_focus', args: { focus: '"Phase 2 delta"' } }, { name: 'update_steps', args: { steps: JSON.stringify([{ title: 'Head', status: 'done' }, { title: 'Delta', status: 'done' }]) } }] })}\n${jl(181, 'GENERIC', 26, { content: 'Ok.' })}\n`;
+    appendFileSync(file, d1, 'utf8');
+    const r1 = parity(2, base + d1);
+    neq(r1.snap.etag, s0.etag); eq(r1.snap.goal_card.subtitle, 'Phase 2 delta');
+
+    const fin = `${jl(182, 'PLANNER_RESPONSE', 35, { content: 'Partial line stitched.' })}\n`, cut = fin.indexOf('stitched');
+    appendFileSync(file, fin.slice(0, cut), 'utf8');
+    deq([core.buildLiveConversationSnapshot(cid).status, core.readAgentTranscript(cid, 60).exists], ['running', true]);
+    appendFileSync(file, fin.slice(cut), 'utf8');
+    const r2 = parity(3, base + d1 + fin);
+    eq(r2.snap.status, 'paused'); ok(r2.tr.events.some((e) => String(e.text || '').includes('Partial line stitched.')));
+
+    const small = `${jl(1, 'USER_INPUT', 50, { content: '<USER_REQUEST>/foxswarm Truncated</USER_REQUEST>' })}\n${jl(2, 'PLANNER_RESPONSE', 52, { content: 'Reset ok.' })}\n`;
+    writeFileSync(file, small, 'utf8'); ok(statSync(file).size < 2048);
+    const r3 = parity(4, small);
+    ok(r3.snap.goal_card.title.includes('Truncated') && !r3.tr.events.some((e) => String(e.text || '').includes('Partial line')));
+
+    const alpha = makeBig('Head Alpha', 175, 'Alpha marker.'), beta = makeBig('Head Beta', 185, 'Beta marker.');
+    ok(Buffer.byteLength(beta, 'utf8') > Buffer.byteLength(alpha, 'utf8') && Buffer.byteLength(alpha, 'utf8') > 262144);
+    writeFileSync(file, alpha, 'utf8');
+    ok(core.buildLiveConversationSnapshot(cid).goal_card.title.includes('Head Alpha'));
+    core.readAgentTranscript(cid, 60);
+    writeFileSync(file, beta, 'utf8');
+    const bump = new Date(Date.now() + 2000);
+    utimesSync(file, bump, bump);
+    const r4 = parity(5, beta);
+    ok(r4.snap.goal_card.title.includes('Head Beta') && !r4.snap.goal_card.title.includes('Alpha'));
+    ok(r4.tr.events.some((e) => String(e.text || '').includes('Beta marker.')) && !r4.tr.events.some((e) => String(e.text || '').includes('Alpha marker.')));
+  });
+
+  it('(c) serves live Sidecar GET /api/stream SSE with update push and clean zero-leak close', async () => {
+    const sseRunId = '20261218_010000_v36_sse_stream_test';
+    const sseDir = writeRun(sseRunId, [ev(0, 'run_started', { raw_task: 'Live SSE', active_studios: ['apps_web_ui'] }), ev(2, 'agent_started', ag('stage_2_compete_1', 'stage_2_compete', 'W1 · SSE'))]);
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], { cwd: pluginRoot, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = '', s1 = null, s2 = null, nudge = null;
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      s1 = await openSse(port, `/api/stream?runId=${encodeURIComponent(sseRunId)}`);
+      eq(s1.statusCode, 200);
+      ok((s1.headers['content-type'] || '').toLowerCase().includes('text/event-stream') && (s1.headers['cache-control'] || '').toLowerCase().includes('no-cache'));
+      await new Promise((r) => setTimeout(r, 180).unref?.());
+      const before = s1.events.filter((e) => e.event === 'update').length;
+      appendFileSync(join(sseDir, 'live_events.jsonl'), `${JSON.stringify(ev(10, 'agent_finished', ag('stage_2_compete_1', 'stage_2_compete', 'W1 · SSE', { ok: true, duration_s: 8 })))}\n`, 'utf8');
+      nudge = setTimeout(() => { try { appendFileSync(join(sseDir, 'live_events.jsonl'), `${JSON.stringify(ev(12, 'run_finished', { best_min_score: 96 }))}\n`, 'utf8'); writeRun('20261218_010001_v36_sse_nudge', [ev(13, 'run_started', { raw_task: 'SSE nudge' })]); } catch {} }, 700);
+      nudge.unref?.();
+      eq((await s1.waitFor('update', before, 5000)).event, 'update');
+      clearTimeout(nudge); nudge = null; await s1.close(); s1 = null;
+      s2 = await openSse(port, '/api/stream');
+      eq(s2.statusCode, 200); ok((s2.headers['content-type'] || '').toLowerCase().includes('text/event-stream'));
+      await s2.close(); s2 = null;
+      eq((await fetch(`http://127.0.0.1:${port}/api/runs`)).status, 200);
+    } finally {
+      if (nudge) clearTimeout(nudge); if (s1) await s1.close(); if (s2) await s2.close(); await stopChild(child);
+    }
+    ok(child.exitCode !== null || child.killed, 'Sidecar exited cleanly');
+  });
+
+  it('(d) enforces v36 CSS/JS/Sidecar/bundle invariants (zero bell/sound/search-bar, .is-recovered, subscribe/EventSource, < 4 MiB, 0 BOM, 0 long dashes)', () => {
+    const files = [['ui', 'shell.html'], ['ui', 'styles.css'], ['ui', 'app.js'], ['ui', 'graph.js'], ['ui', 'bridge_entry.mjs'], ['shared', 'backend_core.mjs'], ['sidecars', sidecarName, 'main.mjs'], ['mcp', 'foxswarm_app_server.mjs'], ['ui', 'foxswarm.html'], ['tests', 'backend_core.test.mjs']];
+    const srcs = files.map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+    const [sh, css, appJs, , bridgeMjs, backendMjs, sidecarSrc, , bun] = srcs;
+    const ban = ['notifyToggleBtn', 'notify-btn', 'playSoftNotificationChime', 'playGentleWebAudioChime', 'AudioContext', 'webkitAudioContext', 'createOscillator', 'notifyEnabled', 'requestPermission', 'memberSearch', 'members-search'];
+    for (const txt of [sh, css, appJs, bun]) { for (const tok of ban) eq(txt.includes(tok), false, tok); eq(/type\s*=\s*["']search["']/i.test(txt), false); }
+    for (const doc of [sh, bun]) {
+      const m = /<div\b[^>]*class="[^"]*\b(?:hdr-right|header-right)\b[^"]*"[^>]*>/i.exec(doc); ok(m);
+      let d = 1, end = -1; const re = /<\/?div\b[^>]*>/gi; re.lastIndex = m.index + m[0].length;
+      for (let tm; (tm = re.exec(doc)); ) { d += tm[0].startsWith('</') ? -1 : tm[0].endsWith('/>') ? 0 : 1; if (d === 0) { end = tm.index; break; } }
+      const h = end > -1 ? doc.slice(m.index + m[0].length, end) : '';
+      ok(end > -1 && !/<button\b/i.test(h) && !/<svg\b/i.test(h));
+    }
+    ok(backendMjs.includes('recovered_by_integrator') && backendMjs.includes('Recovered by Integrator'));
+    ok(backendMjs.includes('openSync') && backendMjs.includes('readSync') && /(?:262144|256\s*\*\s*1024)/.test(backendMjs));
+    for (const tok of ['recovered_by_integrator', 'is-recovered', 'Recovered by Integrator', 'subscribe']) ok(appJs.includes(tok) && bun.includes(tok), tok);
+    ok(/(?:\b8000\b|\b8_000\b)/.test(appJs) && /(?:\b8000\b|\b8_000\b)/.test(bun));
+    ok(/\.task-row\.is-recovered\b/.test(css) && /\.task-row\.is-recovered\b/.test(bun) && !/transition\s*:\s*all\b/i.test(css));
+    ok(sidecarSrc.includes('/api/stream') && sidecarSrc.includes('text/event-stream') && /no-cache/i.test(sidecarSrc));
+    ok(/\bping\b/.test(sidecarSrc) && /\bupdate\b/.test(sidecarSrc) && /\bwatch\s*\(/.test(sidecarSrc) && /\.unref\b/.test(sidecarSrc) && /\.(?:on|once)\(\s*['"]close['"]/.test(sidecarSrc));
+    for (const tok of ['subscribe', 'EventSource', '/api/stream']) ok(bridgeMjs.includes(tok) && bun.includes(tok));
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024);
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23);
+    eq((bun.match(/data:video\/webm/g) || []).length, 0);
+    const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+    files.forEach((rel, i) => {
+      eq(readFileSync(join(pluginRoot, ...rel)).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${rel.join('/')} BOM`);
+      eq(/[\u2013\u2014]/.test(srcs[i]), false, `${rel.join('/')} long dash`);
+      if (i < 9) eq(personalPathRe.test(srcs[i]), false, `${rel.join('/')} personal path`);
+    });
   });
 });

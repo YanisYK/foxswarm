@@ -8,6 +8,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 package-lock.json
+bun.lock
 
 # Keep heavy local production stems and scratch scripts out of Git history
 marketing/audio/

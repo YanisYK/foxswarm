@@ -27,14 +27,16 @@ npm install
 
 FoxSwarm requires:
 
-- **Node.js `>= 20`** (powers the Sidecar Aux Pane and MCP App server, including `node:sqlite` support on Node 22+)
+- **Node.js `>= 22.5`** (required for the Sidecar Aux Pane, built-in `node:sqlite`, and MCP App server)
 - **Python `>= 3.10`** (powers `skills/foxswarm/scripts/foxswarm_workflow.py` and the 0-token preflight probes)
+- **Bun** (optional; required only when rebuilding `ui/foxswarm.html` via `node ui/build_ui.mjs`)
 
 Check your active versions:
 
 ```bash
 node -v
 python --version
+bun --version   # optional, needed only to rebuild ui/foxswarm.html
 ```
 
 If you run the full local test suite, install the two optional Python test packages used by visual and YAML checks:
@@ -56,7 +58,7 @@ node sidecars/foxswarm/main.mjs --standalone --port 4389
 
 Then open `http://127.0.0.1:4389` in your browser. If port `4389` is already in use, pick any free port with `--port <number>`.
 
-- **Rebuild the single-file offline bundle** whenever you modify `ui/shell.html`, `ui/styles.css`, `ui/app.js`, or `ui/graph.js`:
+- **Rebuild the single-file offline bundle** (requires Bun on `PATH`) whenever you modify `ui/shell.html`, `ui/styles.css`, `ui/app.js`, `ui/graph.js`, or `ui/bridge_entry.mjs`:
 
 ```bash
 node ui/build_ui.mjs

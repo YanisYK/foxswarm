@@ -44,13 +44,6 @@
             <span class="live-dot" aria-hidden="true"></span>
             <span id="liveLabel">Idle</span>
           </span>
-          <button type="button" id="notifyToggleBtn" class="notify-btn" aria-pressed="true" title="Background notifications enabled (click to mute)" aria-label="Background notifications enabled (click to mute)">
-            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-              <path class="notify-bell" d="M4.5 6.8a3.5 3.5 0 0 1 7 0c0 2.6.9 3.6 1.5 4.2H3c.6-.6 1.5-1.6 1.5-4.2"/>
-              <path class="notify-bell" d="M6.6 13.1a1.6 1.6 0 0 0 2.8 0"/>
-              <line class="notify-slash" x1="2.3" y1="2.3" x2="13.7" y2="13.7"/>
-            </svg>
-          </button>
         </div>
       </div>
 
@@ -160,7 +153,7 @@
 
         <article id="heroCard" class="card hero-card hidden" role="button" tabindex="0" title="View full Jury verdict" aria-label="View full Jury verdict">
           <div class="hero-row">
-            <div id="heroScoreBox" class="score-badge tnum" aria-label="Jury score pending">
+            <div id="heroScoreBox" class="score-badge tnum" role="img" aria-label="Jury score pending">
               <span id="heroScoreVal" class="score-badge-val">--</span>
               <span class="score-badge-unit">/100</span>
             </div>
@@ -185,14 +178,14 @@
           <div class="player-row">
             <div class="btn-group" role="group" aria-label="Playback">
               <button type="button" id="gStart" class="icon-btn" title="Start" aria-label="Start">
-                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 3.5v9"/><path class="fill" d="M12.5 3.8v8.4a.4.4 0 0 1-.62.33L6.3 8.33a.4.4 0 0 1 0-.66l5.58-4.2a.4.4 0 0 1 .62.33z"/></svg>
               </button>
               <button type="button" id="gPrev" class="icon-btn" title="Previous step" aria-label="Previous step">
-                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
               </button>
               <button type="button" id="gPlay" class="icon-btn play" title="Play / Pause" aria-label="Play / Pause"></button>
               <button type="button" id="gNext" class="icon-btn" title="Next step" aria-label="Next step">
-                <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
               </button>
             </div>
             <input id="gSlider" class="slider" type="range" min="1" max="1" value="1" aria-label="Step timeline">

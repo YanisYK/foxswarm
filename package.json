@@ -14,7 +14,7 @@
     "url": "https://github.com/YanisYK/foxswarm/issues"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "scripts": {
     "build:ui": "node ui/build_ui.mjs",

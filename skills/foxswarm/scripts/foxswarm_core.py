@@ -17,10 +17,12 @@ Provides:
 """
 
 import ast
+import concurrent.futures
 import ctypes
 import datetime
 import difflib
 import fnmatch
+import functools
 import importlib.util
 import json
 import os
@@ -167,6 +169,9 @@ SKIP_SCAN_DIRS = {
     "out",
     ".turbo",
     ".cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
 }
 
 _REPO_SKIP_DIRS = SKIP_SCAN_DIRS | {
@@ -482,13 +487,17 @@ def normalize_text(text):
     return stripped.lower()
 
 
+@functools.lru_cache(maxsize=512)
+def _compile_keyword_pattern(normalized_kw):
+    return re.compile(r"(?<![a-z0-9])" + re.escape(normalized_kw) + r"(?![a-z0-9])")
+
+
 def keyword_matches_text(keyword, normalized_text):
     """Word-boundary match preventing false substring hits (e.g. 'ui' inside 'suite')."""
     kw = normalize_text(keyword).strip()
-    if not kw or not normalized_text:
+    if not kw or not normalized_text or kw not in normalized_text:
         return False
-    pattern = r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
-    return re.search(pattern, normalized_text) is not None
+    return _compile_keyword_pattern(kw).search(normalized_text) is not None
 
 
 def clean_issue_list(items):
@@ -804,18 +813,18 @@ def discover_installed_skills(
             return
         seen_roots.add(real)
         try:
-            entries = sorted(os.listdir(root_dir))
+            with os.scandir(root_dir) as it:
+                entries = sorted((e.name, e.path) for e in it if e.is_dir(follow_symlinks=True))
         except OSError:
             return
-        for folder in entries:
-            sdir = os.path.join(root_dir, folder)
-            if not os.path.isdir(sdir):
-                continue
+        for folder, sdir in entries:
             smd = os.path.join(sdir, "SKILL.md")
             if not os.path.isfile(smd):
+                if os.name == "nt":
+                    continue
                 smd = os.path.join(sdir, "skill.md")
-            if not os.path.isfile(smd):
-                continue
+                if not os.path.isfile(smd):
+                    continue
             try:
                 with open(smd, "r", encoding="utf-8", errors="ignore") as f:
                     head = f.read(4096)
@@ -1738,6 +1747,7 @@ def detect_and_blend_studios(
     workspace_facts=None,
     max_mandatory_skills=14,
     installed_skill_names=None,
+    available_binaries=None,
 ):
     """
     Deterministically detect 1..3 matching studios (or honor explicit override) and merge
@@ -1859,6 +1869,12 @@ def detect_and_blend_studios(
 
     worst_ram = "light"
     min_render_concurrency = 4
+    needs_grounding_filter = enabled_mcp_names is not None or installed_skill_names is not None
+    cached_avail_bins = (
+        (detect_available_local_binaries() if available_binaries is None else available_binaries)
+        if needs_grounding_filter
+        else None
+    )
 
     for sid in active_ids:
         prof = studios_map[sid]
@@ -1918,11 +1934,12 @@ def detect_and_blend_studios(
 
         merged_billing_rules.extend(prof.get("billing_and_tool_rules", []))
         raw_grounding = list(prof.get("pre_creation_grounding", []))
-        if enabled_mcp_names is not None or installed_skill_names is not None:
+        if needs_grounding_filter:
             studio_grounding = filter_grounding_checklist_for_ecosystem(
                 raw_grounding,
                 installed_skills=installed_set,
                 installed_mcps=enabled_mcp_names or set(),
+                available_binaries=cached_avail_bins,
             )
         else:
             studio_grounding = raw_grounding
@@ -2248,9 +2265,9 @@ def filter_skills_index_for_studios(
     if not deduped:
         return skills_index_text[:6000]
     header = (
-        f"# Index filtre pour studios {studio_blend.get('active_studios', [])} "
-        f"({len(deduped)} skills les plus pertinents : {len(tier1)} obligatoires, "
-        f"{min(len(tier2), max(0, len(deduped) - len(tier1)))} situationnels)\n"
+        f"Filtered skills index for studios {studio_blend.get('active_studios', [])} "
+        f"({len(deduped)} most relevant skills: {len(tier1)} mandatory, "
+        f"{min(len(tier2), max(0, len(deduped) - len(tier1)))} situational)\n"
     )
     return header + "\n".join(deduped)
 
@@ -3176,11 +3193,12 @@ def format_preflight_markdown(preflight):
     sc = preflight.get("static_checks") or {}
     json_errs = sc.get("json_errors") or []
     py_errs = sc.get("py_syntax_errors") or []
+    js_errs = sc.get("js_syntax_errors") or []
     secrets_hits = sc.get("secret_hits") or []
     ruff_issues = sc.get("ruff_issues") or []
-    if json_errs or py_errs:
+    if json_errs or py_errs or js_errs:
         lines.append("- Syntax/JSON errors (FAIL):")
-        for e in (json_errs + py_errs)[:8]:
+        for e in (json_errs + py_errs + js_errs)[:8]:
             lines.append(f"  - {strip_long_dashes(str(e))}")
     else:
         lines.append("- Syntax & JSON checks: Clean (0 errors)")
@@ -3822,6 +3840,29 @@ def _parse_webp_animation_header(abs_path):
     return None
 
 
+def _parse_ffprobe_fps(stream_dict, decimals=2):
+    """Parse FPS from ffprobe stream metadata, falling back cleanly when avg_frame_rate is '0/0'."""
+    if not isinstance(stream_dict, dict):
+        return 0.0
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        raw = str(stream_dict.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            if "/" in raw:
+                num_s, den_s = raw.split("/", 1)
+                num, den = float(num_s), float(den_s)
+                if num > 0.0 and den > 0.0:
+                    return round(num / den, decimals)
+            else:
+                val = float(raw)
+                if val > 0.0:
+                    return round(val, decimals)
+        except ValueError:
+            continue
+    return 0.0
+
+
 def probe_animated_media_assets(
     files_touched=None,
     rendered_artifacts=None,
@@ -3838,6 +3879,7 @@ def probe_animated_media_assets(
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
     probed = []
     low_fps_hits = []
+    seen_abs = set()
     ffprobe_exe = shutil.which("ffprobe")
 
     try:
@@ -3849,6 +3891,10 @@ def probe_animated_media_assets(
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
+        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        if canon_key in seen_abs:
+            continue
+        seen_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         ext_low = ext.lower()
         if ext_low not in ANIMATION_MEDIA_EXTS:
@@ -3864,6 +3910,11 @@ def probe_animated_media_assets(
         }
 
         if ext_low == ".webp":
+            try:
+                if os.path.getsize(abs_p) > 50 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
             parsed_webp = _parse_webp_animation_header(abs_p)
             if parsed_webp is not None:
                 n_fr, total_ms = parsed_webp
@@ -3882,16 +3933,19 @@ def probe_animated_media_assets(
                     n_fr = int(getattr(im, "n_frames", 1) or 1)
                     is_anim = bool(getattr(im, "is_animated", False)) or n_fr > 1
                     total_ms = 0
+                    sampled = 0
                     if is_anim:
                         for i in range(min(n_fr, 240)):
                             try:
                                 im.seek(i)
                                 d = int(im.info.get("duration", 100) or 100)
                                 total_ms += max(10, d)
+                                sampled += 1
                             except EOFError:
                                 break
-                    dur_s = round(total_ms / 1000.0, 3) if total_ms > 0 else 0.0
-                    fps = round(n_fr / dur_s, 1) if (is_anim and dur_s > 0) else 0.0
+                    sample_dur_s = (total_ms / 1000.0) if total_ms > 0 else 0.0
+                    fps = round(sampled / sample_dur_s, 1) if (is_anim and sampled > 0 and sample_dur_s > 0) else 0.0
+                    dur_s = round(sample_dur_s * (n_fr / sampled), 3) if (sampled > 0 and sample_dur_s > 0) else 0.0
                     info.update({
                         "is_animated": is_anim,
                         "n_frames": n_fr,
@@ -3923,12 +3977,7 @@ def probe_animated_media_assets(
                     st = (data.get("streams") or [{}])[0]
                     fmt = data.get("format") or {}
                     dur_s = float(st.get("duration") or fmt.get("duration") or 0.0)
-                    rate_str = st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1"
-                    fps = 0.0
-                    if "/" in str(rate_str):
-                        num, den = str(rate_str).split("/", 1)
-                        if float(den) > 0:
-                            fps = round(float(num) / float(den), 1)
+                    fps = _parse_ffprobe_fps(st, decimals=1)
                     nb_raw = st.get("nb_frames")
                     if nb_raw and str(nb_raw).isdigit():
                         n_fr = int(nb_raw)
@@ -3959,10 +4008,12 @@ def probe_animated_media_assets(
 
 
 _WEB_PROBE_CHILD_SCRIPT = r"""
-import functools, http.server, json, os, pathlib, sys, threading, urllib.parse
+import functools, http.server, json, os, pathlib, sys, threading, time, urllib.parse
 payload = json.loads(sys.stdin.read() or "{}")
 files = payload.get("files") or []
 work_dir = str(payload.get("work_dir") or "").strip()
+budget_s = max(4.0, float(payload.get("budget_s") or 22.0))
+deadline = time.monotonic() + budget_s
 out = {"status": "ok", "reason": "", "files": [], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}
 try:
     from playwright.sync_api import sync_playwright
@@ -4029,17 +4080,22 @@ try:
             raise
         try:
             for item in files:
+                if time.monotonic() >= deadline:
+                    break
                 raw_p = item["raw"]
                 uri = _get_url_for_file(item["abs"])
                 f_rec = {"path": raw_p, "url": uri, "viewports": {}}
                 seen_ce = set()
                 seen_pe = set()
                 for vp_name, vp_w, vp_h in (("420px", 420, 900), ("1280px", 1280, 800)):
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms < 1200:
+                        break
                     page = browser.new_page(viewport={"width": vp_w, "height": vp_h})
                     page.on("console", lambda m: seen_ce.add(str(m.text)[:180]) if m.type == "error" else None)
                     page.on("pageerror", lambda e: seen_pe.add(str(e)[:180]))
                     try:
-                        page.goto(uri, wait_until="load", timeout=10000)
+                        page.goto(uri, wait_until="load", timeout=min(8000, rem_ms))
                         page.wait_for_timeout(150)
                         dims = page.evaluate("() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth})")
                         sw, iw = int(dims.get("sw") or 0), int(dims.get("iw") or vp_w)
@@ -4102,10 +4158,15 @@ def probe_web_deliverable_headless(
     }
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
     targets = []
+    seen_abs = set()
     for raw_p in candidates:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
+        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        if canon_key in seen_abs:
+            continue
+        seen_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         if ext.lower() not in WEB_PROBE_EXTS:
             continue
@@ -4136,14 +4197,16 @@ def probe_web_deliverable_headless(
     if not has_pw:
         return {**empty, "reason": "tool_not_installed"}
 
+    bound_s = max(5, int(timeout))
     try:
         pr = run_subprocess_bounded(
-            [py_exe, "-c", _WEB_PROBE_CHILD_SCRIPT],
+            [py_exe, "-B", "-c", _WEB_PROBE_CHILD_SCRIPT],
             input_data=json.dumps({
                 "work_dir": os.path.abspath(work_dir) if work_dir and os.path.isdir(work_dir) else "",
                 "files": targets,
+                "budget_s": max(3.5, bound_s - 2.5),
             }),
-            timeout=max(5, int(timeout)),
+            timeout=bound_s,
             text=True,
         )
         if pr.returncode == 0 and pr.stdout.strip():
@@ -4202,10 +4265,15 @@ def probe_video_audio_ffmpeg(
     }
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
     targets = []
+    seen_abs = set()
     for raw_p in candidates:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
+        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        if canon_key in seen_abs:
+            continue
+        seen_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         if ext.lower() not in MEDIA_PROBE_EXTS:
             continue
@@ -4224,9 +4292,14 @@ def probe_video_audio_ffmpeg(
     probed_files = []
     loudness_warnings = []
     errors = []
-    per_cmd_timeout = max(5, min(15, int(timeout)))
+    total_budget = max(5.0, float(timeout))
+    per_cmd_timeout = max(5.0, min(15.0, total_budget))
+    deadline = time.monotonic() + total_budget
 
     for raw_p, abs_p, ext_low in targets:
+        rem = deadline - time.monotonic()
+        if rem < 1.5:
+            break
         rec = {
             "path": raw_p,
             "ext": ext_low,
@@ -4253,7 +4326,7 @@ def probe_video_audio_ffmpeg(
                         "json",
                         abs_p,
                     ],
-                    timeout=per_cmd_timeout,
+                    timeout=min(per_cmd_timeout, max(2.0, rem)),
                     text=True,
                 )
                 if pr.returncode != 0 or not pr.stdout.strip():
@@ -4269,11 +4342,7 @@ def probe_video_audio_ffmpeg(
                         rec["video_codec"] = str(st.get("codec_name") or "")
                         rec["width"] = int(st.get("width") or 0)
                         rec["height"] = int(st.get("height") or 0)
-                        rate_str = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
-                        if "/" in rate_str:
-                            num, den = rate_str.split("/", 1)
-                            if float(den) > 0:
-                                rec["fps"] = round(float(num) / float(den), 2)
+                        rec["fps"] = _parse_ffprobe_fps(st, decimals=2)
                         if not rec["duration_s"] and st.get("duration"):
                             rec["duration_s"] = round(float(st["duration"]), 3)
                     elif ctype == "audio" and not rec["has_audio"]:
@@ -4286,7 +4355,8 @@ def probe_video_audio_ffmpeg(
         else:
             rec["has_audio"] = ext_low in (".wav", ".mp3", ".m4a", ".mp4", ".mov", ".webm", ".mkv")
 
-        if rec["has_audio"] and ffmpeg_exe:
+        rem_lufs = deadline - time.monotonic()
+        if rec["has_audio"] and ffmpeg_exe and rem_lufs >= 1.5:
             try:
                 p_lufs = run_subprocess_bounded(
                     [
@@ -4300,7 +4370,7 @@ def probe_video_audio_ffmpeg(
                         "null",
                         "-",
                     ],
-                    timeout=per_cmd_timeout,
+                    timeout=min(per_cmd_timeout, max(2.0, rem_lufs)),
                     text=True,
                 )
                 lufs = _parse_ebur128_integrated_lufs(p_lufs.stderr or "")
@@ -4386,62 +4456,67 @@ def build_preflight_change_digest(
     diff_chunks = []
     diff_stat = ""
     source = "none"
+    git_checked = False
 
     if git_root and temp_git_index and base_tree_sha:
         try:
             cur_tree, _ = snapshot_git_tree(git_root, temp_git_index, timeout=15)
             if cur_tree:
-                p_st = run_subprocess_bounded(
-                    ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
-                    cwd=git_root,
-                    timeout=12,
-                    text=True,
-                )
-                if p_st.returncode == 0:
-                    diff_stat = p_st.stdout.strip()[:2500]
-                p_nm = run_subprocess_bounded(
-                    ["git", "-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base_tree_sha, cur_tree],
-                    cwd=git_root,
-                    timeout=12,
-                    text=True,
-                )
-                changed_paths = []
-                if p_nm.returncode == 0:
-                    for row in p_nm.stdout.splitlines():
-                        parts = row.split("\t")
-                        if len(parts) < 3:
-                            continue
-                        add_s, del_s, rel_p = parts[0], parts[1], parts[2].strip()
-                        abs_p = os.path.join(git_root, *rel_p.split("/"))
-                        sz = os.path.getsize(abs_p) if os.path.isfile(abs_p) else 0
-                        if _should_skip_diff_file(rel_p, sz):
-                            summary_lines.append(f"- {rel_p} (compiled/binary/large skipped, {sz // 1024} KB)")
-                            continue
-                        changed_paths.append((rel_p, add_s, del_s))
-                if changed_paths:
+                git_checked = True
+                if cur_tree == base_tree_sha:
                     source = "git"
-                    p_df = run_subprocess_bounded(
-                        [
-                            "git",
-                            "-c",
-                            "core.quotepath=false",
-                            "diff",
-                            "--unified=1",
-                            "--no-color",
-                            base_tree_sha,
-                            cur_tree,
-                            "--",
-                            *[x[0] for x in changed_paths[:20]],
-                        ],
+                else:
+                    p_st = run_subprocess_bounded(
+                        ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
                         cwd=git_root,
-                        timeout=15,
+                        timeout=12,
                         text=True,
                     )
-                    full_git_diff = p_df.stdout if p_df.returncode == 0 else ""
-                    if full_git_diff.strip():
-                        diff_chunks.append(full_git_diff.strip())
-                    for rel_p, add_s, del_s in changed_paths[:20]:
-                        summary_lines.append(f"- {rel_p} (+{add_s}/-{del_s} lines)")
+                    if p_st.returncode == 0:
+                        diff_stat = p_st.stdout.strip()[:2500]
+                    p_nm = run_subprocess_bounded(
+                        ["git", "-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base_tree_sha, cur_tree],
+                        cwd=git_root,
+                        timeout=12,
+                        text=True,
+                    )
+                    changed_paths = []
+                    if p_nm.returncode == 0:
+                        for row in p_nm.stdout.splitlines():
+                            parts = row.split("\t")
+                            if len(parts) < 3:
+                                continue
+                            add_s, del_s, rel_p = parts[0], parts[1], parts[2].strip()
+                            abs_p = os.path.join(git_root, *rel_p.split("/"))
+                            sz = os.path.getsize(abs_p) if os.path.isfile(abs_p) else 0
+                            if _should_skip_diff_file(rel_p, sz):
+                                summary_lines.append(f"- {rel_p} (compiled/binary/large skipped, {sz // 1024} KB)")
+                                continue
+                            changed_paths.append((rel_p, add_s, del_s))
+                    if changed_paths:
+                        source = "git"
+                        p_df = run_subprocess_bounded(
+                            [
+                                "git",
+                                "-c",
+                                "core.quotepath=false",
+                                "diff",
+                                "--unified=1",
+                                "--no-color",
+                                base_tree_sha,
+                                cur_tree,
+                                "--",
+                                *[x[0] for x in changed_paths[:20]],
+                            ],
+                            cwd=git_root,
+                            timeout=15,
+                            text=True,
+                        )
+                        full_git_diff = p_df.stdout if p_df.returncode == 0 else ""
+                        if full_git_diff.strip():
+                            diff_chunks.append(full_git_diff.strip())
+                        for rel_p, add_s, del_s in changed_paths[:20]:
+                            summary_lines.append(f"- {rel_p} (+{add_s}/-{del_s} lines)")
         except Exception:
             pass
 
@@ -4526,6 +4601,7 @@ def build_preflight_change_digest(
         "inline_diff": inline_diff,
         "diff_file_path": diff_file_path,
         "git_diff_stat": diff_stat,
+        "git_checked": git_checked,
     }
 
 
@@ -4559,14 +4635,21 @@ def run_local_preflight_probes(
     disk_dash_total = 0
     json_errors = []
     py_syntax_errors = []
+    js_syntax_errors = []
     py_files_for_ruff = []
+    js_files_for_node = []
     secret_hits = []
     checked_files = []
+    seen_checked_abs = set()
 
     for raw_p in _dedupe_str_list(files_touched or []):
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
+        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        if canon_key in seen_checked_abs:
+            continue
+        seen_checked_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         ext_low = ext.lower()
         checked_files.append(raw_p)
@@ -4604,30 +4687,61 @@ def run_local_preflight_probes(
                 ast.parse(content, filename=abs_p)
             except SyntaxError as exc:
                 py_syntax_errors.append(f"{raw_p}:{exc.lineno}: {exc.msg}")
+        elif ext_low in (".mjs", ".cjs"):
+            js_files_for_node.append((raw_p, abs_p))
 
-    ruff_issues = []
-    if py_files_for_ruff:
+    def _run_ruff_check():
+        if not py_files_for_ruff:
+            return []
         ruff_exe = shutil.which("ruff")
-        if ruff_exe:
+        if not ruff_exe:
+            return []
+        try:
+            pr = run_subprocess_bounded(
+                [ruff_exe, "check", "--no-cache", "--output-format", "concise", *py_files_for_ruff[:12]],
+                cwd=work_dir if os.path.isdir(work_dir) else None,
+                timeout=12,
+                text=True,
+            )
+            if pr.returncode != 0 and pr.stdout.strip():
+                return [ln.strip() for ln in pr.stdout.strip().splitlines()[:8]]
+        except Exception:
+            pass
+        return []
+
+    def _run_node_js_syntax():
+        if not js_files_for_node:
+            return []
+        node_exe = _resolve_stable_node_exe()
+        if not node_exe:
+            return []
+        errs = []
+        for raw_p, abs_p in js_files_for_node[:8]:
             try:
                 pr = run_subprocess_bounded(
-                    [ruff_exe, "check", "--output-format", "concise", *py_files_for_ruff[:12]],
+                    [node_exe, "--check", abs_p],
                     cwd=work_dir if os.path.isdir(work_dir) else None,
-                    timeout=12,
+                    timeout=6,
                     text=True,
                 )
-                if pr.returncode != 0 and pr.stdout.strip():
-                    ruff_issues = [ln.strip() for ln in pr.stdout.strip().splitlines()[:8]]
+                if pr.returncode != 0:
+                    detail = ((pr.stderr or pr.stdout or "").strip().splitlines() or ["SyntaxError"])[-1]
+                    errs.append(f"{raw_p}: {strip_long_dashes(detail)[:140]}")
             except Exception:
-                pass
+                continue
+        return errs
 
     verified_artifacts = []
     missing_artifacts = []
+    seen_art_abs = set()
     for raw_a in _dedupe_str_list(rendered_artifacts or []):
         abs_a = _resolve_workspace_file(raw_a, work_dir)
         _, ext = os.path.splitext(abs_a or "")
         if abs_a and os.path.isfile(abs_a) and os.path.getsize(abs_a) > 0 and ext.lower() in VISUAL_ARTIFACT_EXTS:
-            verified_artifacts.append(abs_a)
+            canon_a = os.path.normcase(os.path.realpath(abs_a))
+            if canon_a not in seen_art_abs:
+                seen_art_abs.add(canon_a)
+                verified_artifacts.append(abs_a)
         else:
             missing_artifacts.append(raw_a)
 
@@ -4643,7 +4757,7 @@ def run_local_preflight_probes(
         runs_dir=runs_dir,
     )
     diff_stat = change_digest.get("git_diff_stat") or ""
-    if not diff_stat and git_root and temp_git_index and base_tree_sha:
+    if not diff_stat and not change_digest.get("git_checked") and git_root and temp_git_index and base_tree_sha:
         try:
             diff_stat = get_git_diff_stat(git_root, temp_git_index, base_tree_sha, timeout=15)
         except Exception:
@@ -4655,16 +4769,45 @@ def run_local_preflight_probes(
         work_dir=work_dir,
         require_fluid=is_animation_quality_task(raw_task),
     )
-    web_probe = probe_web_deliverable_headless(
-        work_dir=work_dir,
-        files_touched=files_touched,
-        rendered_artifacts=rendered_artifacts,
-    )
-    media_probe = probe_video_audio_ffmpeg(
-        work_dir=work_dir,
-        files_touched=files_touched,
-        rendered_artifacts=rendered_artifacts,
-    )
+
+    all_probe_candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    has_web_targets = any(os.path.splitext(p)[1].lower() in WEB_PROBE_EXTS for p in all_probe_candidates)
+    has_media_targets = any(os.path.splitext(p)[1].lower() in MEDIA_PROBE_EXTS for p in all_probe_candidates)
+    active_subproc_tasks = int(bool(py_files_for_ruff)) + int(bool(js_files_for_node)) + int(has_web_targets) + int(has_media_targets)
+
+    if active_subproc_tasks >= 2:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, active_subproc_tasks)) as pool:
+            f_ruff = pool.submit(_run_ruff_check)
+            f_js = pool.submit(_run_node_js_syntax)
+            f_web = pool.submit(
+                probe_web_deliverable_headless,
+                work_dir=work_dir,
+                files_touched=files_touched,
+                rendered_artifacts=rendered_artifacts,
+            )
+            f_media = pool.submit(
+                probe_video_audio_ffmpeg,
+                work_dir=work_dir,
+                files_touched=files_touched,
+                rendered_artifacts=rendered_artifacts,
+            )
+            ruff_issues = f_ruff.result()
+            js_syntax_errors = f_js.result()
+            web_probe = f_web.result()
+            media_probe = f_media.result()
+    else:
+        ruff_issues = _run_ruff_check()
+        js_syntax_errors = _run_node_js_syntax()
+        web_probe = probe_web_deliverable_headless(
+            work_dir=work_dir,
+            files_touched=files_touched,
+            rendered_artifacts=rendered_artifacts,
+        )
+        media_probe = probe_video_audio_ffmpeg(
+            work_dir=work_dir,
+            files_touched=files_touched,
+            rendered_artifacts=rendered_artifacts,
+        )
 
     return {
         "files_checked_count": len(checked_files),
@@ -4688,6 +4831,7 @@ def run_local_preflight_probes(
         "static_checks": {
             "json_errors": json_errors[:6],
             "py_syntax_errors": py_syntax_errors[:6],
+            "js_syntax_errors": js_syntax_errors[:6],
             "ruff_issues": ruff_issues,
             "secret_hits": secret_hits[:6],
         },
@@ -4711,6 +4855,15 @@ def _has_dash_ap(entries, disk_only=False):
         if is_disk == disk_only:
             return True
     return False
+
+
+def _coerce_int_score(val, default=0):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return max(0, min(100, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return default
 
 
 # ---------------------------------------------------------------------------
@@ -4753,7 +4906,7 @@ def enforce_dual_caps(
 
     for v in verdicts:
         item = dict(v)
-        raw_score = max(0, min(100, int(item.get("score", 0))))
+        raw_score = _coerce_int_score(item.get("score", 0), default=0)
         proof_ok = bool(item.get("concrete_proof_verified", False))
         bench_default = False if strict_benchmark else True
         bench_ok = bool(item.get("world_benchmark_passed", bench_default))
@@ -4795,7 +4948,11 @@ def enforce_dual_caps(
 
         for sec in (static_err.get("secret_hits") or []):
             clean_anti_patterns.append(f"Potential secret or API key detected on disk: {sec}")
-        for syn in (static_err.get("json_errors") or []) + (static_err.get("py_syntax_errors") or []):
+        for syn in (
+            list(static_err.get("json_errors") or [])
+            + list(static_err.get("py_syntax_errors") or [])
+            + list(static_err.get("js_syntax_errors") or [])
+        ):
             clean_blockers.append(f"Syntax error detected by local probe: {syn}")
 
         item["concrete_proof_verified"] = proof_ok
@@ -4841,8 +4998,14 @@ def enforce_dual_caps(
             caps_applied.append("anti_pattern_cap_75")
             for ap in item["anti_patterns_triggered"]:
                 clean_blockers.append(f"Disqualifying anti-pattern: {ap}")
+        elif static_err.get("secret_hits"):
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("secret_leak_cap_75")
+            for sec in (static_err.get("secret_hits") or []):
+                clean_blockers.append(f"Potential secret or API key detected on disk: {sec}")
 
-        if static_err.get("json_errors") or static_err.get("py_syntax_errors"):
+        if static_err.get("json_errors") or static_err.get("py_syntax_errors") or static_err.get("js_syntax_errors"):
             if capped_score > 75:
                 capped_score = 75
             caps_applied.append("static_syntax_cap_75")
@@ -4898,8 +5061,12 @@ def enforce_dual_caps(
         # Preserve and clamp the 3 real Jury sub-scores (Engineering / Design / Polish) when provided
         for sub_k in ("score_engineering", "score_design", "score_polish"):
             if item.get(sub_k) is not None:
+                raw_sub = item[sub_k]
+                if isinstance(raw_sub, bool):
+                    item.pop(sub_k, None)
+                    continue
                 try:
-                    sub_v = max(0, min(100, int(item[sub_k])))
+                    sub_v = max(0, min(100, int(round(float(raw_sub)))))
                     if caps_applied and sub_v > capped_score + 5:
                         sub_v = min(sub_v, capped_score + 5)
                     item[sub_k] = sub_v
@@ -4932,7 +5099,7 @@ def compute_round_ranking(verdicts):
             "rank_tuple": (0, -999, 0.0, 0),
         }
 
-    scores = [int(v.get("score", 0)) for v in verdicts]
+    scores = [_coerce_int_score(v.get("score", 0), default=0) for v in verdicts]
     min_score = min(scores)
     avg_score = round(sum(scores) / len(scores), 2)
     blocking_total = sum(len(v.get("blocking_issues") or []) for v in verdicts)
@@ -5127,7 +5294,14 @@ def _atomic_write_text(target_path, content):
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
-        os.replace(tmp_path, target_path)
+        for retry_idx in range(3):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except PermissionError:
+                if retry_idx == 2:
+                    raise
+                time.sleep(0.02 * (retry_idx + 1))
     except Exception:
         if os.path.exists(tmp_path):
             try:
@@ -5145,15 +5319,11 @@ GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 def is_git_repo(work_dir):
     try:
-        p = subprocess.run(
+        p = run_subprocess_bounded(
             ["git", "rev-parse", "--is-inside-work-tree"],
             cwd=work_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=15,
-            creationflags=NO_WINDOW_FLAGS,
+            text=True,
         )
         return p.returncode == 0 and p.stdout.strip().lower() == "true"
     except Exception:
@@ -5161,17 +5331,16 @@ def is_git_repo(work_dir):
 
 
 def get_git_root(work_dir):
-    p = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=work_dir,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    return p.stdout.strip() if p.returncode == 0 else work_dir
+    try:
+        p = run_subprocess_bounded(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=work_dir,
+            timeout=15,
+            text=True,
+        )
+        return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else work_dir
+    except Exception:
+        return work_dir
 
 
 def _resolve_git_index_path(repo_root, timeout=15):
@@ -5179,16 +5348,12 @@ def _resolve_git_index_path(repo_root, timeout=15):
     env = os.environ.copy()
     env.pop("GIT_INDEX_FILE", None)
     try:
-        p = subprocess.run(
+        p = run_subprocess_bounded(
             ["git", "rev-parse", "--git-path", "index"],
             cwd=repo_root,
             env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
-            creationflags=NO_WINDOW_FLAGS,
+            text=True,
         )
         if p.returncode == 0 and p.stdout.strip():
             raw_idx = p.stdout.strip()
@@ -5202,51 +5367,45 @@ def snapshot_git_tree(repo_root, temp_index_path, timeout=60):
     """Capture full working-tree snapshot (tracked + untracked) without touching real Git index or git log."""
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = temp_index_path
-    real_idx = _resolve_git_index_path(repo_root, timeout=min(15, timeout))
-    if real_idx and os.path.isfile(real_idx):
-        shutil.copy2(real_idx, temp_index_path)
-    elif os.path.exists(temp_index_path):
-        os.remove(temp_index_path)
+    try:
+        real_idx = _resolve_git_index_path(repo_root, timeout=min(15, timeout))
+        if real_idx and os.path.isfile(real_idx):
+            shutil.copy2(real_idx, temp_index_path)
+        elif os.path.exists(temp_index_path):
+            os.remove(temp_index_path)
 
-    p_add = subprocess.run(
-        ["git", "add", "-A"],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    if p_add.returncode != 0:
+        p_add = run_subprocess_bounded(
+            ["git", "add", "-A"],
+            cwd=repo_root,
+            env=env,
+            timeout=timeout,
+            text=True,
+        )
+        if p_add.returncode != 0:
+            return None, set()
+        p_tree = run_subprocess_bounded(
+            ["git", "write-tree"],
+            cwd=repo_root,
+            env=env,
+            timeout=timeout,
+            text=True,
+        )
+        if p_tree.returncode != 0:
+            return None, set()
+        tree_sha = p_tree.stdout.strip()
+        p_ls = run_subprocess_bounded(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", tree_sha],
+            cwd=repo_root,
+            env=env,
+            timeout=timeout,
+            text=False,
+        )
+        files = set()
+        if p_ls.returncode == 0 and p_ls.stdout:
+            files = {x.decode("utf-8", errors="surrogateescape") for x in p_ls.stdout.split(b"\x00") if x}
+        return tree_sha, files
+    except (OSError, subprocess.SubprocessError):
         return None, set()
-    p_tree = subprocess.run(
-        ["git", "write-tree"],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    if p_tree.returncode != 0:
-        return None, set()
-    tree_sha = p_tree.stdout.strip()
-    p_ls = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", tree_sha],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    files = set()
-    if p_ls.returncode == 0 and p_ls.stdout:
-        files = {x.decode("utf-8", errors="surrogateescape") for x in p_ls.stdout.split(b"\x00") if x}
-    return tree_sha, files
 
 
 def _prune_empty_parent_dirs(abs_file_path, repo_root):
@@ -5270,10 +5429,10 @@ def restore_git_tree(repo_root, temp_index_path, target_tree_sha, target_files, 
     """Restore workspace cleanly to target_tree_sha (including empty tree), removing extra files and empty dirs."""
     if not target_tree_sha:
         return False
-    _, current_files = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
+    cur_tree, current_files = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
     target_set = set(target_files or set())
-    extra_files = current_files - target_set
-    remove_ok = True
+    remove_ok = cur_tree is not None
+    extra_files = (current_files - target_set) if cur_tree is not None else set()
     for rel_path in extra_files:
         abs_path = os.path.join(repo_root, *rel_path.split("/"))
         if os.path.isfile(abs_path) or os.path.islink(abs_path):
@@ -5286,32 +5445,27 @@ def restore_git_tree(repo_root, temp_index_path, target_tree_sha, target_files, 
     env["GIT_INDEX_FILE"] = temp_index_path
     if target_tree_sha == GIT_EMPTY_TREE_SHA or not target_set:
         try:
-            subprocess.run(
+            run_subprocess_bounded(
                 ["git", "read-tree", "--empty"],
                 cwd=repo_root,
                 env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=min(15, timeout),
-                creationflags=NO_WINDOW_FLAGS,
+                text=True,
             )
         except Exception:
             pass
         return remove_ok
-    p_chk = subprocess.run(
-        ["git", "checkout", target_tree_sha, "--", "."],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    return p_chk.returncode == 0 and remove_ok
+    try:
+        p_chk = run_subprocess_bounded(
+            ["git", "checkout", target_tree_sha, "--", "."],
+            cwd=repo_root,
+            env=env,
+            timeout=timeout,
+            text=True,
+        )
+        return p_chk.returncode == 0 and remove_ok
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
@@ -5319,19 +5473,18 @@ def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
     if not base_tree_sha:
         return ""
     cur_tree, _ = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
-    if not cur_tree:
+    if not cur_tree or cur_tree == base_tree_sha:
         return ""
-    p = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
-    )
-    return p.stdout.strip()[:2500] if p.returncode == 0 else ""
+    try:
+        p = run_subprocess_bounded(
+            ["git", "-c", "core.quotepath=false", "diff", "--stat", base_tree_sha, cur_tree],
+            cwd=repo_root,
+            timeout=timeout,
+            text=True,
+        )
+        return p.stdout.strip()[:2500] if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -5512,26 +5665,36 @@ def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50
     if not file_paths or not backup_dir:
         return saved
     os.makedirs(backup_dir, exist_ok=True)
+    real_bak = os.path.realpath(os.path.abspath(backup_dir))
+    seen = set()
     for raw_p in file_paths:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p) or os.path.islink(abs_p):
             continue
         try:
-            if max_file_bytes and os.path.getsize(abs_p) > max_file_bytes:
+            real_p = os.path.realpath(abs_p)
+            key = os.path.normcase(real_p)
+            if key in seen or _path_within(real_bak, real_p):
                 continue
-            rel = os.path.relpath(abs_p, work_dir)
+            seen.add(key)
+            if max_file_bytes and os.path.getsize(real_p) > max_file_bytes:
+                continue
+            try:
+                rel = os.path.relpath(real_p, work_dir)
+            except ValueError:
+                rel = f"_ext_{len(saved)}_{os.path.basename(real_p)}"
             if rel.startswith(".."):
-                rel = os.path.basename(abs_p)
+                rel = f"_ext_{len(saved)}_{os.path.basename(real_p)}"
             dst = os.path.join(backup_dir, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(abs_p, dst)
+            shutil.copy2(real_p, dst)
             saved.append({"src": abs_p, "backup": dst})
-        except OSError:
+        except (OSError, ValueError):
             continue
     return saved
 
 
-def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
+def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 1024 * 1024, exclude_dirs=None):
     """Snapshot existing files across concrete file/directory scopes into backup_dir for restore_workspace_files()."""
     saved = []
     if not cwd or not paths or not backup_dir or not os.path.isdir(cwd):
@@ -5539,17 +5702,29 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
     real_cwd = os.path.realpath(os.path.abspath(cwd))
     os.makedirs(backup_dir, exist_ok=True)
     real_bak = os.path.realpath(os.path.abspath(backup_dir))
+    excluded_real = [real_bak]
+    for ex in exclude_dirs or ():
+        if ex:
+            try:
+                excluded_real.append(os.path.realpath(os.path.abspath(str(ex))))
+            except OSError:
+                pass
     seen = set()
+
+    def _is_excluded(abs_p):
+        return any(_path_within(ex_d, abs_p) for ex_d in excluded_real)
 
     def _backup_one(abs_file):
         if os.path.islink(abs_file):
             return
         real_f = os.path.realpath(abs_file)
         key = os.path.normcase(real_f)
-        if not os.path.isfile(real_f) or key in seen or not _path_within(real_cwd, real_f) or _path_within(real_bak, real_f):
+        if not os.path.isfile(real_f) or key in seen or not _path_within(real_cwd, real_f) or _is_excluded(real_f):
             return
         seen.add(key)
         try:
+            if max_file_bytes and os.path.getsize(real_f) > max_file_bytes:
+                return
             rel = os.path.relpath(real_f, real_cwd)
             if rel.startswith(".."):
                 return
@@ -5557,14 +5732,14 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(real_f, dst)
             saved.append({"src": real_f, "backup": dst})
-        except OSError:
+        except (OSError, ValueError):
             return
 
     for raw_p in _split_scope_tokens(paths):
         raw_os = raw_p.replace("/", os.sep)
         cand = os.path.abspath(raw_os) if os.path.isabs(raw_os) else os.path.abspath(os.path.join(real_cwd, raw_os))
         real_cand = os.path.realpath(cand)
-        if not _path_within(real_cwd, real_cand):
+        if not _path_within(real_cwd, real_cand) or _is_excluded(real_cand):
             continue
         if os.path.isfile(real_cand):
             _backup_one(cand)
@@ -5574,7 +5749,7 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir):
                     d for d in sorted(dirs)
                     if d not in SKIP_SCAN_DIRS
                     and not os.path.islink(os.path.join(dirpath, d))
-                    and os.path.normcase(os.path.realpath(os.path.join(dirpath, d))) != os.path.normcase(real_bak)
+                    and not _is_excluded(os.path.realpath(os.path.join(dirpath, d)))
                 ]
                 for fname in sorted(files):
                     _backup_one(os.path.join(dirpath, fname))
@@ -5630,9 +5805,12 @@ def restore_workspace_files(
         if not bak or not os.path.isfile(bak):
             continue
         try:
-            os.makedirs(os.path.dirname(src), exist_ok=True)
-            shutil.copy2(bak, src)
-            restored_norm.add(os.path.normcase(os.path.realpath(src)))
+            abs_src = os.path.abspath(src)
+            if real_cwd is not None and not _path_within(real_cwd, os.path.realpath(os.path.dirname(abs_src))):
+                continue
+            os.makedirs(os.path.dirname(abs_src), exist_ok=True)
+            shutil.copy2(bak, abs_src)
+            restored_norm.add(os.path.normcase(os.path.realpath(abs_src)))
         except OSError:
             ok = False
 
@@ -5647,6 +5825,17 @@ def restore_workspace_files(
         to_inspect = []
         seen_inspect = set()
         if len(baseline_files) < int(inventory_limit):
+            for cur_f in snapshot_workspace_inventory(
+                real_cwd,
+                scopes=scopes,
+                exclude_dirs=exclude_dirs,
+                max_files=inventory_limit,
+            ):
+                k = os.path.normcase(cur_f)
+                if k not in seen_inspect:
+                    seen_inspect.add(k)
+                    to_inspect.append(cur_f)
+        elif scopes:
             for cur_f in snapshot_workspace_inventory(
                 real_cwd,
                 scopes=scopes,
@@ -5708,6 +5897,12 @@ _TRANSIENT_TRANSPORT_PATTERNS = (
     "connection aborted",
     "broken pipe",
     "temporarily unavailable",
+    "econnreset",
+    "etimedout",
+    "socket hang up",
+    "overloaded",
+    "bad gateway",
+    "gateway timeout",
 )
 
 
@@ -5814,9 +6009,10 @@ def find_agent_transcript_file(
     agent_key,
     brain_dir=BRAIN_DIR_PATH,
     conv_id=None,
-    max_dirs=80,
+    max_dirs=160,
     head_bytes=65536,
     fallback_agent_key=None,
+    min_mtime=None,
 ):
     """Locate an in-flight agent's transcript.jsonl safely via conv_id or wide (>=64 KB) [ARENA_TAG] scan."""
     if not brain_dir or not os.path.isdir(brain_dir):
@@ -5840,22 +6036,28 @@ def find_agent_transcript_file(
         if fallback_agent_key and fallback_agent_key != agent_key
         else ""
     )
+    mtime_floor = float(min_mtime) if min_mtime is not None else None
     try:
         dirs = []
-        for name in os.listdir(brain_dir):
-            if not _CONV_ID_SAFE_RE.match(name):
-                continue
-            full = os.path.join(brain_dir, name)
-            if not os.path.isdir(full):
-                continue
-            tr_path = os.path.join(full, ".system_generated", "logs", "transcript.jsonl")
-            try:
-                mtime = os.path.getmtime(full)
-                if os.path.isfile(tr_path):
-                    mtime = max(mtime, os.path.getmtime(tr_path))
-                dirs.append((mtime, tr_path))
-            except OSError:
-                continue
+        with os.scandir(brain_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not _CONV_ID_SAFE_RE.match(name):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    tr_st = os.stat(tr_path)
+                except OSError:
+                    continue
+                tr_mtime = tr_st.st_mtime
+                if mtime_floor is not None and tr_mtime < mtime_floor:
+                    continue
+                dirs.append((tr_mtime, tr_path))
         dirs.sort(reverse=True)
     except OSError:
         return None
@@ -5864,10 +6066,11 @@ def find_agent_transcript_file(
     max_first_line = max(min_head, 262144)
     fallback_hit = None
     for _, tr_path in dirs[:max_dirs]:
-        if not os.path.isfile(tr_path):
-            continue
         try:
-            with open(tr_path, "rb") as f:
+            real_tr = os.path.realpath(tr_path)
+            if os.path.commonpath([real_base, real_tr]) != real_base:
+                continue
+            with open(real_tr, "rb") as f:
                 first_line = f.readline(max_first_line)
                 if len(first_line) < min_head:
                     raw_head = first_line + f.read(min_head - len(first_line))
@@ -5875,10 +6078,10 @@ def find_agent_transcript_file(
                     raw_head = first_line
             head = raw_head.decode("utf-8", errors="ignore")
             if tag_needle and tag_needle in head:
-                return os.path.realpath(tr_path)
+                return real_tr
             if fb_needle and fallback_hit is None and fb_needle in head:
-                fallback_hit = os.path.realpath(tr_path)
-        except OSError:
+                fallback_hit = real_tr
+        except (OSError, ValueError):
             continue
     return fallback_hit
 

@@ -31,7 +31,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 
 1. **Guaranteed Reframe + Sharpen, Direct Disjoint Builders & RAM-Only Scaling:**
    - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 2` disjoint `tracks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
-   - **Uncapped RAM-Only Scaling:** Default `max_wall_minutes: None` and explicit `max_rounds`/`judges_count` have zero ceilings. Launches 2 to 50+ (200+) workers with `0.0s` stagger for waves `<= 8`, batching only when free RAM < `2.0 GB` on large waves, with 8-10 group synthesis if `> 10` finish.
+   - **Uncapped RAM-Only Scaling:** Default `max_wall_minutes: None` and explicit `max_rounds`/`judges_count` have zero ceilings. Launches 2 to 50+ (200+) workers with `0.0s` stagger for waves `<= 8`, batching only when free RAM < `2.0 GB` on large waves, with 8-10 group synthesis (`> 18` disjoint, `> 10` otherwise).
    - **Direct Disjoint Builders & Anti-Spin:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` so isolated builders never drift. With disjoint `owned_scope` (Git or non-Git + atomic pre-run backup), builders edit ONLY their own files directly on disk with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones); Lead Integrator verifies glue and runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
@@ -40,7 +40,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 
 3. **Anti-Hang Watchdog, 0-Token Probes, Independent Jury & Automatic Rollback:**
    - Active stall watchdog monitors real transcript progress and enforces per-agent/per-command timeouts; if a worker freezes silently, it cancels cleanly, retries once, or lets Lead Integrator take over the missing module without blocking peers.
-   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax, secrets, dash hygiene, visual artifacts, headless web health (Playwright if installed), and media loudness (`-14 LUFS` via FFmpeg if installed) at 0 token cost.
+   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax, diff digests, secrets, dash hygiene, visual artifacts, headless web health (Playwright if installed), and media loudness (`-14 LUFS` via FFmpeg if installed) at 0 token cost.
    - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers).
    - Git tree checkpoints (and local file backups outside Git repos) guarantee automatic rollback on regressions and clean cancellation (`status: "cancelled"`).
 

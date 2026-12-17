@@ -171,10 +171,11 @@
 
   function makeClusterNode(id, tag, title, shortLabel, lane, members, isCancelledRun = false) {
     const list = Array.isArray(members) ? members : [];
-    const activeCount = isCancelledRun ? 0 : list.filter((m) => m.status === 'running').length;
-    const errorCount = list.filter((m) => m.status === 'error').length;
-    const pendingCount = list.filter((m) => m.status === 'pending').length;
-    const doneCount = list.length - activeCount - errorCount - pendingCount;
+    const needsUserCount = isCancelledRun ? 0 : list.filter((m) => Boolean(m.needs_user)).length;
+    const activeCount = isCancelledRun ? 0 : list.filter((m) => m.status === 'running' || Boolean(m.needs_user)).length;
+    const errorCount = list.filter((m) => m.status === 'error' && !m.needs_user).length;
+    const pendingCount = list.filter((m) => m.status === 'pending' && !m.needs_user).length;
+    const doneCount = Math.max(0, list.length - activeCount - errorCount - pendingCount);
     const exchangeCount = list.reduce(
       (sum, m) => sum + Math.max(1, Number(m.exchange_count || m.step_count || 1)),
       0
@@ -196,6 +197,7 @@
       role: title,
       lane,
       members: list,
+      needsUserCount,
       activeCount,
       doneCount,
       errorCount,
@@ -380,7 +382,7 @@
     const rawAgents = (Array.isArray(snap?.agents) ? snap.agents : []).filter((a) => a && !a.is_planned);
     const { runOrderMap, runsCount, hasMultipleRuns } = buildRunOrderInfo(snap, rawAgents);
     const isCancelled = snap?.status === 'cancelled';
-    const isCurrentAgent = (a) => !a.is_historical || (!isCancelled && a.status === 'running');
+    const isCurrentAgent = (a) => !a.is_historical || (!isCancelled && (a.status === 'running' || Boolean(a.needs_user)));
     const currentAgents = rawAgents.filter(isCurrentAgent);
     const liveLead =
       currentAgents.find((a) => a.id === 'live_lead' || isSoloAgent(a)) ||
@@ -541,13 +543,16 @@
 
   function renderMascotStackCardSvg(o) {
     const { ag, x, y, w, h, rx, shown, isFocus, isNet, dataAttrs, bottomLabel, bottomLabelX, getMascot, isSleeping, snap } = o;
+    const hasNeedsUser = Number(ag.needsUserCount || 0) > 0;
     const isRunning = ag.activeCount > 0;
     const isErrOnly = ag.errorCount > 0 && ag.doneCount === 0;
-    const cls = ['g-node', isNet ? 'g-net-node' : '', 'g-cluster-node', shown ? '' : 'is-dim', isRunning ? 'is-active' : '', isFocus ? 'is-focus' : ''].filter(Boolean).join(' ');
-    const dotColor = isRunning ? 'var(--ok)' : isErrOnly ? 'var(--bad)' : 'var(--ar-fg-2)';
+    const cls = ['g-node', isNet ? 'g-net-node' : '', 'g-cluster-node', shown ? '' : 'is-dim', hasNeedsUser ? 'is-needs-you' : isRunning ? 'is-active' : '', isFocus ? 'is-focus' : ''].filter(Boolean).join(' ');
+    const dotColor = hasNeedsUser ? 'var(--warn)' : isRunning ? 'var(--ok)' : isErrOnly ? 'var(--bad)' : 'var(--ar-fg-2)';
     const isNarrowCard = w < 66;
     const isUltraNarrow = w < 54;
-    const statText = isRunning
+    const statText = hasNeedsUser
+      ? (isNarrowCard ? `${ag.needsUserCount} need` : `${ag.needsUserCount} need you`)
+      : isRunning
       ? (w >= 112
           ? `${ag.activeCount} live · ${ag.doneCount}/${ag.members.length}`
           : isNarrowCard
@@ -562,8 +567,8 @@
                 ? `${ag.doneCount}/${ag.members.length}`
                 : `${ag.doneCount}/${ag.members.length} done`)
           : `${ag.members.length} wait`;
-    const statWide = isRunning ? `${ag.activeCount} active · ${ag.doneCount} done` : ag.errorCount > 0 ? `${ag.doneCount} done · ${ag.errorCount} err` : `${ag.doneCount}/${ag.members.length} done`;
-    const statCls = [isRunning ? 'g-cluster-stat is-live' : isErrOnly ? 'g-cluster-stat is-err' : 'g-cluster-stat', isUltraNarrow ? 'is-tight' : ''].filter(Boolean).join(' ');
+    const statWide = hasNeedsUser ? `${ag.needsUserCount} needs you · ${ag.activeCount} active` : isRunning ? `${ag.activeCount} active · ${ag.doneCount} done` : ag.errorCount > 0 ? `${ag.doneCount} done · ${ag.errorCount} err` : `${ag.doneCount}/${ag.members.length} done`;
+    const statCls = [hasNeedsUser ? 'g-cluster-stat is-needs-you' : isRunning ? 'g-cluster-stat is-live' : isErrOnly ? 'g-cluster-stat is-err' : 'g-cluster-stat', isUltraNarrow ? 'is-tight' : ''].filter(Boolean).join(' ');
     const preview = pickStackPreviewMembers(ag.members, isUltraNarrow ? 2 : 3, getMascot, isSleeping, snap);
     const more = Math.max(0, ag.members.length - preview.length);
     const avS = w >= 108 ? 22 : w >= 86 ? 20 : w >= 66 ? 17 : isUltraNarrow ? 13 : 14;
@@ -1058,7 +1063,7 @@
       // Single delegated listener on #arenaGraphSvg (0 listener leaks during 60fps resize)
       if (svgEl && !svgEl.dataset.delegated) {
         svgEl.dataset.delegated = '1';
-        const activateTarget = (target) => {
+        const activateTarget = (target, viaKeyboard = false) => {
           const clusterEl = target?.closest?.('[data-g-cluster]');
           if (clusterEl) {
             const cid = clusterEl.getAttribute('data-g-cluster');
@@ -1066,6 +1071,9 @@
             gState.selectedClusterId = gState.selectedClusterId === cid ? null : cid;
             gState.selectedId = null;
             render(true);
+            if (viaKeyboard) {
+              svgEl.querySelector(`[data-g-cluster="${CSS.escape(cid)}"]`)?.focus?.();
+            }
             return true;
           }
           const nodeEl = target?.closest?.('[data-g-agent]');
@@ -1075,17 +1083,20 @@
           gState.selectedClusterId = null;
           gState.selectedId = aid;
           render(true);
+          if (viaKeyboard) {
+            svgEl.querySelector(`[data-g-agent="${CSS.escape(aid)}"]`)?.focus?.();
+          }
           return true;
         };
         svgEl.addEventListener('click', (e) => {
           if (e.detail > 0) {
             e.target?.closest?.('.g-node')?.blur?.();
           }
-          activateTarget(e.target);
+          activateTarget(e.target, false);
         });
         svgEl.addEventListener('keydown', (e) => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
-          if (activateTarget(e.target)) {
+          if (activateTarget(e.target, true)) {
             e.preventDefault();
           }
         });
@@ -1283,8 +1294,8 @@
       syncHideInactiveButton(isLive);
 
       btnPlay.innerHTML = gState.playing
-        ? '<svg class="icon" width="14" height="14" viewBox="0 0 16 16"><rect class="fill" x="4" y="3.5" width="2.8" height="9" rx="0.8"/><rect class="fill" x="9.2" y="3.5" width="2.8" height="9" rx="0.8"/></svg>'
-        : '<svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path class="fill" d="M5 3.6v8.8a.45.45 0 0 0 .7.37l6.6-4.4a.45.45 0 0 0 0-.74L5.7 3.23a.45.45 0 0 0-.7.37z"/></svg>';
+        ? '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect class="fill" x="4" y="3.5" width="2.8" height="9" rx="0.8"/><rect class="fill" x="9.2" y="3.5" width="2.8" height="9" rx="0.8"/></svg>'
+        : '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="fill" d="M5 3.6v8.8a.45.45 0 0 0 .7.37l6.6-4.4a.45.45 0 0 0 0-.74L5.7 3.23a.45.45 0 0 0-.7.37z"/></svg>';
 
       if (meta) {
         if (total === 0) {
@@ -1306,6 +1317,7 @@
       const card = document.getElementById('graphMessageCard');
       if (!card) return;
       if (!focusAg) {
+        card.classList.remove('is-needs-you');
         card.classList.add('hidden');
         card.innerHTML = '';
         gState.lastMsgKey = '';
@@ -1321,7 +1333,8 @@
       const runsCount = Number(scopeInfo?.runsCount || 0);
       const isRecovered = Boolean(focusAg.recovered_from_stall && focusAg.status === 'done');
       const isStalled = Boolean(focusAg.stalled && focusAg.status === 'error');
-      const msgKey = `${snap.run_id}|${snap.etag}|${currentRunRoundsCount(snap)}|${focusAg.id}|${focusAg.status || ''}|${focusAg.recovered_from_stall ? 1 : 0}|${focusAg.stalled ? 1 : 0}|${stepNumber}|${gState.viewMode}|${scopeMode}|${isSoloMsg ? 1 : 0}|${runNum || 0}/${runsCount}`;
+      const isNeeds = Boolean(snap?.status !== 'cancelled' && focusAg.needs_user);
+      const msgKey = `${snap.run_id}|${snap.etag}|${currentRunRoundsCount(snap)}|${focusAg.id}|${focusAg.status || ''}|${isNeeds ? 1 : 0}|${isNeeds ? focusAg.needs_user_reason || '' : ''}|${focusAg.recovered_from_stall ? 1 : 0}|${focusAg.stalled ? 1 : 0}|${stepNumber}|${gState.viewMode}|${scopeMode}|${isSoloMsg ? 1 : 0}|${runNum || 0}/${runsCount}`;
       if (msgKey === gState.lastMsgKey) return;
       gState.lastMsgKey = msgKey;
 
@@ -1360,6 +1373,10 @@
         : `<img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">`;
 
       card.classList.remove('hidden');
+      card.classList.toggle('is-needs-you', isNeeds);
+      const needsBadgeHtml = isNeeds
+        ? '<span class="row-needs-badge"><span class="row-needs-dot" aria-hidden="true"></span>Needs you</span>'
+        : '';
       card.innerHTML = `
         <div class="msg-head">
           <div class="msg-author-row">
@@ -1367,6 +1384,7 @@
               ${avMedia}
             </span>
             <span class="msg-author">${esc(focusAg.role)}</span>
+            ${needsBadgeHtml}
           </div>
           <span class="msg-time tnum">${esc(timeLabel)}</span>
         </div>
@@ -1374,7 +1392,7 @@
           <span aria-hidden="true">→</span>
           <span>${esc(recipients)}</span>
         </div>
-        <p class="msg-body${focusAg.status === 'running' && snap?.status !== 'cancelled' ? ' is-shimmer' : ''}">${esc(bodyText)}</p>
+        <p class="msg-body${focusAg.status === 'running' && !isNeeds && snap?.status !== 'cancelled' ? ' is-shimmer' : ''}">${esc(bodyText)}</p>
         <div class="msg-foot">
           <span class="card-sub tnum">${esc(stageFooter)}</span>
           <button type="button" class="msg-open-btn" data-graph-open-chat="${esc(focusAg.id)}">${esc(btnText)}</button>
@@ -1394,11 +1412,13 @@
       const card = document.getElementById('graphMessageCard');
       if (!card || !cluster) return;
       const isCancelledRun = snap?.status === 'cancelled';
-      const msgKey = `cluster|${snap.run_id}|${snap.status || ''}|${snap.etag}|${cluster.id}|${gState.viewMode}|${cluster.activeCount}|${cluster.doneCount}`;
+      const msgKey = `cluster|${snap.run_id}|${snap.status || ''}|${snap.etag}|${cluster.id}|${gState.viewMode}|${cluster.needsUserCount || 0}|${cluster.activeCount}|${cluster.doneCount}`;
       if (msgKey === gState.lastMsgKey) return;
       gState.lastMsgKey = msgKey;
+      card.classList.toggle('is-needs-you', Number(cluster.needsUserCount || 0) > 0);
 
       const metaParts = [];
+      if (Number(cluster.needsUserCount || 0) > 0) metaParts.push(`${cluster.needsUserCount} need you`);
       if (cluster.activeCount > 0) metaParts.push(`${cluster.activeCount} active`);
       if (cluster.doneCount > 0) metaParts.push(`${cluster.doneCount} done`);
       if (cluster.errorCount > 0) metaParts.push(`${cluster.errorCount} error`);
@@ -1407,34 +1427,44 @@
 
       const rowsHtml = cluster.members
         .map((member, mIdx) => {
+          const isMemberNeeds = !isCancelledRun && Boolean(member.needs_user);
           const isMemberRunning = !isCancelledRun && member.status === 'running';
-          const sleeping = typeof isSleeping === 'function' ? isSleeping(member, snap) : !isMemberRunning;
+          const sleeping = typeof isSleeping === 'function' ? isSleeping(member, snap) : !isMemberRunning && !isMemberNeeds;
           const m = getMascot(member, sleeping);
           const subLine =
             typeof explainMessage === 'function'
               ? explainMessage(member, snap)
               : member.live_action_fr || member.detail_fr || member.summary_fr || 'Completed';
-          const stateTxt = isMemberRunning
-            ? 'Active'
-            : member.status === 'error'
-              ? 'Error'
-              : member.status === 'pending'
-                ? 'Pending'
-                : isCancelledRun && (member.status === 'paused' || member.status === 'running')
-                  ? 'Cancelled'
-                  : member.duration_s
-                    ? `${Math.round(member.duration_s)}s`
-                    : member.status === 'paused'
-                      ? 'Idle'
-                      : 'Done';
-          const stateCls = isMemberRunning ? 'is-live' : member.status === 'error' ? 'is-err' : '';
+          const stateTxt = isMemberNeeds
+            ? 'Needs you'
+            : isMemberRunning
+              ? 'Active'
+              : member.status === 'error'
+                ? 'Error'
+                : member.status === 'pending'
+                  ? 'Pending'
+                  : isCancelledRun && (member.status === 'paused' || member.status === 'running')
+                    ? 'Cancelled'
+                    : member.duration_s
+                      ? `${Math.round(member.duration_s)}s`
+                      : member.status === 'paused'
+                        ? 'Idle'
+                        : 'Done';
+          const stateCls = isMemberNeeds ? 'is-warn' : isMemberRunning ? 'is-live' : member.status === 'error' ? 'is-err' : '';
           const btnLbl = member.conversation_id ? 'Open chat' : 'Details';
+          const memberDot = isMemberNeeds
+            ? '<span class="row-dot needs-you" aria-hidden="true"></span>'
+            : isMemberRunning
+              ? '<span class="row-dot running" aria-hidden="true"></span>'
+              : member.status === 'error'
+                ? '<span class="row-dot error" aria-hidden="true"></span>'
+                : '';
           return `
-            <div class="cluster-member" data-cluster-member="${esc(member.id)}">
+            <div class="cluster-member" role="listitem" data-cluster-member="${esc(member.id)}">
               <div class="cluster-member-row">
                 <span class="cluster-member-av" style="background:${esc(m?.tile || 'var(--ar-fill)')}">
                   <img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">
-                  ${isMemberRunning ? '<span class="row-dot running" aria-hidden="true"></span>' : member.status === 'error' ? '<span class="row-dot error" aria-hidden="true"></span>' : ''}
+                  ${memberDot}
                 </span>
                 <span class="cluster-member-main">
                   <span class="cluster-member-name" title="${esc(member.role)}">${esc(member.role)}</span>
@@ -1852,23 +1882,26 @@
           continue;
         }
 
+        const isNeedsUser = !isCancelledRun && Boolean(ag.needs_user);
         const isRunning = !isCancelledRun && ag.status === 'running';
-        const sleeping = isCancelledRun || (typeof isSleeping === 'function' ? isSleeping(ag, snap) : !isRunning);
+        const sleeping = isCancelledRun || (typeof isSleeping === 'function' ? isSleeping(ag, snap) : !isRunning && !isNeedsUser);
         const m = getMascot(ag, sleeping);
         const shown = visibleIds.has(ag.id);
         const isFocus = !selectedClusterId && focusId === ag.id;
-        const cls = ['g-node', p.isGridCell ? 'g-grid-node' : '', shown ? '' : 'is-dim', isRunning ? 'is-active' : '', isFocus ? 'is-focus' : '']
+        const cls = ['g-node', p.isGridCell ? 'g-grid-node' : '', shown ? '' : 'is-dim', isNeedsUser ? 'is-needs-you' : isRunning ? 'is-active' : '', isFocus ? 'is-focus' : '']
           .filter(Boolean)
           .join(' ');
         const lbl = shortName(ag.role);
         const scoreMatch = String(ag.detail_fr || ag.summary_fr || '').match(/\b(\d{2,3})\/100\b/);
-        const dotColor = isRunning
-          ? 'var(--ok)'
-          : ag.status === 'error'
-            ? 'var(--bad)'
-            : sleeping
-              ? 'var(--ar-faint)'
-              : 'var(--ar-fg-2)';
+        const dotColor = isNeedsUser
+          ? 'var(--warn)'
+          : isRunning
+            ? 'var(--ok)'
+            : ag.status === 'error'
+              ? 'var(--bad)'
+              : sleeping
+                ? 'var(--ar-faint)'
+                : 'var(--ar-fg-2)';
 
         if (p.isGridCell) {
           const tileSize = Math.max(22, Math.min(30, Math.floor(p.w - 6)));
@@ -1876,7 +1909,7 @@
           const tPadY = (p.h - tileSize) / 2;
           const imgSize = Math.max(18, tileSize - 4);
           const iPad = (tileSize - imgSize) / 2;
-          nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${p.cx.toFixed(1)}" data-cy="${p.cy.toFixed(1)}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
+          nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${p.cx.toFixed(1)}" data-cy="${p.cy.toFixed(1)}" tabindex="0" role="button" aria-label="${esc(isNeedsUser ? `${ag.role}, needs your input` : ag.role)}">`;
           nodesSvg += `<title>${esc(ag.role)} · Click to inspect</title>`;
           nodesSvg += `<rect class="g-node-box" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h.toFixed(1)}" rx="9.5"/>`;
           nodesSvg += `<rect x="${(p.x + tPadX).toFixed(1)}" y="${(p.y + tPadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
@@ -1903,21 +1936,23 @@
         const compactLbl = compactNodeLabel(ag, shortName);
         const maxCh = Math.max(4, Math.floor(availTextW / 6.0));
         const clipped = lbl.length > maxCh ? lbl.slice(0, maxCh - 1) + '…' : lbl;
-        const subText = scoreMatch
-          ? `${scoreMatch[1]}/100`
-          : isRunning
-            ? 'Active'
-            : ag.status === 'error'
-              ? 'Error'
-              : isCancelledRun && (ag.status === 'paused' || ag.status === 'running')
-                ? 'Cancelled'
-                : sleeping
-                  ? 'Idle'
-                  : ag.duration_s
-                    ? `${Math.round(ag.duration_s)}s`
-                    : 'Done';
+        const subText = isNeedsUser
+          ? 'Needs you'
+          : scoreMatch
+            ? `${scoreMatch[1]}/100`
+            : isRunning
+              ? 'Active'
+              : ag.status === 'error'
+                ? 'Error'
+                : isCancelledRun && (ag.status === 'paused' || ag.status === 'running')
+                  ? 'Cancelled'
+                  : sleeping
+                    ? 'Idle'
+                    : ag.duration_s
+                      ? `${Math.round(ag.duration_s)}s`
+                      : 'Done';
 
-        nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
+        nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" tabindex="0" role="button" aria-label="${esc(isNeedsUser ? `${ag.role}, needs your input` : ag.role)}">`;
         nodesSvg += `<title>${esc(ag.role)} · Click to inspect</title>`;
         nodesSvg += `<rect class="g-node-box" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h.toFixed(1)}" rx="${rx}"/>`;
         nodesSvg += `<rect x="${(p.x + tilePadX).toFixed(1)}" y="${(p.y + tilePadY).toFixed(1)}" width="${tileSize}" height="${tileSize}" rx="7.5" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
@@ -2296,8 +2331,9 @@
           continue;
         }
 
+        const isNeedsUser = !isCancelledRun && Boolean(ag.needs_user);
         const isRunning = !isCancelledRun && ag.status === 'running';
-        const sleeping = isCancelledRun || (typeof isSleeping === 'function' ? isSleeping(ag, snap) : !isRunning);
+        const sleeping = isCancelledRun || (typeof isSleeping === 'function' ? isSleeping(ag, snap) : !isRunning && !isNeedsUser);
         const m = getMascot(ag, sleeping);
         const shown = visibleIds.has(ag.id);
         const isFocus = !selectedClusterId && focusId === ag.id;
@@ -2307,18 +2343,20 @@
           n.isHub ? 'is-hub' : '',
           n.ring === 'outer' ? 'is-outer' : n.ring === 'inner' ? 'is-inner' : '',
           shown ? '' : 'is-dim',
-          isRunning ? 'is-active' : '',
+          isNeedsUser ? 'is-needs-you' : isRunning ? 'is-active' : '',
           isFocus ? 'is-focus' : '',
         ]
           .filter(Boolean)
           .join(' ');
-        const dotColor = isRunning
-          ? 'var(--ok)'
-          : ag.status === 'error'
-            ? 'var(--bad)'
-            : sleeping
-              ? 'var(--ar-faint)'
-              : 'var(--ar-fg-2)';
+        const dotColor = isNeedsUser
+          ? 'var(--warn)'
+          : isRunning
+            ? 'var(--ok)'
+            : ag.status === 'error'
+              ? 'var(--bad)'
+              : sleeping
+                ? 'var(--ar-faint)'
+                : 'var(--ar-fg-2)';
 
         const padT = (nBoxS - nTileS) / 2;
         const padI = (nTileS - nImgS) / 2;
@@ -2326,7 +2364,7 @@
         const lblX = clamp(n.cx, 28, W - 28);
         const lblY = y + nBoxS + 12;
 
-        nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${n.cx.toFixed(1)}" data-cy="${n.cy.toFixed(1)}" data-r="${nr}" tabindex="0" role="button" aria-label="${esc(ag.role)}">`;
+        nodesSvg += `<g class="${cls}" data-g-agent="${esc(ag.id)}" data-cx="${n.cx.toFixed(1)}" data-cy="${n.cy.toFixed(1)}" data-r="${nr}" tabindex="0" role="button" aria-label="${esc(isNeedsUser ? `${ag.role}, needs your input` : ag.role)}">`;
         nodesSvg += `<title>${esc(ag.role)} · ${Number(ag.exchange_count || 1)} exchange(s) · Click to inspect</title>`;
         nodesSvg += `<rect class="g-node-box" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${nBoxS}" height="${nBoxS}" rx="${rx}"/>`;
         nodesSvg += `<rect x="${(x + padT).toFixed(1)}" y="${(y + padT).toFixed(1)}" width="${nTileS}" height="${nTileS}" rx="${Math.max(5, rx - 3)}" fill="${esc(m?.tile || 'var(--ar-fill)')}"/>`;
@@ -2350,6 +2388,11 @@
     function render(force = false) {
       const svg = document.getElementById('arenaGraphSvg');
       if (!svg || !gState.snap) return;
+      const graphPanel = document.getElementById('panel-graph');
+      if (!force && graphPanel && !graphPanel.classList.contains('is-active')) {
+        gState.lastKey = '';
+        return;
+      }
       bindControls();
       ensureResizeObserver(svg);
 
@@ -2374,7 +2417,7 @@
       const upto = isLive ? total : Math.min(Math.max(1, gState.replayIdx), Math.max(1, total));
       const applyHideInactive = Boolean(isLive && gState.hideInactive);
       const isCancelledRun = snap?.status === 'cancelled';
-      const activeSteps = isCancelledRun ? [] : timelineSteps.filter((a) => a.status === 'running');
+      const activeSteps = isCancelledRun ? [] : timelineSteps.filter((a) => a.status === 'running' || Boolean(a.needs_user));
 
       // Exact pixel inner width of .graph-stage (1 SVG unit == 1 CSS px -> zero letterboxing)
       const stage = svg.parentElement;
@@ -2387,7 +2430,8 @@
       const recoverySigCount = timelineSteps.filter(
         (a) => (a.recovered_from_stall && a.status === 'done') || (a.stalled && a.status === 'error')
       ).length;
-      const sig = `${snap.run_id}|${snap.status || ''}|${snap.etag}|${currentRunRoundsCount(snap)}|${scopeInfo.scopeMode}|${scopeInfo.isSoloTurn ? 1 : 0}|${scopeInfo.hasMultipleRuns ? 1 : 0}|${upto}|${total}|${isLive}|${applyHideInactive}|${activeSteps.length}|${recoverySigCount}|${gState.playing}|${gState.selectedId}|${gState.selectedClusterId}|${gState.hideInactive}|${gState.viewMode}|${W}`;
+      const needsUserSigCount = isCancelledRun ? 0 : timelineSteps.filter((a) => Boolean(a.needs_user)).length;
+      const sig = `${snap.run_id}|${snap.status || ''}|${snap.etag}|${currentRunRoundsCount(snap)}|${scopeInfo.scopeMode}|${scopeInfo.isSoloTurn ? 1 : 0}|${scopeInfo.hasMultipleRuns ? 1 : 0}|${upto}|${total}|${isLive}|${applyHideInactive}|${activeSteps.length}|${needsUserSigCount}|${recoverySigCount}|${gState.playing}|${gState.selectedId}|${gState.selectedClusterId}|${gState.hideInactive}|${gState.viewMode}|${W}`;
       if (!force && sig === gState.lastKey) return;
       gState.lastKey = sig;
 
@@ -2448,8 +2492,13 @@
         if (!isLive && upto > 0) {
           focusAg = timelineSteps[upto - 1] || drawnSteps[drawnSteps.length - 1];
         } else {
-          const running = drawnSteps.filter((a) => a.status === 'running');
-          focusAg = running.length ? running[running.length - 1] : drawnSteps[drawnSteps.length - 1];
+          const needs = isCancelledRun ? [] : drawnSteps.filter((a) => Boolean(a.needs_user));
+          const running = isCancelledRun ? [] : drawnSteps.filter((a) => a.status === 'running');
+          focusAg = needs.length
+            ? needs[needs.length - 1]
+            : running.length
+              ? running[running.length - 1]
+              : drawnSteps[drawnSteps.length - 1];
         }
       }
       const focusIdx = focusAg ? Math.max(1, timelineSteps.findIndex((a) => a.id === focusAg.id) + 1) : upto;
@@ -2569,6 +2618,13 @@
         if (btnSteps) btnSteps.setAttribute('aria-pressed', String(next === 'steps'));
         if (btnNetwork) btnNetwork.setAttribute('aria-pressed', String(next === 'network'));
         if (gState.snap) render(true);
+      },
+      sync() {
+        if (gState.rafId) {
+          cancelAnimationFrame(gState.rafId);
+          gState.rafId = 0;
+        }
+        render(true);
       },
       resize() {
         scheduleRender(true);

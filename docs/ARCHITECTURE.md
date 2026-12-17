@@ -55,7 +55,7 @@ flowchart TD
 
   Backend --> Sidecar
   Backend --> McpSrv
-  Sidecar -->|"HTTP GET + ETag polling"| AuxPane
+  Sidecar -->|"SSE /api/stream + ETag GET"| AuxPane
   McpSrv -->|"ui://foxswarm/app.html + callServerTool"| GlobalApp
   Bundle -.->|"served by"| McpSrv
 ```
@@ -68,12 +68,12 @@ flowchart TD
 | --- | --- | --- |
 | `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.0.0), icon (`assets/logo.svg`), and suggested prompts. |
 | `mcp_config.json` | Antigravity MCP config | Registers the stdio MCP App server (`node ${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs`). |
-| `package.json` | Node.js ESM (`"type": "module"`) | Declares only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
+| `package.json` | Node.js `>=22.5.0` ESM (`"type": "module"`) | Declares `engines.node >=22.5.0` and only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
 | `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, same-conversation follow-up continuity, Turn-1 launch plan, and `run_workflow` defaults. |
 | `skills/foxswarm/scripts/foxswarm_workflow.py` | Python 3 stdlib (`run_workflow`) | Async 4-stage pipeline (Stage 0 to Stage 3), watchdog execution, Jury rounds, rollback, and final telemetry output. |
 | `skills/foxswarm/scripts/foxswarm_core.py` | Python 3 stdlib (zero third-party deps) | Pure-Python core library: studio detection, ecosystem auto-discovery, RAM wave sizing, 0-token preflight probes, dual score caps, Git checkpoints, non-Git backups, and memory persistence. |
 | `skills/foxswarm/studios/studio_profiles.json` | JSON (`schema_version: "5.5"`) | Declarative registry of 7 domain studio profiles with detection keywords, workspace signals, skills/MCP mappings, quality gates, rubrics, and anti-patterns. |
-| `shared/backend_core.mjs` | Node.js ESM + built-in `node:sqlite` | Read-only run indexer, transcript parser, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
+| `shared/backend_core.mjs` | Node.js `>=22.5` ESM + built-in `node:sqlite` | Read-only run indexer, incremental transcript parser, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
 | `sidecars/foxswarm/main.mjs` & `sidecar.json` | Node.js ESM + `sidecar_sdk` | RAM-preloaded Sidecar HTTP server powering the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) plus `--standalone` HTTP server for local QA. |
 | `mcp/foxswarm_app_server.mjs` | Node.js ESM + MCP SDK | Stdio MCP server exposing `open_foxswarm` (global sidebar entrypoint), `ui://foxswarm/app.html`, and 5 app-only read-only tools. |
 | `ui/shell.html`, `ui/app.js`, `ui/graph.js`, `ui/styles.css` | Vanilla JS / CSS / SVG | 4-tab live monitor (`Overview`, `Members`, `Graph`, `Jury`), Dynamic Island activity pill, and dual `Steps`/`Network` SVG graph engine. |
@@ -172,11 +172,11 @@ All local probe subprocesses execute through `run_subprocess_bounded()` with `CR
 
 ### Zero-I/O Static RAM Preloading
 
-At startup, `buildStaticAssets()` reads `ui/shell.html`, `ui/styles.css`, `ui/graph.js`, `ui/app.js`, `assets/logo.svg`, and every `.webp` / `.webm` mascot sprite under `assets/mascots/` into an in-memory `Map` once, computes an 8-character SHA-1 asset version (`window.__ARENA_ASSET_VER__`), exposes available animated `.webm` keys (`window.__ARENA_VIDEO_MASCOTS__`), and pre-warms both `ensureSqliteReady()` and `listRuns()`.
+At startup, `buildStaticAssets()` reads `ui/shell.html`, `ui/styles.css`, `ui/graph.js`, `ui/app.js`, `assets/logo.svg`, and all mascot sprites under `assets/mascots/` (`11` animated `.webm`/`.webp` + `1` static awake `px_repos.webp`, and `11` sleeping `_sleep.webp`) into an in-memory `Map` once, computes an 8-character SHA-1 asset version (`window.__ARENA_ASSET_VER__`), exposes available animated `.webm` keys (`window.__ARENA_VIDEO_MASCOTS__`), and pre-warms both `ensureSqliteReady()` and `listRuns()`.
 
 Versioned static assets (`/styles.css`, `/graph.js`, `/app.js`, `/mascots/*`) are served from RAM with `Cache-Control: public, max-age=31536000, immutable`. In native Sidecar mode, `/` injects `<script src="/preload.js"></script>` so `window.sidecar` is available synchronously before application scripts run.
 
-### HTTP API Routes and Adaptive ETag Transport
+### HTTP API Routes and Live SSE + ETag Transport
 
 All API endpoints are read-only HTTP `GET` routes with `Cache-Control: no-store` (except `/api/prefs`, which updates synced UI display toggles):
 
@@ -188,13 +188,14 @@ All API endpoints are read-only HTTP `GET` routes with `Cache-Control: no-store`
 | `GET /api/chat` | `runId`, `agentId`, `convId` | Plain-English translated timeline events and current activity for the target agent transcript. |
 | `GET /api/artifact` | `runId`, `artifactId` | Binary image response (`image/png`, `image/webp`, `image/svg+xml`, etc.) or 404 `artifact_not_found`. |
 | `GET /api/prefs` | Optional `showSubagents`, `focusMode`, `hideInactive`, `graphView` (`steps`/`network`) | Reads or atomically updates synced UI preferences and returns `{ prefs }`. |
+| `GET /api/stream` | Optional `runId` | `200 OK` Server-Sent Events stream (`text/event-stream; charset=utf-8`, `Cache-Control: no-cache`) emitting `event: ping` and debounced (~120 ms) `event: update` notifications via `fs.watch`, closing all watchers and `unref()` timers on `req.on('close')`. |
 
-**Transport Design Note (Adaptive ETag Polling vs SSE):** FoxSwarm does **not** open persistent Server-Sent Events (`EventSource`) or WebSocket streams. Instead, the workflow engine appends events to `live_events.jsonl` on disk, and the UI controller (`ui/app.js`) runs adaptive polling against `/api/run?etag=...` (or `foxswarm_get_run` over MCP stdio):
-- **Active cadence**: `800 ms` while a run or any agent is `running` (or immediately on window focus).
-- **Idle cadence**: `2500 ms` once finished, cancelled, or idle.
+**Transport Design Note (Live SSE Push with Adaptive ETag Fallback):** In HTTP mode (Sidecar and standalone), `window.ArenaBridge.subscribe(opts, onEvent)` opens an `EventSource` to `/api/stream` (returning an `unsubscribe()` handle) so `ui/app.js` triggers an immediate `refresh(false)` on each `update` event while keeping low-frequency safety fallback polling (`8000 ms` when SSE is healthy). When SSE is unavailable or when running in MCP App stdio mode, `ui/app.js` falls back seamlessly to adaptive ETag polling against `/api/run?etag=...` (or `foxswarm_get_run`):
+- **SSE healthy (HTTP)**: Instant push via `GET /api/stream` + `8000 ms` safety fallback poll.
+- **Fallback / MCP App cadence**: `800 ms` while active (`running`) and `2500 ms` once finished, cancelled, or idle.
 - **Zero-waste diffing**: Every snapshot carries a composite ETag `${snap.etag}|p${prefs.updatedAt}`. When neither run files, transcripts, nor preferences changed, the backend returns `{"unchanged":true}` in under 1 ms and the frontend skips DOM reconciliation entirely.
 
-Using identical request/response semantics with composite ETag short-circuiting avoids stale streaming sockets across sidecar reloads and keeps the Sidecar HTTP transport 100% parity-aligned with the MCP App stdio transport.
+Combining debounced `fs.watch` push notifications with identical composite ETag snapshot semantics delivers immediate HTTP updates while keeping zero leaked handles and full parity with MCP App stdio transport.
 
 ---
 
@@ -219,7 +220,7 @@ Because MCP App HTML resources run in sandboxed iframes without external network
 
 1. Bundles and minifies `ui/bridge_entry.mjs` (containing `@modelcontextprotocol/ext-apps`) via `bun build --bundle --minify --target=browser`.
 2. Sanitizes all embedded scripts against `</script>` breakouts and forbidden long dashes (`\u2013`, `\u2014`).
-3. Packs all 12 awake mascot sprites and 11 dedicated sleeping sprites (`23` total WebP entries) into `window.ARENA_MASCOTS`, while leaving `window.ARENA_MASCOT_VIDEOS = {}` (zero base64 `.webm` videos).
+3. Packs `11` animated + `1` static awake mascot sprite (`px_repos.webp`) and `11` dedicated sleeping sprites (`23` embedded WebP sprites total) into `window.ARENA_MASCOTS`, while leaving `window.ARENA_MASCOT_VIDEOS = {}` (zero base64 `.webm` videos).
 4. Runs `extractFirstWebpFrame()` on each RIFF/WEBP buffer to extract lossless Frame 0 (preserving canvas dimensions, ICC profile, and alpha channel, setting single-pass static playback) so the entire HTML bundle remains strictly below the **4 MiB hard ceiling** (`MAX_BUNDLE_BYTES`). On-disk animated `.webp` and `.webm` files stay untouched for live serving by the Sidecar HTTP server.
 
 ### Dual-Transport Runtime Bridge (`ui/bridge_entry.mjs`) and Frontend (`ui/`)
@@ -250,7 +251,7 @@ The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
 2. **Agent Transcripts (`BRAIN_DIR`)**: Reads `~/.gemini/antigravity/brain/<convId>/.system_generated/logs/transcript.jsonl`.
 3. **Conversation Titles (`getConversationTitle`)**: Checks `<appData>/annotations/<convId>.pbtxt` first (decoding octal UTF-8 escape sequences via `decodePbtxtString` so live renames appear immediately), falling back to a read-only `node:sqlite` (`DatabaseSync(..., { readOnly: true })`) query on `<appData>/conversation_summaries.db`.
 
-Every file-backed read is keyed by `statKey(path)` (`${mtimeMs}:${size}`) across dedicated in-memory caches (`_liveEventsCache`, `_arenaStateCache`, `_transcriptCache`, `_snapshotCache`, `_brainHeadCache`, `_continuousChatCache`, `_runsListCache`, `_convTitleCache`). Large transcripts (> 4 MiB) are read via bounded tail slices (`readTailBytes`, 2 MiB) and brain discovery scans only the first 128 KB (`readHeadBytes`) once per modification, keeping hot refreshes below 1 ms.
+Every file-backed read is keyed by `statKey(path)` (`${mtimeMs}:${size}`) across dedicated in-memory caches (`_liveEventsCache`, `_arenaStateCache`, `_transcriptCache`, `_snapshotCache`, `_brainHeadCache`, `_continuousChatCache`, `_runsListCache`, `_convTitleCache`). Growing `transcript.jsonl` files larger than `262144` bytes (256 KB) use a bounded incremental offset cache (`size`, `mtimeMs`, `headFingerprint`, `parsedSteps`, `partialLine`) so appends parse only newly appended bytes via `openSync`/`readSync` (resetting cleanly to a full bounded read if the file shrinks, rotates, or its head bytes change), while brain discovery scans only the first 128 KB (`readHeadBytes`) once per modification, keeping hot refreshes below 1 ms.
 
 ### Deterministic Transcript Correlation
 

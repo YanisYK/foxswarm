@@ -18,7 +18,7 @@ Use the structured templates in [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE
 
 ## Local Setup
 
-Prerequisites: Node.js 22+ and Python 3.12+.
+Prerequisites: Node.js >= 22.5 (required for built-in `node:sqlite`), Python 3.12+, and [Bun](https://bun.sh) (required when rebuilding `ui/foxswarm.html` via `node ui/build_ui.mjs`).
 
 ```bash
 git clone https://github.com/YanisYK/foxswarm.git
@@ -31,10 +31,10 @@ python -m pip install pyyaml pillow
 
 1. Create a focused branch off `main`.
 2. Edit files within the appropriate module (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
-   - UI sources live under `ui/` (`shell.html`, `styles.css`, `app.js`, `graph.js`).
+   - UI sources live under `ui/` (`shell.html`, `styles.css`, `app.js`, `graph.js`, `bridge_entry.mjs`).
    - Shared backend logic lives in `shared/backend_core.mjs`.
    - Orchestrator and Jury scripts live under `skills/foxswarm/`.
-3. Rebuild the bundled single-file UI after any change under `ui/`:
+3. Rebuild the bundled single-file UI (requires Bun on `PATH`) after any change under `ui/`:
 
 ```bash
 node ui/build_ui.mjs
@@ -59,7 +59,7 @@ python skills/foxswarm/scripts/test_foxswarm.py
 Pull requests follow [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) and are validated automatically by [.github/workflows/ci.yml](.github/workflows/ci.yml). Before requesting review, confirm that:
 
 - [ ] Scope is focused on one cohesive change aligned with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-- [ ] `node ui/build_ui.mjs` was run if any file under `ui/` changed.
+- [ ] `node ui/build_ui.mjs` (with Bun installed) was run if any file under `ui/` changed.
 - [ ] `node --test tests/backend_core.test.mjs` passes locally.
 - [ ] `python skills/foxswarm/scripts/test_foxswarm.py` passes locally.
 - [ ] All YAML files under `.github/` are valid and all relative Markdown links resolve.
