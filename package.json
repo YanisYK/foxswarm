@@ -3,7 +3,24 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "FoxSwarm native Antigravity plugin (Skill + Sidecar Aux Pane + Global MCP App)",
+  "homepage": "https://github.com/YanisYK/foxswarm#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YanisYK/foxswarm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/YanisYK/foxswarm/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "node ui/build_ui.mjs",
+    "test": "node --test tests/backend_core.test.mjs",
+    "monitor": "node sidecars/foxswarm/main.mjs --standalone --port 4389"
+  },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@modelcontextprotocol/sdk": "^1.32.2"
