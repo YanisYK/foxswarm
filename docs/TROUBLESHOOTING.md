@@ -98,7 +98,7 @@ Run both automated suites from the repository root:
 
 ```bash
 node --test tests/backend_core.test.mjs
-python skills/foxswarm/scripts/test_foxswarm.py
+python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
 If a test fails or you hit an unexpected issue, open a report using the [Bug Report template](../.github/ISSUE_TEMPLATE/bug_report.yml) or ask a question in [GitHub Discussions](https://github.com/YanisYK/foxswarm/discussions).

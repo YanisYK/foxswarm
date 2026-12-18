@@ -12,13 +12,13 @@ flowchart TD
   FS{"Fast-Start >= 1 Track AND Sharpened?"}
   S1["Stage 1: Creative Director (Reframe + Sharpen) + Studio Reference Grounders"]
   S1B["Fast-Start Director Bypass (Optional Grounding Only)"]
-  S2W["Stage 2a: Parallel Workers / Disjoint Builders (RAM-Aware Waves, Disk Tracks)"]
+  S2W["Stage 2a: Focused Specialist OR Parallel Disjoint Builders (RAM-Aware Waves, Disk Tracks)"]
   GCHK{"Candidates > 10 (or > 18 Direct Disjoint)?"}
   S2G["Stage 2b: Parallel 8-10 Group Synthesis (Read-Only Research Integrators)"]
   S2L["Stage 2c: Lead Integrator / Synthesizer (Unified Build, Tests, Silent Visual Proofs)"]
   VAB{"Visual A/B Enabled AND >= 2 Verified PNGs?"}
   S2AB["Stage 2d: Real-Pixel Visual A/B Selector"]
-  S3P["Stage 3a: 0-Token Local Preflight Probes (Dashes, Secrets, Syntax, Ruff, Anim, Web, FFmpeg)"]
+  S3P["Stage 3a: 0-Token Parallel Preflight Probes (Incremental Fingerprints, Syntax, Ruff, Anim, Web, FFmpeg)"]
   S3J["Stage 3b: Independent Multi-Judge Panel + Code-Enforced Dual Caps (80 / 75)"]
   KD{"Keep or Discard (Lexicographic Rank Tuple)"}
   RB["Auto Rollback (Isolated Git Tree or Non-Git Backup)"]
@@ -29,7 +29,8 @@ flowchart TD
   S0 --> FS
   FS -->|"No"| S1 --> S2W
   FS -->|"Yes"| S1B --> S2W
-  S2W --> GCHK
+  S2W -->|"Focused (1 track)"| S3P
+  S2W -->|"Multi-Track"| GCHK
   GCHK -->|"Yes"| S2G --> GCHK
   GCHK -->|"No"| S2L --> VAB
   VAB -->|"Yes"| S2AB --> S3P
@@ -47,7 +48,7 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | Stage 0 | Deterministic Python engine (`0` LLM tokens) | None | Pre-run Git tree snapshot | `run_started` |
 | Stage 1 | Creative Director + per-studio Grounders | `inherit` (Director), `flash` (Grounders) | `phase_completed: "stage_1"` | `phase_started`, `goal_updated`, `plan_ready` |
-| Stage 2 | Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `ab_decision` |
+| Stage 2 | Focused 1-Specialist (direct to Stage 3) or Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `ab_decision` |
 | Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `final_render_ready`, `preflight_done`, `round_judged`, `run_finished` (+ `jury_notes.jsonl` injection) |
 
 ---
@@ -95,6 +96,7 @@ By default (`profile="adaptive"`), `plan_adaptive_swarm()` sizes the run dynamic
 
 | Scenario | Baseline Tracks | Director Scaling | Judges | Grounding | Target Score | Max Rounds |
 | --- | --- | --- | --- | --- | --- | --- |
+| Focused Mode (`execution_mode="focused"` or `auto` + 1 preplanned track) | `1` (Direct on disk; bypasses Group Synth & Lead Integrator) | Disabled | `2` (default) | Skipped on Fast-Start | `93` | `2` |
 | Explicit count (`agents`, `competitors`, `tracks`, or `"N agents"` in prompt) | `N` (`>= 2`, uncapped) | Disabled | `2` if `N >= 5` else `1` | `N >= 4` | `93` if `N >= 5` else `91` | `2` |
 | Small tweak (`<= 32` words, single studio, tweak keyword like `fix`/`logo`/`button`/`rename`) | `3` | Enabled | `1` | Disabled | `91` | `2` |
 | Standard / complex / hybrid | `max(5, 4 + active_studios)` | Enabled | `2` | Enabled | `93` | `2` |
@@ -156,7 +158,7 @@ When `execution_mode == "parallel_builders"`, `apply_to_workspace=True`, and `wo
   - Uses `effective_workspace="inherit"` directly on disk (protected by pre-run Git tree snapshot or non-Git `snapshot_owned_scopes_backup`).
   - Workers edit ONLY files inside `owned_scope`, never read `do_not_touch` siblings, run at most 1 fast syntax check (zero full test harnesses or Playwright suites inside Stage 2), and return a concise `< 600` word report listing edited paths, symbols, and syntax check output.
 - **When scopes overlap or are non-disjoint**:
-  - In Git repos: uses ephemeral isolated `share` workspaces, requiring complete reproducible unified `git diff` plus new file contents in `solution` (`< 2,200` words) before exit.
+  - In Git repos: uses ephemeral `share` workspace mode (falling back safely to read-only `inherit` if unsupported), requiring complete reproducible unified `git diff` plus new file contents in `solution` (`< 2,200` words) before exit.
   - Outside Git repos (or on `share` fallback): runs read-only on `inherit`, returning reproducible unified diffs and file specs for the Lead Integrator to apply.
 
 ### 3. RAM-Aware Wave Scaling and Launch Stagger
@@ -199,13 +201,13 @@ Every Stage 3 round follows a strict four-step verification loop: **Local Probes
 
 ### 1. Deterministic 0-Token Local Preflight Probes
 
-Before invoking any Judge, `run_local_preflight_probes()` executes objective local checks in Python (0 LLM tokens, bounded silent subprocesses) and emits `preflight_done`:
+Before invoking any Judge, `run_local_preflight_probes()` executes objective local checks concurrently off the event loop (unified 6-way parallel pool via `asyncio.to_thread`, 0 LLM tokens, bounded silent subprocesses) with lossless incremental artifact fingerprinting (`(realpath, mtime_ns, size)` plus local HTML `<script>`/`<link>` dependency tracking, per-file failure eviction, and automatic cache clearing on `DISCARD`/rollback), then emits `preflight_done`:
 
 | Probe | Target Files / Scope | What It Verifies |
 | --- | --- | --- |
 | Disk Long-Dash Scan | Touched text files (`TEXT_SCAN_EXTS`, `<= 512 KB`) | Exact count and sample snippets of any `\u2014` (em-dash) or `\u2013` (en-dash). |
 | Secret Leak Guard | Touched text files | Regex checks for 7 credential patterns (`21st_sk_`, `figd_`, `sbp_`, `sk-ant-`, `ghp_`/`gho_`, `AIzaSy`, private key PEM headers). |
-| Static Syntax and Lint | `.json`, `.py` touched files | `json.loads()`, `ast.parse()`, and `ruff check --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
+| Static Syntax and Lint | `.json`, `.py` touched files | `json.loads()`, `ast.parse()`, and `ruff check --no-cache --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
 | Visual Artifact Check | Declared `rendered_artifacts` | Confirms each file exists on disk, is non-empty, and matches `VISUAL_ARTIFACT_EXTS` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.gif`, `.mp4`, `.mov`, `.pdf`). |
 | Change Digest | Git tree diff or non-Git backup diff | Builds compact changed-file hunk summaries, inline diffs, and `git diff --stat` (`build_preflight_change_digest`). |
 | Animation Fluidity Probe | `.webp`, `.gif`, `.webm`, `.mp4`, `.mov` | Native RIFF/ANMF WebP header parser, Pillow GIF frame parser, or `ffprobe`; on animation tasks flags choppy assets (`< 20` frames or `< 15.0` fps). |
@@ -214,7 +216,7 @@ Before invoking any Judge, `run_local_preflight_probes()` executes objective loc
 
 ### 2. Independent Multi-Judge Panel
 
-Judges audit strictly read-only from preflight probes, changed-line digests, and visual PNGs (`read_file`), without re-running heavy builds or renders:
+On visual runs with verified rendered artifacts, FoxSwarm emits `final_render_ready` before Jury scoring so the live monitor can open its Final Render viewer and scoped feedback composer (`jury_notes.jsonl`, injected automatically into Jury and Improver rounds). Judges audit strictly read-only from preflight probes, changed-line digests, scoped user Jury notes, and visual PNGs (`read_file`), without re-running heavy builds or renders:
 
 - **`judges_count == 1`**: Single `Full Jury Judge` (`devil_model`).
 - **`judges_count == 2` (standard)**:

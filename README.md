@@ -222,7 +222,7 @@ node sidecars/foxswarm/main.mjs --standalone --port 4389
 node --test tests/backend_core.test.mjs
 
 # Run Python orchestrator, Jury & hygiene test suite
-python skills/foxswarm/scripts/test_foxswarm.py
+python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a pull request.

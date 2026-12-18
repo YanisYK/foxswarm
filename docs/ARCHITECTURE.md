@@ -89,7 +89,7 @@ When a user triggers `/foxswarm`, the host orchestrator emits an uncollapsed lau
 
 `foxswarm_workflow.py` dynamically resolves and loads `foxswarm_core.py` via `importlib.util.spec_from_file_location` with zero hardcoded user paths, checking in order:
 1. Explicit workflow overrides: `args["foxswarm_core_path"]`, `args["arena_core_path"]`, or `FOXSWARM_CORE_PATH`.
-2. Sibling file beside `foxswarm_workflow.py` (`foxswarm_core.py` or legacy `arena_core.py`).
+2. Sibling `foxswarm_core.py` beside `foxswarm_workflow.py`.
 3. Standard plugin and global skill directories under `~/.gemini/config/plugins/*/skills/foxswarm/scripts/` and `~/.gemini/config/skills/foxswarm/scripts/`.
 
 `foxswarm_core.py` uses only the Python standard library (`ast`, `ctypes`, `difflib`, `fnmatch`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `tempfile`, `unicodedata`). Opportunistic tools (`ruff`, `playwright`, `ffmpeg`, `ffprobe`, `PIL`) are detected dynamically and degrade cleanly when absent.
@@ -151,9 +151,9 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 `safe_run_agent()` and `safe_call_stateful_agent()` wrap every Antigravity `agent(...)` invocation with four resilience layers:
 
 1. **Worker Type Routing (`resolve_worker_type_name`)**: Routes read-only intermediate group synthesis (`stage_2_semi`) to the sandboxed `research` agent type whenever no write or external access is required; automatically falls back once to `self` if the host harness rejects `type_name`.
-2. **Workspace Fallback (`is_workspace_share_error`)**: If an isolated `share` workspace cannot be provisioned (for example, unsupported worktree or non-Git folder), retries once on `inherit` with explicit patch-only instructions so shared files are never edited concurrently.
+2. **Workspace Fallback (`is_workspace_share_error`)**: If `share` workspace mode cannot be provisioned (for example, unsupported worktree or non-Git folder), retries once on `inherit` with explicit patch-only instructions so shared files are never edited concurrently.
 3. **Transient Transport Retry (`is_transient_transport_error`)**: Retries transient network/API faults (HTTP 404/429/500/502/503/504, rate limits, connection resets, deadline exceeded) up to `2` times with exponential backoff (`2s`, `4s`).
-4. **Active Stall Watchdog (`await_with_stall_watchdog`)**: Polls the in-flight worker's `transcript.jsonl` file signature `(st_mtime_ns, st_size)` via `find_agent_transcript_file` (resolved by `conversation_id` or `[ARENA_TAG run=<run_id> agent=<agent_key>]` header scan) every `10.0s` (clamped to `<= stall_timeout_s / 3.0`).
+4. **Active Stall Watchdog (`await_with_stall_watchdog` + `SharedTranscriptPoller`)**: Uses a run-scoped O(1) `SharedTranscriptPoller` backed by `scan_agent_transcripts_batch` (one shared `brain_dir` scan per `10.0s` poll tick across all concurrent workers, tracking both `transcript.jsonl` and `transcript_full.jsonl` `(st_mtime_ns, st_size)` signatures via `conversation_id` or `[ARENA_TAG run=<run_id> agent=<agent_key>]` with bounded head-tag caching) and separates `initial_think_timeout_s` from post-activity `stall_timeout_s`.
 
 | Phase | Standard Stall Timeout | Standard Hard Timeout | Heavy Media (`video_motion` / `3d_webgl`) Stall | Heavy Media Hard |
 | --- | --- | --- | --- | --- |
@@ -256,7 +256,7 @@ The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
 
 ### Data Sources and `statKey` Caching
 
-1. **Run Directories (`resolveRunsDirs`)**: Checks `FOXSWARM_RUNS_DIR` / `ARENA_RUNS_DIR`, or searches `~/.gemini/foxswarm/runs`, `<pluginRoot>/skills/foxswarm/runs`, `~/.gemini/config/skills/foxswarm/runs`, and legacy `max-quality-arena` directories.
+1. **Run Directories (`resolveRunsDirs`)**: Checks `FOXSWARM_RUNS_DIR` / `ARENA_RUNS_DIR`, or searches `~/.gemini/foxswarm/runs`, `<pluginRoot>/skills/foxswarm/runs`, `~/.gemini/config/skills/foxswarm/runs`, and backward-compatible fallback run directories.
 2. **Agent Transcripts (`BRAIN_DIR`)**: Reads `~/.gemini/antigravity/brain/<convId>/.system_generated/logs/transcript.jsonl`.
 3. **Conversation Titles (`getConversationTitle`)**: Checks `<appData>/annotations/<convId>.pbtxt` first (decoding octal UTF-8 escape sequences via `decodePbtxtString` so live renames appear immediately), falling back to a read-only `node:sqlite` (`DatabaseSync(..., { readOnly: true })`) query on `<appData>/conversation_summaries.db`.
 

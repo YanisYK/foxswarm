@@ -18,7 +18,7 @@ Use the structured templates in [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE
 
 ## Local Setup
 
-Prerequisites: Node.js >= 22.5 (required for built-in `node:sqlite`), Python 3.12+, and [Bun](https://bun.sh) (required when rebuilding `ui/foxswarm.html` via `node ui/build_ui.mjs`).
+Prerequisites: Node.js >= 22.5 (required for built-in `node:sqlite`), Python >= 3.10 (3.12+ matches CI), and [Bun](https://bun.sh) (required when rebuilding `ui/foxswarm.html` via `node ui/build_ui.mjs`).
 
 ```bash
 git clone https://github.com/YanisYK/foxswarm.git
@@ -44,7 +44,7 @@ node ui/build_ui.mjs
 
 ```bash
 node --test tests/backend_core.test.mjs
-python skills/foxswarm/scripts/test_foxswarm.py
+python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
 ## Code and Documentation Standards
@@ -52,7 +52,7 @@ python skills/foxswarm/scripts/test_foxswarm.py
 - **Portability**: keep `skills/foxswarm/` zero-dependency and portable across Windows, macOS, and Linux. Never hardcode local user paths, machine-specific directories, or credentials.
 - **UI and bundle invariants**: preserve all static UI and bundle invariants checked by `tests/backend_core.test.mjs`, and commit the rebuilt UI bundle whenever `ui/` sources change.
 - **Copy and punctuation**: write public documentation, UI copy, and logs in clear English using standard punctuation (`:`, `,`, `.`, `·`, or `-`). Do not use em-dashes or en-dashes.
-- **Configuration and links**: keep all YAML files under `.github/` parseable with `pyyaml`, and ensure relative Markdown links across `README.md`, `CONTRIBUTING.md`, and `docs/` resolve cleanly.
+- **Configuration and links**: keep all YAML files under `.github/` parseable with `pyyaml`, and ensure relative Markdown links across `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and `docs/` resolve cleanly.
 
 ## Pull Request Checklist
 
@@ -61,7 +61,7 @@ Pull requests follow [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEM
 - [ ] Scope is focused on one cohesive change aligned with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - [ ] `node ui/build_ui.mjs` (with Bun installed) was run if any file under `ui/` changed.
 - [ ] `node --test tests/backend_core.test.mjs` passes locally.
-- [ ] `python skills/foxswarm/scripts/test_foxswarm.py` passes locally.
+- [ ] `python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"` passes locally.
 - [ ] All YAML files under `.github/` are valid and all relative Markdown links resolve.
 - [ ] Zero hardcoded user paths, secrets, em-dashes, or en-dashes were introduced.
 - [ ] User-facing changes are noted in [CHANGELOG.md](CHANGELOG.md) when applicable, and verification output is included in the PR description.

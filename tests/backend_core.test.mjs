@@ -8100,4 +8100,82 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
       }
     }
   });
+
+  it('(f) enforces README/Overview hygiene, 4-domain accelerators, relative link resolution & manifest version alignment', () => {
+    const plugin = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
+    const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
+    const readmeRaw = readFileSync(join(pluginRoot, 'README.md'));
+    const readme = readmeRaw.toString('utf8');
+    eq(plugin.version, '1.2.0');
+    eq(pkg.version, plugin.version);
+    ok(readme.includes(`v${plugin.version}`), `README.md must reference v${plugin.version} matching plugin.json`);
+
+    const auditedRelPaths = [
+      ['README.md'],
+      ['plugin.json'],
+      ['package.json'],
+      ['skills', 'foxswarm', 'SKILL.md'],
+      ['CHANGELOG.md'],
+      ['CONTRIBUTING.md'],
+      ['SECURITY.md'],
+      ['docs', 'ARCHITECTURE.md'],
+      ['docs', 'WORKFLOW_STAGES.md'],
+      ['docs', 'TROUBLESHOOTING.md'],
+    ];
+    const bannedRefs = [
+      /\borcaslicer\b/i,
+      /\bopenscad\b/i,
+      /\bgodot-mcp\b/i,
+      /\bgoogle-flow\b/i,
+      /\bgame-feel\b/i,
+      /`cad`/i,
+      /isolated\s+`?share`?\s+workspaces?/i,
+      /Swarm-Grade\s+Markdown\s+Sub-Agent\s+Briefs/i,
+      /Markdown\s+Sub-Agent\s+Briefs/i,
+      /\bArena\s+Studio\b/i,
+      /\bmax-quality-arena\b/i,
+    ];
+    for (const segs of auditedRelPaths) {
+      const abs = join(pluginRoot, ...segs);
+      if (!existsSync(abs)) continue;
+      const raw = readFileSync(abs);
+      const txt = raw.toString('utf8');
+      const relLabel = segs.join('/');
+      eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${relLabel} must not have UTF-8 BOM`);
+      eq(/[\u2013\u2014]/.test(txt), false, `${relLabel} must contain 0 em/en dashes`);
+      eq(personalPathRe.test(txt), false, `${relLabel} must contain 0 personal paths`);
+      if (relLabel === 'README.md' || relLabel === 'plugin.json' || relLabel === 'package.json' || relLabel.startsWith('docs/')) {
+        for (const re of bannedRefs) {
+          eq(re.test(txt), false, `${relLabel} must not match stale pattern ${re}`);
+        }
+      }
+    }
+
+    for (const domain of ['**Web, UI & Design**', '**Engineering & Codebases**', '**Video, Motion & Audio**', '**3D & Interactive WebGL**']) {
+      ok(readme.includes(domain), `README.md missing curated accelerator domain ${domain}`);
+    }
+    eq(/\|\s*\*\*Mobile\b/i.test(readme), false, 'README.md must not include a Mobile accelerator row');
+    eq(/\|\s*\*\*Backend\s*&\s*Cloud\b/i.test(readme), false, 'README.md must not include a Backend & Cloud accelerator row');
+
+    const linkFiles = [
+      join(pluginRoot, 'README.md'),
+      ...['ARCHITECTURE.md', 'WORKFLOW_STAGES.md', 'TROUBLESHOOTING.md'].map((n) => join(pluginRoot, 'docs', n)).filter((p) => existsSync(p)),
+    ];
+    for (const mdPath of linkFiles) {
+      const stripped = readFileSync(mdPath, 'utf8').replace(/```[\s\S]*?```/g, '').replace(/`[^`\r\n]+`/g, '');
+      for (const m of stripped.matchAll(/\[[^\]]*\]\(([^)\s]+)[^)]*\)/g)) {
+        const href = m[1].trim();
+        if (/^(?:https?:|mailto:|sidecar:|#)/i.test(href)) continue;
+        const target = href.split('#')[0].split('?')[0];
+        if (!target) continue;
+        ok(existsSync(join(dirname(mdPath), target)), `Broken relative link "${href}" in ${mdPath}`);
+      }
+      for (const m of stripped.matchAll(/\bsrc="([^"]+)"/gi)) {
+        const src = m[1].trim();
+        if (/^(?:https?:|data:)/i.test(src)) continue;
+        const target = src.split('#')[0].split('?')[0];
+        ok(existsSync(join(dirname(mdPath), target)), `Broken local image/media src "${src}" in ${mdPath}`);
+      }
+    }
+  });
 });
