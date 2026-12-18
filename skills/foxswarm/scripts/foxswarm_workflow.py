@@ -11,8 +11,11 @@ import asyncio
 import importlib.util
 import json
 import os
+import pathlib
 import shutil
+import sys
 import tempfile
+import threading
 import time
 
 # ---------------------------------------------------------------------------
@@ -53,11 +56,46 @@ def _resolve_foxswarm_core_path():
 
 
 _core_path = _resolve_foxswarm_core_path()
+_scripts_dir = pathlib.Path(_core_path).resolve().parent
+if str(_scripts_dir) not in sys.path:
+    sys.path.append(str(_scripts_dir))
 _core_spec = importlib.util.spec_from_file_location("foxswarm_core", _core_path)
 if _core_spec is None or _core_spec.loader is None:
     raise RuntimeError(f"Unable to load FoxSwarm core module from {_core_path}")
 arena_core = importlib.util.module_from_spec(_core_spec)
+sys.modules.setdefault("foxswarm_core", arena_core)
 _core_spec.loader.exec_module(arena_core)
+
+
+_SIBLING_LOAD_LOCK = threading.RLock()
+
+
+def _load_sibling_module(module_name):
+    """Load a sibling FoxSwarm module relative to foxswarm_core.py regardless of CWD."""
+    loader = getattr(arena_core, "load_sibling_module", None)
+    if callable(loader):
+        mod = loader(module_name)
+        if mod is not None:
+            return mod
+    with _SIBLING_LOAD_LOCK:
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            return existing
+        mod_path = _scripts_dir / f"{module_name}.py"
+        if not mod_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(module_name, str(mod_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except (ImportError, OSError, SyntaxError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            sys.modules.pop(module_name, None)
+            log(f"[SIBLING-LOAD] Optional sibling module '{module_name}' failed to load: {type(exc).__name__}: {exc}")
+            return None
+        return mod
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +180,14 @@ is_video_studio = "video_motion" in set(active_studios)
 filtered_skills_index = arena_core.filter_skills_index_for_studios(
     skills_index_text, studio_blend, task_text=raw_task, max_entries=44
 )
-past_lessons = arena_core.load_memory_lessons(active_studios=active_studios, max_chars=3500)
+_ws_rel_files = sorted(workspace_facts.get("rel_paths") or [])[:64] if isinstance(workspace_facts, dict) else []
+past_lessons = arena_core.load_memory_lessons(
+    active_studios=active_studios,
+    max_chars=3500,
+    raw_task=raw_task,
+    files_touched=_ws_rel_files or None,
+    top_k=5,
+)
 studio_rules_brief = arena_core.format_studio_rules_brief(studio_blend)
 studio_rules_text = arena_core.render_studio_rules_text(studio_rules_brief)
 champion_rules_brief = arena_core.format_studio_rules_brief(studio_blend, keyframes_first=is_video_studio)
@@ -1205,6 +1250,8 @@ def _deliverable_text(candidate):
 
 _git_ok, _git_top = arena_core.detect_git_repo_root(cwd) if (apply_to_workspace and git_safety) else (False, None)
 git_enabled = bool(_git_ok)
+git_root = _git_top if git_enabled else None
+share_ok, share_reason = arena_core.can_use_workspace_share(cwd, git_enabled=git_enabled, git_root=git_root)
 fast_start_pack = (
     arena_core.build_fast_start_director_pack(
         raw_task=raw_task,
@@ -1230,11 +1277,12 @@ exec_plan = arena_core.resolve_execution_mode(
     git_enabled=git_enabled,
     requested_mode=requested_execution_mode,
     director_mode=fast_start_pack.get("execution_mode") if fast_start_pack else None,
+    work_dir=cwd,
+    git_root=git_root,
 )
 execution_mode = exec_plan["mode"]
 if execution_mode == "focused" and competitors_count == 1 and explicit_judges_arg is None and judges_count < 2:
     judges_count = 2
-git_root = _git_top if git_enabled else None
 temp_git_dir = tempfile.mkdtemp(prefix="arena_git_") if git_enabled else None
 temp_git_index = os.path.join(temp_git_dir, "index") if temp_git_dir else None
 pre_run_git_tree = None
@@ -1651,6 +1699,8 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         git_enabled=git_enabled,
         requested_mode=requested_execution_mode,
         director_mode=director_pack.get("execution_mode"),
+        work_dir=cwd,
+        git_root=git_root,
     )
     execution_mode = exec_plan["mode"]
     is_parallel_builders = execution_mode == "parallel_builders"
@@ -1659,9 +1709,35 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         enable_visual_ab = False
     if (is_focused_single or len(angles) >= 5) and explicit_judges_arg is None and judges_count < 2:
         judges_count = 2
-    _can_disjoint = is_parallel_builders and apply_to_workspace and workspace_mode == "inherit"
-    disjoint_check = arena_core.are_track_scopes_disjoint(angles, cwd) if _can_disjoint else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
-    direct_disjoint_write = bool(_can_disjoint and (disjoint_check or {}).get("disjoint"))
+    _can_disjoint = is_parallel_builders and apply_to_workspace and (
+        workspace_mode == "inherit" or (workspace_mode == "share" and not share_ok)
+    )
+    disjoint_check = (
+        arena_core.are_track_scopes_disjoint(angles, cwd)
+        if _can_disjoint
+        else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
+    )
+    explicit_safety_waived = bool(
+        args.get("git_safety") is False and args.get("backup_safety") is False
+    )
+    nongit_backup_ready = bool(
+        not git_enabled and apply_to_workspace and backup_safety and os.path.isdir(cwd)
+    )
+    _ddw_ok, direct_disjoint_reason = arena_core.resolve_direct_disjoint_write(
+        apply_to_workspace,
+        is_parallel_builders,
+        disjoint_check,
+        git_enabled,
+        nongit_backup_ready,
+    )
+    if (
+        not _ddw_ok
+        and explicit_safety_waived
+        and direct_disjoint_reason in ("no_rollback_safety", "no_safety_backup")
+    ):
+        _ddw_ok = True
+        direct_disjoint_reason = "explicit_safety_waived"
+    direct_disjoint_write = bool(_can_disjoint and _ddw_ok)
     focused_scope_check = arena_core.are_track_scopes_disjoint(angles, cwd) if (is_focused_single and apply_to_workspace) else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
     focused_resolved_paths = list(focused_scope_check.get("resolved_paths") or []) if focused_scope_check.get("disjoint") else []
     if direct_disjoint_write:
@@ -1674,12 +1750,17 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             requested_mode=requested_execution_mode,
             director_mode=director_pack.get("execution_mode"),
             disjoint_scopes=True,
+            work_dir=cwd,
+            git_root=git_root,
         )
     comp_workspace = (
         exec_plan["effective_workspace"]
         if (is_parallel_builders or is_focused_single)
         else (workspace_mode if apply_to_workspace else "inherit")
     )
+    if comp_workspace == "share" and not share_ok:
+        log(f"[FASTPATH] Skipping workspace='share' in 0ms ({share_reason}); using workspace='inherit'.")
+        comp_workspace = "inherit"
     heavy_local = apply_to_workspace and comp_workspace in ("branch", "share")
     if len(angles) >= 20:
         free_ram_gb = arena_core.get_free_ram_gb()
@@ -1725,6 +1806,32 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     bench_standards_line = "; ".join(
         arena_core.strip_long_dashes(str(s)) for s in (benchmark_rubric_brief.get("reference_standards") or [])[:4]
     )
+    _mem_lead_cap = 450 if len(angles) >= 8 else 800
+    _smart_mem_lead_raw = arena_core._strip_raw_md_symbols(
+        arena_core.load_memory_lessons(
+            active_studios=active_studios,
+            max_chars=_mem_lead_cap,
+            raw_task=task,
+            files_touched=_ws_rel_files or None,
+            top_k=5,
+            include_permanent=False,
+        )
+    )
+    _smart_mem_spec_raw = (
+        arena_core.truncate_clean_boundary(_smart_mem_lead_raw, 550)
+        if _smart_mem_lead_raw
+        else ""
+    )
+    smart_memory_specialist_block = (
+        f"\nRelevant Prior Lessons (Top Stack-Matched)\n{_smart_mem_spec_raw}\n"
+        if _smart_mem_spec_raw
+        else ""
+    )
+    smart_memory_lead_block = (
+        f"\nRelevant Prior Lessons (Top Stack-Matched)\n{_smart_mem_lead_raw}\n"
+        if _smart_mem_lead_raw
+        else ""
+    )
 
     emit_live(
         "plan_ready",
@@ -1746,7 +1853,9 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             "execution_mode": execution_mode,
             "execution_mode_reason": exec_plan["reason"],
             "effective_workspace": comp_workspace,
+            "share_capable": share_ok,
             "direct_disjoint_write": direct_disjoint_write,
+            "direct_disjoint_reason": direct_disjoint_reason,
             "shared_contracts_count": len(shared_contracts),
             "fast_start": fast_start_enabled,
             "fast_start_sharpen_fallback": fast_start_needs_sharpen,
@@ -1947,6 +2056,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     waves_run = int(state.get("waves_run", 0) or 0)
     total_succeeded = 0
     total_failed = 0
+    any_pipelined_used = bool(state.get("pipelined_group_synthesis_used", False))
     ab_visual_decision = state.get("ab_visual_decision")
     visual_ab_dir = os.path.join(runs_dir, run_id, "visual_ab")
 
@@ -1988,8 +2098,88 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             workspace_dirty_unverified = True
         stage2_followup_block = await poll_live_followups("stage_2_compete")
         focused_jury_notes_block = arena_core.format_jury_notes_block(arena_core.load_jury_notes(run_dir)) if is_focused_single else ""
+        group_synth_threshold = arena_core.resolve_group_synthesis_threshold(
+            direct_disjoint_write=direct_disjoint_write
+        )
+        _pipeline_mod = _load_sibling_module("foxswarm_pipeline")
+        _pipeline_fn = getattr(_pipeline_mod, "run_wave_with_pipelined_groups", None) if _pipeline_mod is not None else None
+
+        async def _run_group_synth_for_pass(pass_num, g_idx, g_entries):
+            group_track_index = arena_core.format_track_index_for_prompt(
+                g_entries,
+                heading_prefix="Builder" if is_parallel_builders else "Specialist",
+            )
+            group_intro = (
+                f"Role: Group Integrator #{g_idx} (Pass {pass_num})\n\n"
+                f"Audit compatibility across these {len(g_entries)} builders already edited on disk, flag contract drift, and condense into ONE concise group report."
+                if direct_disjoint_write
+                else f"Role: Group Integrator #{g_idx} (Pass {pass_num})\n\n"
+                f"Verify cross-module interface compatibility across these {len(g_entries)} parallel module builders, "
+                "reconcile any contract or file-boundary conflict, and combine all disjoint patches losslessly "
+                "into ONE clean group patch set for the Lead Integrator."
+                if is_parallel_builders
+                else f"Role: Group Synthesizer #{g_idx} (Pass {pass_num})\n\n"
+                f"Fuse every concrete breakthrough, architectural choice, and ready-to-apply code/design detail from these "
+                f"{len(g_entries)} parallel specialists into ONE dense, lossless group blueprint."
+            )
+            return await safe_run_agent(
+                "stage_2_semi",
+                f"""{group_intro}
+
+Mission & Project Dossier
+- Goal: {goal_line}
+- Look-Dev bar: {look_dev_brief}
+{opt_brief_line}
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}
+Group #{g_idx} Track Files ({len(g_entries)} Agents, Read Every File via read_file)
+{group_track_index}
+
+Constraints & Isolation
+- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{speed_rule_semi}
+- DON'T summarize from the index alone or drop concrete file paths, line numbers, unified diffs, edge-case fixes, or test assertions. INSTEAD call read_file on every listed track file above and merge all compatible decisions/patches within 2,000 words, flagging any cross-module conflict explicitly. BECAUSE Lead Integrator/Synthesizer relies on your group output with zero lost details.
+- DON'T emit em-dashes or en-dashes. INSTEAD use short hyphens, colons, or commas. BECAUSE long dashes fail automated quality gates.
+""",
+                competitor_schema,
+                role=(
+                    f"Group Integrator P{pass_num} · G{g_idx}"
+                    if is_parallel_builders
+                    else f"Group Synth P{pass_num} · G{g_idx}"
+                ),
+                workspace="inherit",
+                model=model_tier,
+                retries=0,
+                detail_fr=(
+                    f"Integrating module group {g_idx} ({len(g_entries)} builders) in read-only sandbox"
+                    if is_parallel_builders
+                    else f"Condensing group {g_idx} ({len(g_entries)} agents) in read-only sandbox"
+                ),
+                type_name=arena_core.resolve_worker_type_name("stage_2_semi"),
+            )
+
         all_candidates = []
         stalled_or_failed_tracks = []
+        pipelined_group_candidates = []
+        pipelined_unbatched_entries = []
+        pipelined_unbatched_candidates = []
+        non_pipelined_wave_winners = []
+        _pipe_track_seq = [0]
+        _pipe_group_seq = [0]
+        _pipe_semi_emitted = [False]
+        _pipe_cand_by_path = {}
+
+        def _write_one_pipeline_track(cand):
+            _pipe_track_seq[0] += 1
+            entry = arena_core.write_single_track_entry(
+                run_id,
+                cand,
+                _pipe_track_seq[0],
+                prefix="track",
+                runs_dir=runs_dir,
+            )
+            _pipe_cand_by_path[entry["file_path"]] = cand
+            return entry
+
         pending_angles = list(angles)
         waves_run = 0
         while pending_angles:
@@ -2109,7 +2299,7 @@ Deliverable Contract
 {focused_req_block}{scoped_contracts_block}{focused_proof_block}
 Look-Dev & Quality Bar
 {look_dev_snippet}
-{curated_vocab_block}{grounding_block}
+{curated_vocab_block}{grounding_block}{smart_memory_specialist_block}
 Working Rules
 {isolation_line}
 {active_speed_rule}
@@ -2133,19 +2323,174 @@ Working Rules
                     ),
                 )
 
-            outcomes = await parallel(list(enumerate(wave_angles)), run_comp)
-            if comp_workspace != "inherit" and any(o.get("workspace_fallback") for o in outcomes):
+            _use_pipeline = bool(
+                not is_focused_single
+                and len(angles) > group_synth_threshold
+                and len(wave_angles) >= 8
+                and callable(_pipeline_fn)
+            )
+            wave_pipelined_used = False
+            if _use_pipeline:
+                _angle_idx_by_id = {id(a): i for i, a in enumerate(wave_angles)}
+
+                async def _pipeline_run_comp(*fn_args):
+                    if len(fn_args) == 2:
+                        idx_a, ang_a = fn_args[0], fn_args[1]
+                    elif (
+                        len(fn_args) == 1
+                        and isinstance(fn_args[0], (tuple, list))
+                        and len(fn_args[0]) == 2
+                        and isinstance(fn_args[0][0], int)
+                    ):
+                        idx_a, ang_a = fn_args[0]
+                    else:
+                        ang_a = fn_args[0]
+                        idx_a = _angle_idx_by_id.get(id(ang_a), 0)
+                    return await run_comp((idx_a, ang_a))
+
+                def _unwrap_pipe_cand(obj):
+                    if isinstance(obj, dict) and obj.get("ok") is True and isinstance(obj.get("value"), dict):
+                        return obj["value"]
+                    return obj
+
+                def _pipeline_write_track(*fn_args, **fn_kwargs):
+                    if len(fn_args) == 1 and isinstance(fn_args[0], list):
+                        return [_write_one_pipeline_track(_unwrap_pipe_cand(c)) for c in fn_args[0]]
+                    cand = fn_kwargs.get("candidate")
+                    if cand is None:
+                        if len(fn_args) >= 3:
+                            cand = fn_args[2]
+                        elif len(fn_args) == 2:
+                            cand = fn_args[1]
+                        elif fn_args:
+                            cand = fn_args[0]
+                    return _write_one_pipeline_track(_unwrap_pipe_cand(cand))
+
+                async def _pipeline_run_group(*fn_args):
+                    if len(fn_args) == 2:
+                        g_raw = list(fn_args[1])
+                    elif (
+                        len(fn_args) == 1
+                        and isinstance(fn_args[0], (tuple, list))
+                        and len(fn_args[0]) == 2
+                        and isinstance(fn_args[0][0], int)
+                        and isinstance(fn_args[0][1], (list, tuple))
+                    ):
+                        g_raw = list(fn_args[0][1])
+                    else:
+                        g_raw = list(fn_args[0])
+                    _pipe_group_seq[0] += 1
+                    g_idx_p = _pipe_group_seq[0]
+                    g_entries_p = [
+                        e if (isinstance(e, dict) and e.get("file_path")) else _write_one_pipeline_track(e)
+                        for e in g_raw
+                    ]
+                    if not _pipe_semi_emitted[0]:
+                        _pipe_semi_emitted[0] = True
+                        emit_live(
+                            "phase_started",
+                            {
+                                "stage_id": "stage_2_semi",
+                                "stage_label": (
+                                    "Pipelined Group Integration (Pass 1)"
+                                    if is_parallel_builders
+                                    else "Pipelined Group Synthesis (Pass 1)"
+                                ),
+                                "progress_pct": 46,
+                                "detail_fr": (
+                                    "Streaming completed batches of 8-10 specialists into Group Integrators concurrently"
+                                    if is_parallel_builders
+                                    else "Streaming completed batches of 8-10 specialists into Group Synthesizers concurrently"
+                                ),
+                            },
+                        )
+                    return await _run_group_synth_for_pass(1, g_idx_p, g_entries_p)
+
+                pipe_res = await _pipeline_fn(
+                    wave_angles,
+                    _pipeline_run_comp,
+                    _pipeline_run_group,
+                    _pipeline_write_track,
+                    group_min=8,
+                    group_max=10,
+                    enable_pipelining=True,
+                )
+                outcomes = [
+                    o if isinstance(o, dict) else {"ok": False, "error": repr(o)}
+                    for o in ((pipe_res or {}).get("outcomes") or [])
+                ]
+                wave_pipelined_used = bool((pipe_res or {}).get("pipelined_used"))
+                if wave_pipelined_used:
+                    any_pipelined_used = True
+                    for pg_i, pg in enumerate((pipe_res or {}).get("pipelined_groups") or [], start=1):
+                        if not isinstance(pg, dict):
+                            continue
+                        pg_entries = list(pg.get("entries") or pg.get("group_entries") or [])
+                        pg_out = (
+                            pg.get("outcome")
+                            if isinstance(pg.get("outcome"), dict)
+                            else (pg.get("result") if isinstance(pg.get("result"), dict) else pg)
+                        )
+                        if pg_out.get("ok") and isinstance(pg_out.get("value"), dict):
+                            pipelined_group_candidates.append(pg_out["value"])
+                        elif "ok" not in pg_out and ("solution" in pg_out or "summary" in pg_out):
+                            pipelined_group_candidates.append(pg_out)
+                        else:
+                            for raw_e in pg_entries:
+                                if isinstance(raw_e, dict) and raw_e.get("file_path"):
+                                    pipelined_unbatched_entries.append(raw_e)
+                                    pipelined_unbatched_candidates.append(
+                                        _pipe_cand_by_path.get(raw_e["file_path"], raw_e)
+                                    )
+                            g_names = ", ".join(
+                                str(e.get("angle_name") or f"Track {e.get('index', '?')}")
+                                for e in pg_entries[:6]
+                                if isinstance(e, dict)
+                            )
+                            g_files = ", ".join(
+                                str(e.get("file_path") or "")
+                                for e in pg_entries[:6]
+                                if isinstance(e, dict) and e.get("file_path")
+                            )
+                            stalled_or_failed_tracks.append({
+                                "name": f"Pipelined Group W{w_idx} G{pg_i}" + (f" ({len(pg_entries)} tracks: {g_names})" if pg_entries else ""),
+                                "owned_scope": g_files,
+                                "deliverable_contract": "Inspect listed track files via read_file and integrate their changes directly.",
+                                "stalled": bool(pg_out.get("stalled")),
+                                "reason": arena_core.truncate_clean_boundary(
+                                    str(pg_out.get("error") or "pipelined group synthesis failed"), 160
+                                ),
+                            })
+                    for ub in (pipe_res or {}).get("unbatched_entries") or []:
+                        if isinstance(ub, dict) and ub.get("file_path"):
+                            pipelined_unbatched_entries.append(ub)
+                            pipelined_unbatched_candidates.append(_pipe_cand_by_path.get(ub["file_path"], ub))
+                        elif isinstance(ub, dict):
+                            ub_entry = _write_one_pipeline_track(ub)
+                            pipelined_unbatched_entries.append(ub_entry)
+                            pipelined_unbatched_candidates.append(ub)
+            else:
+                outcomes = await parallel(list(enumerate(wave_angles)), run_comp)
+
+            outcomes = [
+                o if isinstance(o, dict) else {"ok": False, "error": repr(o)}
+                for o in (outcomes or [])
+            ]
+            if comp_workspace != "inherit" and any(isinstance(o, dict) and o.get("workspace_fallback") for o in outcomes):
                 log("[WORKSPACE-FALLBACK] Downgrading remaining waves to workspace='inherit'.")
                 comp_workspace = "inherit"
-            winners = [o["value"] for o in outcomes if o["ok"]]
+            winners = [o["value"] for o in outcomes if isinstance(o, dict) and o.get("ok") and "value" in o]
             for ang, out_item in zip(wave_angles, outcomes):
-                if not out_item.get("ok"):
+                if not (isinstance(out_item, dict) and out_item.get("ok")):
                     stalled_or_failed_tracks.append({
-                        "name": arena_core._strip_raw_md_symbols(ang.get("name") or out_item.get("label") or "Track"),
+                        "name": arena_core._strip_raw_md_symbols(ang.get("name") or (out_item.get("label") if isinstance(out_item, dict) else "") or "Track"),
                         "owned_scope": arena_core._strip_raw_md_symbols(ang.get("owned_scope") or ""),
                         "deliverable_contract": arena_core._strip_raw_md_symbols(ang.get("deliverable_contract") or ang.get("strategy") or ""),
-                        "stalled": bool(out_item.get("stalled")),
-                        "reason": arena_core.truncate_clean_boundary(str(out_item.get("error") or "failed"), 160),
+                        "stalled": bool(out_item.get("stalled")) if isinstance(out_item, dict) else False,
+                        "reason": arena_core.truncate_clean_boundary(
+                            str((out_item.get("error") if isinstance(out_item, dict) else repr(out_item)) or "failed"),
+                            160,
+                        ),
                     })
             total_succeeded += len(winners)
             total_failed += len(outcomes) - len(winners)
@@ -2162,6 +2507,8 @@ Working Rules
             )
             if winners:
                 all_candidates.extend(winners)
+                if not wave_pipelined_used:
+                    non_pipelined_wave_winners.extend(winners)
 
         if not all_candidates:
             if git_enabled and pre_run_git_tree:
@@ -2178,12 +2525,32 @@ Working Rules
                 workspace_dirty_unverified = False
             raise RuntimeError("All competitors failed.")
 
-        current_track_entries = arena_core.write_all_track_files(
-            run_id,
-            all_candidates,
-            prefix="track",
-            runs_dir=runs_dir,
-        )
+        if not is_focused_single and any_pipelined_used and pipelined_group_candidates:
+            for extra_w in non_pipelined_wave_winners:
+                extra_entry = _write_one_pipeline_track(extra_w)
+                pipelined_unbatched_entries.append(extra_entry)
+                pipelined_unbatched_candidates.append(extra_w)
+            group_track_entries = arena_core.write_all_track_files(
+                run_id,
+                pipelined_group_candidates,
+                prefix="group_p1_g",
+                runs_dir=runs_dir,
+            )
+            all_candidates = list(pipelined_group_candidates) + list(pipelined_unbatched_candidates)
+            current_track_entries = list(group_track_entries) + list(pipelined_unbatched_entries)
+            synth_pass = 1
+            log(
+                f"[PIPELINE] Concurrent Pass 1 condensed wave into {len(pipelined_group_candidates)} group(s) "
+                f"+ {len(pipelined_unbatched_entries)} unbatched track(s)."
+            )
+        else:
+            current_track_entries = arena_core.write_all_track_files(
+                run_id,
+                all_candidates,
+                prefix="track",
+                runs_dir=runs_dir,
+            )
+            synth_pass = 0
         if is_focused_single:
             spec_val = arena_core.sanitize_payload_dashes(all_candidates[0])
             spec_name = spec_val.get("angle_name") or angles[0].get("name") or "Focused Specialist"
@@ -2217,10 +2584,6 @@ Working Rules
 
         # Parallel intermediate group synthesis/integration (groups of 8-10):
         # > 18 in direct_disjoint_write mode (code is already on disk + reports are tiny), > 10 otherwise.
-        group_synth_threshold = arena_core.resolve_group_synthesis_threshold(
-            direct_disjoint_write=direct_disjoint_write
-        )
-        synth_pass = 0
         while len(all_candidates) > group_synth_threshold:
             synth_pass += 1
             groups = arena_core.partition_synthesis_groups(current_track_entries, min_group=8, max_group=10)
@@ -2248,57 +2611,7 @@ Working Rules
 
             async def run_group_synth(indexed_group):
                 g_idx, g_entries = indexed_group
-                group_track_index = arena_core.format_track_index_for_prompt(
-                    g_entries,
-                    heading_prefix="Builder" if is_parallel_builders else "Specialist",
-                )
-                group_intro = (
-                    f"Role: Group Integrator #{g_idx} (Pass {synth_pass})\n\n"
-                    f"Audit compatibility across these {len(g_entries)} builders already edited on disk, flag contract drift, and condense into ONE concise group report."
-                    if direct_disjoint_write
-                    else f"Role: Group Integrator #{g_idx} (Pass {synth_pass})\n\n"
-                    f"Verify cross-module interface compatibility across these {len(g_entries)} parallel module builders, "
-                    "reconcile any contract or file-boundary conflict, and combine all disjoint patches losslessly "
-                    "into ONE clean group patch set for the Lead Integrator."
-                    if is_parallel_builders
-                    else f"Role: Group Synthesizer #{g_idx} (Pass {synth_pass})\n\n"
-                    f"Fuse every concrete breakthrough, architectural choice, and ready-to-apply code/design detail from these "
-                    f"{len(g_entries)} parallel specialists into ONE dense, lossless group blueprint."
-                )
-                return await safe_run_agent(
-                    "stage_2_semi",
-                    f"""{group_intro}
-
-Mission & Project Dossier
-- Goal: {goal_line}
-- Look-Dev bar: {look_dev_brief}
-{opt_brief_line}
-{inline_req_block}{worker_workspace_block}{compact_contracts_block}
-Group #{g_idx} Track Files ({len(g_entries)} Agents, Read Every File via read_file)
-{group_track_index}
-
-Constraints & Isolation
-- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
-{speed_rule_semi}
-- DON'T summarize from the index alone or drop concrete file paths, line numbers, unified diffs, edge-case fixes, or test assertions. INSTEAD call read_file on every listed track file above and merge all compatible decisions/patches within 2,000 words, flagging any cross-module conflict explicitly. BECAUSE Lead Integrator/Synthesizer relies on your group output with zero lost details.
-- DON'T emit em-dashes or en-dashes. INSTEAD use short hyphens, colons, or commas. BECAUSE long dashes fail automated quality gates.
-""",
-                    competitor_schema,
-                    role=(
-                        f"Group Integrator P{synth_pass} · G{g_idx}"
-                        if is_parallel_builders
-                        else f"Group Synth P{synth_pass} · G{g_idx}"
-                    ),
-                    workspace="inherit",
-                    model=model_tier,
-                    retries=0,
-                    detail_fr=(
-                        f"Integrating module group {g_idx} ({len(g_entries)} builders) in read-only sandbox"
-                        if is_parallel_builders
-                        else f"Condensing group {g_idx} ({len(g_entries)} agents) in read-only sandbox"
-                    ),
-                    type_name=arena_core.resolve_worker_type_name("stage_2_semi"),
-                )
+                return await _run_group_synth_for_pass(synth_pass, g_idx, g_entries)
 
             group_outcomes = await parallel(list(enumerate(groups, start=1)), run_group_synth)
             reduced = []
@@ -2383,6 +2696,46 @@ Constraints & Isolation
         synth_followup_block = await poll_live_followups("stage_2_synth")
         synth_jury_notes_block = arena_core.format_jury_notes_block(arena_core.load_jury_notes(run_dir))
 
+        contract_drift_block = ""
+        if apply_to_workspace:
+            _drift_scopes = []
+            if disjoint_check.get("resolved_paths"):
+                _drift_scopes.extend(disjoint_check["resolved_paths"])
+            else:
+                for _ang in angles:
+                    for _tok in arena_core._split_scope_tokens(_ang.get("owned_scope")):
+                        _norm_p, _err = arena_core._normalize_scope_path(_tok, cwd=cwd)
+                        if _err == "ok" and _norm_p:
+                            _drift_scopes.append(_norm_p)
+            _drift_files = (
+                arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=_drift_scopes,
+                    exclude_dirs=[runs_dir],
+                    max_files=128,
+                )
+                if _drift_scopes
+                else []
+            )
+            if _drift_files:
+                try:
+                    _drift_report = await asyncio.to_thread(
+                        arena_core.check_cross_module_contracts, cwd, _drift_files
+                    )
+                    if isinstance(_drift_report, dict) and int(_drift_report.get("drift_count") or 0) > 0:
+                        _raw_drift = arena_core.format_contract_drift_block(_drift_report)
+                        if _raw_drift and _raw_drift.strip():
+                            contract_drift_block = "\n" + arena_core.strip_long_dashes(_raw_drift.strip()) + "\n"
+                        log(
+                            f"[CONTRACT-DRIFT] Detected {_drift_report['drift_count']} cross-module contract drift issue(s) "
+                            f"across {_drift_report.get('checked_files', len(_drift_files))} file(s) before Lead Integration."
+                        )
+                except Exception as _cd_exc:
+                    log(
+                        f"[CONTRACT-DRIFT] Skipped pre-integration contract scan: "
+                        f"{arena_core.strip_long_dashes(str(_cd_exc))[:120]}"
+                    )
+
         synth_header = (
             f"Role: Lead Integrator (Champion v1 · Direct Disk Integration)\n\n"
             f"Verify and integrate ALL {len(current_track_entries)} parallel modules ALREADY written on disk into ONE unified, verified Champion v1."
@@ -2399,7 +2752,7 @@ Constraints & Isolation
         synth_res = await safe_run_agent(
             "stage_2_synth",
             f"""{synth_header}
-{synth_followup_block}{synth_jury_notes_block}
+{contract_drift_block}{synth_followup_block}{synth_jury_notes_block}
 Execution Mandate
 {synth_action}
 - Goal: {goal_line}
@@ -2409,7 +2762,7 @@ Execution Mandate
 - Visual A/B: {visual_ab_rule}
 {video_fast_line}
 - Look-Dev bar: {look_dev_brief}
-{inline_req_block}{worker_workspace_block}{compact_contracts_block}{missing_tracks_block}
+{inline_req_block}{worker_workspace_block}{compact_contracts_block}{smart_memory_lead_block}{missing_tracks_block}
 {track_files_heading} ({len(current_track_entries)} Files, Read Every File via read_file)
 {lead_track_index}
 
@@ -2529,6 +2882,7 @@ Choose the strongest pixel direction and list up to 3 micro-details worth borrow
         state["ab_visual_decision"] = ab_visual_decision
         state["competitors_succeeded"] = total_succeeded
         state["waves_run"] = waves_run
+        state["pipelined_group_synthesis_used"] = any_pipelined_used
         persist_state(run_id, state)
         log(
             f"Champion v1 ready directly from focused specialist '{best_champion['merged_from'][0]}' (skipped Group Synthesis & Lead Integrator merge)."
@@ -2648,6 +3002,9 @@ Constraints & Isolation
     stagnation_count = 0
     last_preflight = {}
     preflight_probe_cache = {}
+    pre_jury_fix_used = bool(state.get("pre_jury_fix_used", False))
+    prev_round_visual_snapshots = dict(state.get("prev_round_visual_snapshots") or {})
+    prev_visual_round_idx = state.get("prev_visual_round_idx")
 
     if state.get("stage_3_completed_rounds"):
         start_round = int(state["stage_3_completed_rounds"]) + 1
@@ -2704,10 +3061,119 @@ Constraints & Isolation
             require_visual_proof=require_visual_proof,
             probe_cache=preflight_probe_cache,
         )
+        if round_idx == 1 and not pre_jury_fix_used and apply_to_workspace:
+            mech_gate = arena_core.classify_mechanical_preflight_blockers(preflight)
+            if isinstance(mech_gate, dict) and mech_gate.get("has_mechanical_blockers"):
+                pre_jury_fix_used = True
+                state["pre_jury_fix_used"] = True
+                mech_blockers = list(mech_gate.get("blockers") or [])
+                mech_fix_brief = arena_core.strip_long_dashes(str(mech_gate.get("fix_brief") or "").strip())
+                log(
+                    f"[PRE-JURY-FIX] {len(mech_blockers)} mechanical preflight blocker(s) detected before Round 1 Jury; "
+                    "running 1-shot fast mechanical fix pass."
+                )
+                emit_live(
+                    "phase_started",
+                    {
+                        "stage_id": "stage_3_pre_jury_fix",
+                        "stage_label": "Pre-Jury Mechanical Fix Pass",
+                        "progress_pct": 70,
+                        "detail_fr": f"Auto-fixing {len(mech_blockers)} deterministic mechanical blocker(s) before Round 1 Jury",
+                    },
+                )
+                _pre_scope_lines = ""
+                if is_focused_single and angles:
+                    _pf_own = arena_core._strip_raw_md_symbols(angles[0].get("owned_scope") or angles[0].get("name") or "")
+                    _pf_dnt = arena_core._strip_raw_md_symbols(angles[0].get("do_not_touch") or "")
+                    if _pf_own:
+                        _pre_scope_lines += f"\n- Owned scope (strict): {_pf_own}"
+                    if _pf_dnt:
+                        _pre_scope_lines += f"\n- Do not touch: {_pf_dnt}"
+                _pre_fix_bullets = arena_core.format_markdown_bullets(mech_blockers, max_item_chars=220)
+                _pre_fix_prompt = f"""Role: Pre-Jury Mechanical Auto-Fixer (1-Shot Gate)
+
+Resolve ONLY the deterministic mechanical preflight blockers listed below BEFORE Round 1 Jury runs. Do NOT redesign features, do NOT alter visual layout, and do NOT touch unrelated files.
+
+Mechanical Blockers Detected on Disk
+{_pre_fix_bullets}
+
+{mech_fix_brief}
+
+Mission Context
+- Goal: {goal_line}
+{opt_brief_line}{_pre_scope_lines}
+{worker_workspace_block}
+Constraints
+- Fix EVERY listed mechanical blocker (syntax/JSON/JS/TS error, em/en dash, personal user path leak, or secret leak) surgically.
+- Run 1 fast silent syntax/verification check on the modified files, keep existing files_touched and rendered_artifacts intact, and call finish immediately.
+- Zero em-dashes or en-dashes. Zero personal user paths.
+"""
+                pre_fix_res = await safe_run_agent(
+                    "stage_3_pre_jury_fix",
+                    _pre_fix_prompt,
+                    champion_schema,
+                    role="Pre-Jury Mechanical Fix",
+                    workspace="inherit",
+                    model=model_tier,
+                    retries=0,
+                    detail_fr="Fixing deterministic mechanical preflight blockers before Round 1 Jury",
+                )
+                if pre_fix_res["ok"] and isinstance(pre_fix_res.get("value"), dict):
+                    _prev_cand = current_candidate if isinstance(current_candidate, dict) else {}
+                    _fixed_cand = arena_core.sanitize_payload_dashes(pre_fix_res["value"])
+                    _fixed_cand["files_touched"] = arena_core._dedupe_str_list(
+                        list(_prev_cand.get("files_touched") or []) + list(_fixed_cand.get("files_touched") or [])
+                    )
+                    if not (_fixed_cand.get("rendered_artifacts") or []) and _prev_cand.get("rendered_artifacts"):
+                        _fixed_cand["rendered_artifacts"] = list(_prev_cand["rendered_artifacts"])
+                    if not (_fixed_cand.get("merged_from") or []) and _prev_cand.get("merged_from"):
+                        _fixed_cand["merged_from"] = list(_prev_cand["merged_from"])
+                    if not (_fixed_cand.get("ab_variants") or []) and _prev_cand.get("ab_variants"):
+                        _fixed_cand["ab_variants"] = list(_prev_cand["ab_variants"])
+                    current_candidate = _fixed_cand
+                    preflight = await asyncio.to_thread(
+                        arena_core.run_local_preflight_probes,
+                        cwd,
+                        files_touched=current_candidate.get("files_touched") or [],
+                        rendered_artifacts=current_candidate.get("rendered_artifacts") or [],
+                        active_studios=active_studios,
+                        apply_to_workspace=apply_to_workspace,
+                        git_root=git_root,
+                        temp_git_index=temp_git_index,
+                        base_tree_sha=pre_run_git_tree,
+                        raw_task=raw_task,
+                        backup_entries=pre_run_nongit_backup,
+                        run_id=run_id,
+                        round_idx=round_idx,
+                        runs_dir=runs_dir,
+                        require_visual_proof=require_visual_proof,
+                        probe_cache=preflight_probe_cache,
+                    )
+                    log("[PRE-JURY-FIX] Re-probed disk after 1-shot mechanical fix pass.")
         last_preflight = preflight
         emit_live("preflight_done", {"round": round_idx, **preflight})
 
         vis_verified = preflight["visual_artifacts"]["verified"]
+        # Strictly backstage Round N-1 vs Round N visual comparison sheets ONLY for Stage 3 Round 2+ Jury judges.
+        # NEVER added to rendered_artifacts, final_render_ready, or UI state.
+        backstage_visual_diff_block = ""
+        if round_idx >= 2 and prev_round_visual_snapshots and prev_visual_round_idx is not None and vis_verified:
+            try:
+                _diff_sheets = await asyncio.to_thread(
+                    arena_core.build_backstage_before_after_sheets,
+                    run_dir,
+                    int(prev_visual_round_idx),
+                    int(round_idx),
+                    prev_round_visual_snapshots,
+                    vis_verified,
+                )
+                if _diff_sheets:
+                    _raw_diff_block = arena_core.format_backstage_diff_block(_diff_sheets)
+                    if _raw_diff_block and _raw_diff_block.strip():
+                        backstage_visual_diff_block = "\n" + arena_core.strip_long_dashes(_raw_diff_block.strip()) + "\n"
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                backstage_visual_diff_block = ""
+                log(f"[VISUAL-DIFF] Round {round_idx} backstage diff sheet build failed: {type(exc).__name__}: {exc}")
         vis_inspect_rule = (
             "Mandatory visual inspection: Open and inspect EVERY verified file below via read_file before setting world_benchmark_passed: true:\n"
             + arena_core.format_markdown_bullets(vis_verified)
@@ -2772,7 +3238,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
 - Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
+{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -2805,7 +3271,7 @@ Scoring Rules & Constraints
 
 {delta_note}
 {opt_brief_line}
-{judge_jury_notes_block}
+{judge_jury_notes_block}{backstage_visual_diff_block}
 {preflight_md}
 {candidate_md}
 
@@ -2826,7 +3292,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict world benchmark required: {strict_world_benchmark}; set concrete_proof_verified: true when local preflight probes, self-checks, and required visual artifacts are clean on disk.
 - Animation & opportunistic probes: Any choppy low-frame slideshow (< 20 frames or < 15 fps) on an animation/mascot/video request is a hard blocker; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
+{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -2977,6 +3443,19 @@ Scoring Rules & Constraints
             has_verified_keep = True
             workspace_dirty_unverified = False
             stagnation_count = 0
+            if vis_verified:
+                try:
+                    _snaps = await asyncio.to_thread(
+                        arena_core.snapshot_round_visuals,
+                        run_dir,
+                        int(round_idx),
+                        vis_verified,
+                    )
+                    if isinstance(_snaps, dict) and _snaps:
+                        prev_round_visual_snapshots = _snaps
+                        prev_visual_round_idx = int(round_idx)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    log(f"[VISUAL-DIFF] Round {round_idx} visual snapshot failed: {type(exc).__name__}: {exc}")
             if git_enabled:
                 snap_tree, snap_files = arena_core.snapshot_git_tree(git_root, temp_git_index)
                 if snap_tree:
@@ -3064,6 +3543,9 @@ Scoring Rules & Constraints
         state["stagnation_count"] = stagnation_count
         state["best_nongit_backup"] = best_nongit_backup
         state["best_nongit_inventory"] = best_nongit_inventory
+        state["pre_jury_fix_used"] = pre_jury_fix_used
+        state["prev_round_visual_snapshots"] = prev_round_visual_snapshots
+        state["prev_visual_round_idx"] = prev_visual_round_idx
         persist_state(run_id, state)
 
         post_judge_notes = arena_core.load_jury_notes(run_dir)
@@ -3387,6 +3869,8 @@ Constraints & Execution Rule
         "execution_mode": execution_mode,
         "effective_workspace": comp_workspace,
         "direct_disjoint_write": direct_disjoint_write,
+        "pipelined_group_synthesis_used": any_pipelined_used,
+        "pre_jury_fix_used": pre_jury_fix_used,
         "fast_start": fast_start_enabled,
         "fast_start_sharpen_fallback": fast_start_needs_sharpen,
         "max_wall_minutes": max_wall_minutes,

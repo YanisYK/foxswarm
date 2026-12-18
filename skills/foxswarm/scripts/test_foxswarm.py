@@ -4347,6 +4347,1285 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             for d in (tmp_ws, tmp_runs, tmp_brain):
                 shutil.rmtree(d, ignore_errors=True)
 
+    @staticmethod
+    def _load_sibling_module(mod_name: str):
+        mod_path = os.path.join(SCRIPTS_DIR, f"{mod_name}.py")
+        if not os.path.isfile(mod_path):
+            raise FileNotFoundError(f"Missing sibling engine module: {mod_path}")
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to build module spec for {mod_path}")
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+            raise
+        return mod
+
+    @staticmethod
+    def _write_test_png(path: str, width: int, height: int, rgba, box=None):
+        import struct
+        import zlib
+
+        def _chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        rows = []
+        for y in range(height):
+            row = bytearray([0])
+            for x in range(width):
+                if box and box[0] <= x < box[2] and box[1] <= y < box[3]:
+                    row.extend(box[4])
+                else:
+                    row.extend(rgba)
+            rows.append(bytes(row))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        payload = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(b"".join(rows)))
+            + _chunk(b"IEND", b"")
+        )
+        with open(path, "wb") as f:
+            f.write(payload)
+
+    def test_54_module1_foxswarm_fastpath(self):
+        fp = self._load_sibling_module("foxswarm_fastpath")
+        tmp_nongit = tempfile.mkdtemp(prefix="foxswarm_fp_ng_")
+        tmp_git = tempfile.mkdtemp(prefix="foxswarm_fp_git_")
+        try:
+            # 1. can_use_workspace_share: non-Git, missing dir, mismatched root -> (False, reason)
+            ok_ng, r_ng = fp.can_use_workspace_share(tmp_nongit, git_enabled=False, git_root=None)
+            self.assertFalse(ok_ng)
+            self.assertTrue(isinstance(r_ng, str) and len(r_ng) > 0)
+            self.assertFalse(arena_core.detect_long_dashes(r_ng)["found"])
+
+            missing_dir = os.path.join(tmp_nongit, "does_not_exist")
+            ok_miss, r_miss = fp.can_use_workspace_share(missing_dir, git_enabled=True, git_root=None)
+            self.assertFalse(ok_miss)
+            self.assertTrue(isinstance(r_miss, str) and len(r_miss) > 0)
+
+            ok_empty, r_empty = fp.can_use_workspace_share("", git_enabled=True, git_root=None)
+            self.assertFalse(ok_empty)
+            self.assertTrue(isinstance(r_empty, str) and len(r_empty) > 0)
+
+            # 2. Real committed Git repo: Windows/POSIX paths succeed with zero side effects
+            init_file = os.path.join(tmp_git, "seed.txt")
+            with open(init_file, "w", encoding="utf-8") as f:
+                f.write("seed\n")
+            arena_core.run_subprocess_bounded(["git", "init", "-q"], cwd=tmp_git, timeout=10)
+            arena_core.run_subprocess_bounded(["git", "config", "user.email", "ci@example.com"], cwd=tmp_git, timeout=10)
+            arena_core.run_subprocess_bounded(["git", "config", "user.name", "CI"], cwd=tmp_git, timeout=10)
+            arena_core.run_subprocess_bounded(["git", "add", "-A"], cwd=tmp_git, timeout=10)
+            arena_core.run_subprocess_bounded(["git", "commit", "-q", "-m", "init"], cwd=tmp_git, timeout=10)
+
+            before_entries = sorted(os.listdir(tmp_git))
+            ok_git, r_git = fp.can_use_workspace_share(tmp_git, git_enabled=True, git_root=tmp_git)
+            self.assertTrue(ok_git, f"Expected valid committed Git repo to allow share: {r_git}")
+            self.assertTrue(isinstance(r_git, str) and len(r_git) > 0)
+            self.assertFalse(arena_core.detect_long_dashes(r_git)["found"])
+
+            ok_git_infer, r_infer = fp.can_use_workspace_share(tmp_git, git_enabled=True, git_root=None)
+            self.assertTrue(ok_git_infer, f"Expected git_root=None inference on real repo to pass: {r_infer}")
+
+            posix_git = tmp_git.replace("\\", "/")
+            ok_posix, r_posix = fp.can_use_workspace_share(posix_git, git_enabled=True, git_root=posix_git)
+            self.assertTrue(ok_posix, f"Expected POSIX slash path to pass: {r_posix}")
+
+            # Non-Git dir passed with unrelated git_root must return False
+            ok_mismatch, _ = fp.can_use_workspace_share(tmp_nongit, git_enabled=True, git_root=tmp_git)
+            self.assertFalse(ok_mismatch)
+
+            # Pure stdlib / zero side effects on disk
+            self.assertEqual(sorted(os.listdir(tmp_git)), before_entries)
+
+            # 3. resolve_direct_disjoint_write: all boolean & fallback combinations
+            disjoint_ok = {"disjoint": True, "reason": "all scopes disjoint"}
+            disjoint_bad = {"disjoint": False, "reason": "overlapping ui/app.js"}
+
+            for args_true in (
+                (True, True, disjoint_ok, True, False),
+                (True, True, disjoint_ok, False, True),
+                (True, True, disjoint_ok, True, True),
+            ):
+                enabled, reason = fp.resolve_direct_disjoint_write(*args_true)
+                self.assertTrue(enabled, f"Expected direct disjoint write enabled for {args_true}, got {reason}")
+                self.assertTrue(isinstance(reason, str) and len(reason) > 0)
+                self.assertFalse(arena_core.detect_long_dashes(reason)["found"])
+
+            for args_false in (
+                (False, True, disjoint_ok, True, True),
+                (True, False, disjoint_ok, True, True),
+                (True, True, disjoint_bad, True, True),
+                (True, True, None, True, True),
+                (True, True, {}, True, True),
+                (True, True, disjoint_ok, False, False),
+            ):
+                enabled, reason = fp.resolve_direct_disjoint_write(*args_false)
+                self.assertFalse(enabled, f"Expected direct disjoint write disabled for {args_false}, got {reason}")
+                self.assertTrue(isinstance(reason, str) and len(reason) > 0)
+                self.assertFalse(arena_core.detect_long_dashes(reason)["found"])
+        finally:
+            shutil.rmtree(tmp_nongit, ignore_errors=True)
+            shutil.rmtree(tmp_git, ignore_errors=True)
+
+    def test_55_module2_foxswarm_pipeline(self):
+        pl = self._load_sibling_module("foxswarm_pipeline")
+
+        def _extract_cand(args):
+            for a in reversed(args):
+                if isinstance(a, dict):
+                    return a
+            return {"angle_name": "Track", "summary": "ok"}
+
+        def _extract_batch(args):
+            for a in args:
+                if isinstance(a, list):
+                    return a
+            return []
+
+        async def _run_cases():
+            # 1. Empty wave degrades cleanly
+            empty_res = await pl.run_wave_with_pipelined_groups(
+                [],
+                lambda _x: asyncio.sleep(0, result={}),
+                lambda *_a, **_k: asyncio.sleep(0, result={}),
+                lambda *_a, **_k: {},
+            )
+            self.assertEqual(empty_res["outcomes"], [])
+            self.assertEqual(empty_res["winners"], [])
+            self.assertEqual(empty_res["pipelined_groups"], [])
+            self.assertEqual(empty_res["unbatched_entries"], [])
+            self.assertFalse(empty_res["pipelined_used"])
+
+            # 2. enable_pipelining=False preserves deterministic order matching wave_angles even with reversed delays
+            items_10 = [{"id": i, "name": f"Angle_{i}"} for i in range(10)]
+            group_calls_off = []
+
+            async def _comp_rev(item):
+                await asyncio.sleep(0.004 * (10 - item["id"]))
+                return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": f"Done {item['id']}", "solution": "ok"}
+
+            async def _grp_off(*args, **kwargs):
+                group_calls_off.append((args, kwargs))
+                return {"angle_name": "Group", "summary": "merged", "solution": "g"}
+
+            def _wt_noop(*args, **kwargs):
+                c = _extract_cand(args)
+                return {"angle_name": c.get("angle_name", "Track"), "summary": c.get("summary", "ok"), "file_path": "/tmp/t.md", "char_count": 10}
+
+            res_off = await pl.run_wave_with_pipelined_groups(
+                items_10, _comp_rev, _grp_off, _wt_noop, group_min=8, group_max=10, enable_pipelining=False
+            )
+            self.assertFalse(res_off["pipelined_used"])
+            self.assertEqual(res_off["pipelined_groups"], [])
+            self.assertEqual(len(group_calls_off), 0)
+            self.assertEqual(len(res_off["outcomes"]), 10)
+            self.assertEqual(len(res_off["winners"]), 10)
+            out_ids_off = [
+                (o.get("id") if isinstance(o, dict) and "id" in o else (o.get("result", {}).get("id") if isinstance(o, dict) else None))
+                for o in res_off["outcomes"]
+            ]
+            self.assertEqual(out_ids_off, list(range(10)))
+
+            # 3. Small wave (< group_min) skips pipelining even when enable_pipelining=True
+            res_small = await pl.run_wave_with_pipelined_groups(
+                items_10[:5], _comp_rev, _grp_off, _wt_noop, group_min=8, group_max=10, enable_pipelining=True
+            )
+            self.assertFalse(res_small["pipelined_used"])
+            self.assertEqual(res_small["pipelined_groups"], [])
+            self.assertEqual(len(res_small["outcomes"]), 5)
+            self.assertEqual(len(res_small["winners"]), 5)
+
+            # 4. Large wave (12 items, indices 0..1 slow, 2..11 fast): true pipelined overlap + exact ordering
+            items_12 = [{"id": i, "name": f"Mod_{i}"} for i in range(12)]
+            timing = {"slow_ends": [], "group_starts": [], "group_batch_sizes": [], "tracks_written": 0}
+
+            async def _comp_overlap(item):
+                if item["id"] in (0, 1):
+                    await asyncio.sleep(0.14)
+                    timing["slow_ends"].append(time.monotonic())
+                else:
+                    await asyncio.sleep(0.008)
+                return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": f"Built {item['name']}", "solution": "patch"}
+
+            def _wt_rec(*args, **kwargs):
+                timing["tracks_written"] += 1
+                c = _extract_cand(args)
+                return {
+                    "index": timing["tracks_written"],
+                    "angle_name": c.get("angle_name", "Track"),
+                    "summary": c.get("summary", "ok"),
+                    "key_decisions": ["D1"],
+                    "file_path": f"/tmp/track_{timing['tracks_written']}.md",
+                    "char_count": 40,
+                }
+
+            async def _grp_overlap(*args, **kwargs):
+                timing["group_starts"].append(time.monotonic())
+                batch = _extract_batch(args)
+                timing["group_batch_sizes"].append(len(batch))
+                await asyncio.sleep(0.01)
+                return {"angle_name": f"Group_{len(timing['group_starts'])}", "summary": f"Merged {len(batch)}", "solution": "grp_ok"}
+
+            res_pipe = await pl.run_wave_with_pipelined_groups(
+                items_12, _comp_overlap, _grp_overlap, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
+            )
+            self.assertTrue(res_pipe["pipelined_used"])
+            self.assertGreaterEqual(len(res_pipe["pipelined_groups"]), 1)
+            self.assertEqual(len(res_pipe["outcomes"]), 12)
+            self.assertEqual(len(res_pipe["winners"]), 12)
+            out_ids_12 = [
+                (o.get("id") if isinstance(o, dict) and "id" in o else (o.get("result", {}).get("id") if isinstance(o, dict) else None))
+                for o in res_pipe["outcomes"]
+            ]
+            self.assertEqual(out_ids_12, list(range(12)), "Deterministic outcome ordering must match wave_angles")
+            self.assertTrue(timing["group_starts"] and timing["slow_ends"])
+            self.assertLess(
+                timing["group_starts"][0],
+                max(timing["slow_ends"]),
+                "Pipelined group synthesis must start before slowest wave worker finishes",
+            )
+            batched_total = sum(timing["group_batch_sizes"])
+            self.assertEqual(batched_total + len(res_pipe["unbatched_entries"]), 12)
+
+            # 5. Competitor exception isolation: 1 raised error never crashes peers or breaks order
+            async def _comp_with_err(item):
+                await asyncio.sleep(0.005)
+                if item["id"] == 3:
+                    raise RuntimeError("synthetic_worker_crash")
+                return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": "ok", "solution": "ok"}
+
+            res_err = await pl.run_wave_with_pipelined_groups(
+                items_10, _comp_with_err, _grp_overlap, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
+            )
+            self.assertEqual(len(res_err["outcomes"]), 10)
+            self.assertEqual(len(res_err["winners"]), 9)
+
+            # 6. Cancellation propagates cleanly without hanging child coroutines
+            cancelled_children = {"count": 0}
+
+            async def _comp_hang(_item):
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled_children["count"] += 1
+                    raise
+
+            t_cancel = asyncio.create_task(
+                pl.run_wave_with_pipelined_groups(
+                    items_10[:3], _comp_hang, _grp_overlap, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
+                )
+            )
+            await asyncio.sleep(0.03)
+            t0 = time.monotonic()
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(cancelled_children["count"], 3)
+
+        asyncio.run(_run_cases())
+
+    def test_56_module3_foxswarm_probes_ext(self):
+        pe = self._load_sibling_module("foxswarm_probes_ext")
+        tmp = tempfile.mkdtemp(prefix="foxswarm_pext_")
+        try:
+            # 1. probe_js_syntax_files: clean, broken, Windows/POSIX paths, graceful fallback, cache
+            os.makedirs(os.path.join(tmp, "sub"), exist_ok=True)
+            with open(os.path.join(tmp, "ok.js"), "w", encoding="utf-8") as f:
+                f.write("const x = 1 + 2;\n")
+            with open(os.path.join(tmp, "ok.mjs"), "w", encoding="utf-8") as f:
+                f.write("export const OK = true;\n")
+            with open(os.path.join(tmp, "ok.cjs"), "w", encoding="utf-8") as f:
+                f.write("module.exports = { ok: 1 };\n")
+            with open(os.path.join(tmp, "sub", "bad.mjs"), "w", encoding="utf-8") as f:
+                f.write("export function broken( {\n")
+
+            self.assertEqual(pe.probe_js_syntax_files([], tmp, ""), [])
+            self.assertEqual(pe.probe_js_syntax_files(["ok.mjs", "sub/bad.mjs"], tmp, ""), [])
+            self.assertEqual(pe.probe_js_syntax_files(["ok.mjs"], tmp, None), [])
+
+            node_exe = arena_core._resolve_stable_node_exe() or shutil.which("node")
+            if node_exe:
+                self.assertEqual(pe.probe_js_syntax_files(["ok.js", "ok.mjs", "ok.cjs"], tmp, node_exe), [])
+                cache, failed_fps, cstats = {}, set(), {"hits": 0, "misses": 0}
+                bad_posix = pe.probe_js_syntax_files(
+                    ["ok.mjs", "sub/bad.mjs"], tmp, node_exe, probe_cache=cache, failed_fps=failed_fps, cache_stats=cstats
+                )
+                self.assertEqual(len(bad_posix), 1)
+                self.assertIn("bad.mjs", bad_posix[0])
+
+                # Windows backslash relative path + second-pass cache reuse on unchanged clean file
+                win_rel = "sub" + "\\" + "bad.mjs"
+                bad_win = pe.probe_js_syntax_files(
+                    ["ok.mjs", win_rel], tmp, node_exe, probe_cache=cache, failed_fps=failed_fps, cache_stats=cstats
+                )
+                self.assertEqual(len(bad_win), 1)
+                self.assertIn("bad.mjs", bad_win[0])
+
+            # 2. probe_typescript_tsc: empty & missing-tsconfig graceful fallback
+            res_ts_empty = pe.probe_typescript_tsc([], tmp, timeout=5)
+            self.assertIsInstance(res_ts_empty, dict)
+            self.assertIn(res_ts_empty.get("status"), ("skipped", "ok"))
+
+            ts_file = os.path.join(tmp, "sample.ts")
+            with open(ts_file, "w", encoding="utf-8") as f:
+                f.write("export const count: number = 42;\n")
+            res_ts_notsc = pe.probe_typescript_tsc(
+                ["sample.ts"], tmp, probe_cache={}, failed_fps=set(), cache_stats={"hits": 0, "misses": 0}, timeout=5
+            )
+            self.assertIsInstance(res_ts_notsc, dict)
+            self.assertIn("status", res_ts_notsc)
+
+            # 3. scan_personal_path_leaks: clean paths pass, Windows/macOS/Linux leaks caught
+            clean_txt = (
+                "const root = '~/.gemini/foxswarm/runs';\n"
+                "const rel = 'skills/foxswarm/scripts/foxswarm_core.py';\n"
+                "const docUrl = 'https://example.com/users/profile';\n"
+            )
+            self.assertEqual(pe.scan_personal_path_leaks(clean_txt, "src/clean.ts"), [])
+            self.assertEqual(pe.scan_personal_path_leaks("", "src/empty.ts"), [])
+
+            win_bs = "C:" + "\\" + "Users" + "\\" + "devuser" + "\\" + "repo" + "\\" + "app.py"
+            win_fs = "C:" + "/" + "Users" + "/" + "devuser" + "/" + "repo/app.py"
+            mac_p = "/" + "Users" + "/" + "devuser" + "/Projects/app.ts"
+            lin_p = "/" + "home" + "/" + "devuser" + "/workspace/main.py"
+            for leaked_path in (win_bs, win_fs, mac_p, lin_p):
+                hits = pe.scan_personal_path_leaks(f'PATH = "{leaked_path}"\n', "src/config.py")
+                self.assertTrue(len(hits) >= 1, f"Expected personal path leak hit for synthetic path: {leaked_path}")
+                for h in hits:
+                    self.assertFalse(arena_core.detect_long_dashes(h)["found"])
+
+            # 4. classify_mechanical_preflight_blockers: clean vs multi-blocker triage
+            clean_pf = {
+                "disk_long_dashes": {"found": False, "total_count": 0, "files": []},
+                "static_checks": {
+                    "json_errors": [],
+                    "py_syntax_errors": [],
+                    "js_syntax_errors": [],
+                    "secret_hits": [],
+                    "personal_path_hits": [],
+                    "ruff_issues": [],
+                },
+                "tsc_probe": {"status": "skipped", "errors": []},
+            }
+            cls_ok = pe.classify_mechanical_preflight_blockers(clean_pf)
+            self.assertFalse(cls_ok["has_mechanical_blockers"])
+            self.assertEqual(cls_ok["blockers"], [])
+            self.assertIsInstance(cls_ok["fix_brief"], str)
+
+            cls_empty = pe.classify_mechanical_preflight_blockers({})
+            self.assertFalse(cls_empty["has_mechanical_blockers"])
+            self.assertEqual(cls_empty["blockers"], [])
+
+            dirty_pf = {
+                "disk_long_dashes": {"found": True, "total_count": 2, "files": [{"path": "docs/guide.md", "count": 2}]},
+                "static_checks": {
+                    "json_errors": ["cfg.json: Expecting value"],
+                    "py_syntax_errors": ["bad.py:1: SyntaxError"],
+                    "js_syntax_errors": ["bad.mjs: SyntaxError"],
+                    "secret_hits": ["leak.ts (github_token)"],
+                    "personal_path_hits": ["config.py: concrete home path"],
+                    "ruff_issues": [],
+                },
+            }
+            cls_bad = pe.classify_mechanical_preflight_blockers(dirty_pf)
+            self.assertTrue(cls_bad["has_mechanical_blockers"])
+            self.assertGreaterEqual(len(cls_bad["blockers"]), 4)
+            self.assertTrue(isinstance(cls_bad["fix_brief"], str) and len(cls_bad["fix_brief"]) > 0)
+            self.assertFalse(arena_core.detect_long_dashes(cls_bad["fix_brief"])["found"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_57_module4_foxswarm_contracts(self):
+        fc = self._load_sibling_module("foxswarm_contracts")
+        tmp = tempfile.mkdtemp(prefix="foxswarm_contracts_")
+        try:
+            os.makedirs(os.path.join(tmp, "pkg"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "web"), exist_ok=True)
+
+            files = {
+                "pkg/__init__.py": "",
+                "pkg/core_mod.py": (
+                    "MAX_SCORE = 100\n"
+                    "class ScoreModel:\n    pass\n"
+                    "def compute_score(x):\n    return x\n"
+                ),
+                "pkg/clean_py.py": (
+                    "import json\n"
+                    "import os\n"
+                    "import nonexistent_third_party_pkg\n"
+                    "from .core_mod import compute_score, ScoreModel, MAX_SCORE\n"
+                    "VAL = compute_score(MAX_SCORE)\n"
+                ),
+                "pkg/drift_py.py": (
+                    "from .core_mod import compute_score, ghost_py_symbol\n"
+                ),
+                "pkg/broken_syntax.py": "def broken(:\n    pass\n",
+                "web/api.mjs": (
+                    "export const API_VER = 2;\n"
+                    "export function fetchItems() { return []; }\n"
+                    "export default function defaultApi() { return true; }\n"
+                ),
+                "web/clean.mjs": (
+                    "import fs from 'node:fs';\n"
+                    "import React, { useState } from 'react';\n"
+                    "import defaultApi, { fetchItems, API_VER } from './api.mjs';\n"
+                    "export const ok = Boolean(fs && React && useState && defaultApi && fetchItems && API_VER);\n"
+                ),
+                "web/drift.mjs": (
+                    "import { fetchItems, missingJsExport } from './api.mjs';\n"
+                    "export const x = [fetchItems, missingJsExport];\n"
+                ),
+                "web/models.ts": (
+                    "export interface UserCard { id: string; }\n"
+                    "export type CardTone = 'ok' | 'warn';\n"
+                    "export function renderCard(c: UserCard): string { return c.id; }\n"
+                ),
+                "web/Card.tsx": (
+                    "import React from 'react';\n"
+                    "import type { UserCard, CardTone } from './models';\n"
+                    "import { renderCard, type UserCard as UC } from './models';\n"
+                    "export const Card = (p: UC) => renderCard(p);\n"
+                ),
+                "web/drift_ts.ts": (
+                    "import { missingTsExport } from './models';\n"
+                    "export const broken = missingTsExport;\n"
+                ),
+                "web/cjs_lib.cjs": "module.exports = { makeId: () => 1 };\n",
+                "web/cjs_use.cjs": (
+                    "const path = require('path');\n"
+                    "const { makeId } = require('./cjs_lib.cjs');\n"
+                    "module.exports = { id: makeId(), sep: path.sep };\n"
+                ),
+            }
+            for rel, content in files.items():
+                full = os.path.join(tmp, rel.replace("/", os.sep))
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(content)
+
+            # 1. Empty list fallback
+            empty_rep = fc.check_cross_module_contracts(tmp, [])
+            self.assertEqual(empty_rep["checked_files"], 0)
+            self.assertEqual(empty_rep["drift_count"], 0)
+            self.assertEqual(empty_rep["issues"], [])
+            self.assertEqual(fc.format_contract_drift_block(empty_rep), "")
+
+            # 2. Clean JS/MJS/CJS/TS/TSX + Python files: ZERO false positives on external packages or import type
+            clean_list = [
+                "pkg/core_mod.py",
+                "pkg/clean_py.py",
+                "web/api.mjs",
+                "web/clean.mjs",
+                "web/models.ts",
+                "web/Card.tsx",
+                "web/cjs_lib.cjs",
+                "web/cjs_use.cjs",
+            ]
+            t0 = time.monotonic()
+            clean_rep = fc.check_cross_module_contracts(tmp, clean_list)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(clean_rep["drift_count"], 0, f"Unexpected false positive drift: {clean_rep['issues']}")
+            self.assertEqual(clean_rep["issues"], [])
+            self.assertGreaterEqual(clean_rep["checked_files"], 6)
+            self.assertEqual(fc.format_contract_drift_block(clean_rep), "")
+
+            # 3. Real drift detection across Python, MJS, and TS (with Windows backslash & POSIX paths)
+            win_drift_py = "pkg" + "\\" + "drift_py.py"
+            win_drift_mjs = "web" + "\\" + "drift.mjs"
+            drift_list = clean_list + [win_drift_py, win_drift_mjs, "web/drift_ts.ts", "pkg/broken_syntax.py"]
+            t1 = time.monotonic()
+            drift_rep = fc.check_cross_module_contracts(tmp, drift_list)
+            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertGreaterEqual(drift_rep["drift_count"], 3, f"Expected >= 3 contract drifts, got: {drift_rep}")
+            self.assertGreaterEqual(len(drift_rep["issues"]), 3)
+            blob = json.dumps(drift_rep["issues"]) + "\n" + str(drift_rep.get("summary_md") or "")
+            for sym in ("ghost_py_symbol", "missingJsExport", "missingTsExport"):
+                self.assertIn(sym, blob, f"Missing expected drifted symbol '{sym}' in report")
+
+            # 4. Plain-text formatter hygiene (no ## / ** / long dashes)
+            block = fc.format_contract_drift_block(drift_rep)
+            self.assertTrue(len(block) > 0)
+            self.assertNotIn("## ", block)
+            self.assertNotIn("**", block)
+            self.assertFalse(arena_core.detect_long_dashes(block)["found"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_58_module5_foxswarm_memory(self):
+        fm = self._load_sibling_module("foxswarm_memory")
+
+        # 1. extract_task_stack_tokens: empty fallback, stack/studio/file tokens, Windows vs POSIX parity
+        self.assertEqual(fm.extract_task_stack_tokens(""), set())
+        self.assertEqual(fm.extract_task_stack_tokens(None, None, None), set())
+
+        toks = fm.extract_task_stack_tokens(
+            "Build responsive React TypeScript Playwright dashboard with SQLite queries",
+            active_studios=["apps_web_ui"],
+            files_touched=["web/components/Quota.tsx", "server/db.py"],
+        )
+        self.assertIsInstance(toks, set)
+        self.assertTrue(all(isinstance(t, str) and t == t.lower() for t in toks))
+        for expected in ("react", "playwright", "sqlite"):
+            self.assertIn(expected, toks, f"Expected stack token '{expected}' in {toks}")
+
+        win_path = "web" + "\\" + "components" + "\\" + "Quota.tsx"
+        self.assertEqual(
+            fm.extract_task_stack_tokens("Quota UI", files_touched=[win_path]),
+            fm.extract_task_stack_tokens("Quota UI", files_touched=["web/components/Quota.tsx"]),
+        )
+
+        # 2. rank_memory_lessons: empty fallback & top_k=0
+        self.assertEqual(fm.rank_memory_lessons([], "Build React dashboard"), [])
+        self.assertEqual(fm.rank_memory_lessons(None, "Build React dashboard"), [])
+
+        dict_blocks = [
+            {"studio": "games", "date": "2026-12-10", "text": "Godot GDScript: verify project.godot physics tick rate."},
+            {"studio": "3d_webgl", "date": "2026-12-11", "text": "Blender Cycles HDRI: ensure AgX tone mapping on GLB exports."},
+            {"studio": "video_motion", "date": "2026-12-12", "text": "Remotion FFmpeg: target -14 LUFS loudness and CFR 60fps."},
+            {"studio": "apps_web_ui", "date": "2026-12-15", "text": "React TypeScript Playwright: check 390px overflow and console errors."},
+            {"studio": "apps_web_ui", "date": "2026-12-16", "text": "Playwright SQLite dashboard: verify React state hydration cleanly."},
+            {"studio": "apps_web_ui", "date": "2026-12-14", "text": "General CSS layout spacing check."},
+        ]
+        str_blocks = [f"### [{b['studio']}] {b['date']}\n- {b['text']}" for b in dict_blocks]
+
+        def _entry_text(entry) -> str:
+            if isinstance(entry, dict):
+                return " ".join(str(v) for v in entry.values() if isinstance(v, str))
+            return str(entry)
+
+        supported_modes = 0
+        for blocks in (dict_blocks, str_blocks):
+            try:
+                ranked = fm.rank_memory_lessons(
+                    blocks,
+                    "Build responsive React TypeScript Playwright dashboard with SQLite",
+                    active_studios=["apps_web_ui"],
+                    files_touched=["web/App.tsx", "server/db.py"],
+                    top_k=3,
+                )
+            except (TypeError, AttributeError):
+                continue
+            supported_modes += 1
+            self.assertIsInstance(ranked, list)
+            self.assertLessEqual(len(ranked), 3)
+            self.assertGreaterEqual(len(ranked), 2)
+            self.assertTrue(all(isinstance(item, dict) for item in ranked))
+            top2_text = " ".join(_entry_text(x).lower() for x in ranked[:2])
+            self.assertIn("playwright", top2_text)
+            self.assertIn("react", top2_text)
+            self.assertNotIn("blender", top2_text)
+            self.assertNotIn("godot", top2_text)
+
+            # top_k=0 returns empty list
+            self.assertEqual(fm.rank_memory_lessons(blocks, "React", top_k=0), [])
+
+            # Deterministic tie-breaking on equal-score lessons
+            tied_in = (
+                [
+                    {"studio": "code_strategy", "text": "Pytest fixture rule alpha"},
+                    {"studio": "code_strategy", "text": "Pytest fixture rule beta"},
+                    {"studio": "code_strategy", "text": "Pytest fixture rule gamma"},
+                ]
+                if isinstance(blocks[0], dict)
+                else [
+                    "### [code_strategy]\n- Pytest fixture rule alpha",
+                    "### [code_strategy]\n- Pytest fixture rule beta",
+                    "### [code_strategy]\n- Pytest fixture rule gamma",
+                ]
+            )
+            tie_a = fm.rank_memory_lessons(tied_in, "Run pytest fixtures", active_studios=["code_strategy"], top_k=3)
+            tie_b = fm.rank_memory_lessons(tied_in, "Run pytest fixtures", active_studios=["code_strategy"], top_k=3)
+            self.assertEqual(tie_a, tie_b, "Tie-breaking must be 100% deterministic")
+
+        self.assertGreaterEqual(supported_modes, 1, "rank_memory_lessons must support dict or string memory blocks")
+
+        # 3. Feature 5 budget enforcement & Stage 2 include_permanent=False regression check
+        tmp_mem_dir = tempfile.mkdtemp(prefix="foxswarm_mem58_")
+        try:
+            mem_file = os.path.join(tmp_mem_dir, "lessons_learned.md")
+            perm_lines = [
+                f"- Permanent baseline rule #{i}: enforce deterministic verification and portable workspace hygiene."
+                for i in range(1, 16)
+            ]
+            perm_block = "## [2026-01-01 00:00] [studios:global] Regles permanentes de base\n" + "\n".join(perm_lines)
+            self.assertGreater(len(perm_block), 1200)
+            mem_doc = (
+                "# Lecons persistantes\n\n"
+                + perm_block
+                + "\n\n"
+                + "## [2026-12-10 10:00] [studios:games] Godot Physics Tick\n"
+                + "- Godot GDScript: lock physics tick rate at 60Hz and verify scene tree cleanup.\n\n"
+                + "## [2026-12-15 11:00] [studios:apps_web_ui] TypeScript React State Safety\n"
+                + "- React TypeScript dashboard: avoid stale closures and verify Playwright selectors.\n\n"
+                + "## [2026-12-16 14:00] [studios:apps_web_ui] React Playwright Quota Audit\n"
+                + "- React TypeScript Playwright: verify zero console errors and 390px layout width.\n\n"
+                + "## [2026-12-17 09:30] [studios:apps_web_ui] SQLite Dashboard Hydration\n"
+                + "- Playwright SQLite dashboard: keep React state hydration deterministic.\n"
+            )
+            with open(mem_file, "w", encoding="utf-8") as f:
+                f.write(mem_doc)
+
+            # (a) Default include_permanent=True strictly respects max_chars=450 (and 800) with clean boundary
+            loaded_450 = arena_core.load_memory_lessons(
+                active_studios=["apps_web_ui"],
+                max_chars=450,
+                memory_path=mem_file,
+                raw_task="Build React TypeScript Playwright SQLite dashboard",
+                files_touched=["web/App.tsx", "server/db.py"],
+                top_k=5,
+            )
+            self.assertLessEqual(len(loaded_450), 450, f"load_memory_lessons exceeded max_chars=450: {len(loaded_450)}")
+            self.assertTrue(len(loaded_450) > 0)
+
+            loaded_800 = arena_core.load_memory_lessons(
+                active_studios=["apps_web_ui"],
+                max_chars=800,
+                memory_path=mem_file,
+                raw_task="Build React TypeScript Playwright SQLite dashboard",
+                files_touched=["web/App.tsx", "server/db.py"],
+                top_k=5,
+            )
+            self.assertLessEqual(len(loaded_800), 800, f"load_memory_lessons exceeded max_chars=800: {len(loaded_800)}")
+
+            # (b) include_permanent=False surfaces top stack-matched non-permanent lessons inside 550-char budget
+            loaded_stage2 = arena_core.load_memory_lessons(
+                active_studios=["apps_web_ui"],
+                max_chars=550,
+                memory_path=mem_file,
+                raw_task="Build React TypeScript Playwright SQLite dashboard",
+                files_touched=["web/App.tsx", "server/db.py"],
+                top_k=5,
+                include_permanent=False,
+            )
+            self.assertLessEqual(len(loaded_stage2), 550)
+            self.assertNotIn("Regles permanentes de base", loaded_stage2)
+            self.assertIn("Playwright", loaded_stage2)
+            self.assertIn("React", loaded_stage2)
+            self.assertNotIn("Godot", loaded_stage2)
+        finally:
+            shutil.rmtree(tmp_mem_dir, ignore_errors=True)
+
+    def test_59_module6_foxswarm_visual_diff_and_ui_isolation(self):
+        vd = self._load_sibling_module("foxswarm_visual_diff")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_vdiff_ws_")
+        tmp_run = tempfile.mkdtemp(prefix="foxswarm_vdiff_run_")
+        try:
+            hero_p = os.path.join(tmp_ws, "hero_final.png")
+            same_p = os.path.join(tmp_ws, "unchanged.png")
+            resize_p = os.path.join(tmp_ws, "resized.png")
+            mp4_p = os.path.join(tmp_ws, "clip.mp4")
+
+            self._write_test_png(hero_p, 64, 48, (20, 60, 180, 255))
+            self._write_test_png(same_p, 48, 48, (30, 30, 30, 255))
+            self._write_test_png(resize_p, 64, 48, (40, 120, 80, 255))
+            with open(mp4_p, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+
+            # 1. Empty & missing artifact fallbacks
+            self.assertEqual(vd.snapshot_round_visuals(tmp_run, 1, []), {})
+            self.assertEqual(vd.snapshot_round_visuals(tmp_run, 1, [os.path.join(tmp_ws, "missing.png")]), {})
+            self.assertEqual(vd.format_backstage_diff_block([]), "")
+
+            # 2. snapshot_round_visuals: stores strictly under <run_dir>/tracks/round_visuals/, zero input mutation
+            r1_arts = [hero_p.replace("\\", "/"), same_p, resize_p, mp4_p]
+            r1_orig = list(r1_arts)
+            snaps_r1 = vd.snapshot_round_visuals(tmp_run, 1, r1_arts)
+            self.assertEqual(r1_arts, r1_orig, "snapshot_round_visuals must NEVER mutate verified_artifacts")
+            self.assertIsInstance(snaps_r1, dict)
+            self.assertGreaterEqual(len(snaps_r1), 3)
+
+            rv_root = os.path.realpath(os.path.join(tmp_run, "tracks", "round_visuals"))
+            for dst in snaps_r1.values():
+                self.assertTrue(os.path.isfile(dst))
+                self.assertEqual(
+                    os.path.commonpath([rv_root, os.path.realpath(dst)]),
+                    rv_root,
+                    f"Round visual snapshot escaped backstage round_visuals dir: {dst}",
+                )
+
+            # 3. Round 2 edits: mutate hero_final.png & resized.png; leave unchanged.png byte-identical
+            self._write_test_png(hero_p, 64, 48, (20, 60, 180, 255), box=(16, 12, 48, 36, (250, 250, 250, 255)))
+            self._write_test_png(resize_p, 96, 64, (200, 80, 40, 255))
+
+            r2_arts = [hero_p, same_p, resize_p]
+            r2_orig = list(r2_arts)
+            sheets = vd.build_backstage_before_after_sheets(
+                tmp_run, 1, 2, snaps_r1, r2_arts, diff_threshold_pct=0.05
+            )
+            self.assertEqual(r2_arts, r2_orig, "build_backstage_before_after_sheets must NEVER mutate curr_artifacts")
+            self.assertIsInstance(sheets, list)
+
+            ba_root = os.path.realpath(os.path.join(tmp_run, "tracks", "before_after"))
+            has_pil = importlib.util.find_spec("PIL") is not None
+            if has_pil:
+                self.assertGreaterEqual(len(sheets), 1, "Changed visual must produce a backstage before/after diff sheet")
+                for sh in sheets:
+                    self.assertIsInstance(sh, dict)
+                    sh_path = str(
+                        sh.get("sheet_path")
+                        or sh.get("diff_sheet_path")
+                        or sh.get("path")
+                        or sh.get("output_path")
+                        or ""
+                    )
+                    self.assertTrue(os.path.isfile(sh_path), f"Missing backstage diff sheet file: {sh}")
+                    self.assertGreater(os.path.getsize(sh_path), 64)
+                    self.assertEqual(
+                        os.path.commonpath([ba_root, os.path.realpath(sh_path)]),
+                        ba_root,
+                        f"Diff sheet escaped backstage tracks/before_after dir: {sh_path}",
+                    )
+
+                # Identical image below diff_threshold_pct produces 0 sheets
+                same_only_sheets = vd.build_backstage_before_after_sheets(
+                    tmp_run, 1, 2, snaps_r1, [same_p], diff_threshold_pct=0.05
+                )
+                self.assertEqual(same_only_sheets, [], "Identical PNG below diff_threshold_pct must not emit a sheet")
+
+                # format_backstage_diff_block: plain text, zero ## / ** / long dashes
+                block = vd.format_backstage_diff_block(sheets)
+                self.assertTrue(len(block) > 0)
+                self.assertIn("before_after", block.replace("\\", "/"))
+                self.assertNotIn("## ", block)
+                self.assertNotIn("**", block)
+                self.assertFalse(arena_core.detect_long_dashes(block)["found"])
+
+            # Empty prev_snapshots degrades gracefully
+            self.assertEqual(
+                vd.build_backstage_before_after_sheets(tmp_run, 1, 2, {}, r2_arts, diff_threshold_pct=0.05),
+                [],
+            )
+
+            # Strict UI isolation: backstage folders must NEVER leak outside <run_dir>/tracks/
+            top_entries = set(os.listdir(tmp_run))
+            self.assertNotIn("round_visuals", top_entries)
+            self.assertNotIn("before_after", top_entries)
+            self.assertNotIn("final_render", top_entries)
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_run, ignore_errors=True)
+
+    def test_60_six_modules_loader_hygiene_and_e2e_backstage_isolation(self):
+        expected_exports = {
+            "foxswarm_fastpath": ("can_use_workspace_share", "resolve_direct_disjoint_write"),
+            "foxswarm_pipeline": ("run_wave_with_pipelined_groups",),
+            "foxswarm_probes_ext": (
+                "probe_js_syntax_files",
+                "probe_typescript_tsc",
+                "scan_personal_path_leaks",
+                "classify_mechanical_preflight_blockers",
+            ),
+            "foxswarm_contracts": ("check_cross_module_contracts", "format_contract_drift_block"),
+            "foxswarm_memory": ("extract_task_stack_tokens", "rank_memory_lessons"),
+            "foxswarm_visual_diff": (
+                "snapshot_round_visuals",
+                "build_backstage_before_after_sheets",
+                "format_backstage_diff_block",
+            ),
+        }
+
+        personal_user = bytes((102, 121, 97, 110, 105)).decode("ascii")
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|[A-Za-z]:/Users/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        allowed_roots = set(getattr(sys, "stdlib_module_names", set())) | {
+            "foxswarm_core",
+            "foxswarm_fastpath",
+            "foxswarm_pipeline",
+            "foxswarm_probes_ext",
+            "foxswarm_contracts",
+            "foxswarm_memory",
+            "foxswarm_visual_diff",
+        }
+
+        tmp_cwd = tempfile.mkdtemp(prefix="foxswarm_cwd60_")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_e2e60_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_e2e60_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            # 1. CWD-independent loading, AST/Py3.11 safety, stdlib purity, zero dashes/BOM/personal paths
+            os.chdir(tmp_cwd)
+            for mod_name, exports in expected_exports.items():
+                mod_path = os.path.join(SCRIPTS_DIR, f"{mod_name}.py")
+                self.assertTrue(os.path.isfile(mod_path), f"Missing module file: {mod_path}")
+                with open(mod_path, "rb") as f:
+                    raw_b = f.read()
+                self.assertFalse(raw_b.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {mod_name}.py")
+                src = raw_b.decode("utf-8")
+                tree = ast.parse(src, filename=mod_path)
+                self.assertEqual(
+                    self._find_py311_fstring_expr_backslashes(src),
+                    [],
+                    f"Py3.8-3.11 f-string backslash risk in {mod_name}.py",
+                )
+                self.assertFalse(arena_core.detect_long_dashes(src)["found"], f"Long dash found in {mod_name}.py")
+                self.assertNotIn(personal_user, src.lower(), f"Personal user token found in {mod_name}.py")
+                self.assertIsNone(concrete_user_path_re.search(src), f"Concrete personal path in {mod_name}.py")
+
+                mod_allowed = allowed_roots | ({"PIL"} if mod_name == "foxswarm_visual_diff" else set())
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            root = alias.name.split(".")[0]
+                            self.assertIn(root, mod_allowed, f"Non-stdlib import '{root}' in {mod_name}.py")
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                        root = node.module.split(".")[0]
+                        self.assertIn(root, mod_allowed, f"Non-stdlib from-import '{root}' in {mod_name}.py")
+
+                mod = self._load_sibling_module(mod_name)
+                for fn_name in exports:
+                    self.assertTrue(
+                        callable(getattr(mod, fn_name, None)),
+                        f"Missing or non-callable export {mod_name}.{fn_name}",
+                    )
+
+            # 2. Wiring presence across foxswarm_core.py + foxswarm_workflow.py
+            with open(os.path.join(SCRIPTS_DIR, "foxswarm_core.py"), encoding="utf-8") as f:
+                core_src = f.read()
+            with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as f:
+                wf_src = f.read()
+            ast.parse("async def _wf():\n" + "\n".join("    " + ln for ln in wf_src.splitlines()))
+            combined_engine = core_src + "\n" + wf_src
+            for mod_name in expected_exports:
+                self.assertIn(mod_name, combined_engine, f"Module {mod_name} not wired into foxswarm_core/workflow")
+
+            # 3. Docs & CHANGELOG hygiene: zero BOM, zero long dashes, zero personal paths, all 6 modules documented
+            doc_paths = (
+                os.path.join(PLUGIN_ROOT, "docs", "ARCHITECTURE.md"),
+                os.path.join(PLUGIN_ROOT, "docs", "WORKFLOW_STAGES.md"),
+                os.path.join(PLUGIN_ROOT, "CHANGELOG.md"),
+            )
+            docs_combined = ""
+            for dp in doc_paths:
+                with open(dp, "rb") as f:
+                    db = f.read()
+                self.assertFalse(db.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {os.path.basename(dp)}")
+                dt = db.decode("utf-8")
+                self.assertFalse(arena_core.detect_long_dashes(dt)["found"], f"Long dash in {os.path.basename(dp)}")
+                self.assertNotIn(personal_user, dt.lower(), f"Personal user token in {os.path.basename(dp)}")
+                self.assertIsNone(concrete_user_path_re.search(dt), f"Concrete personal path in {os.path.basename(dp)}")
+                docs_combined += "\n" + dt
+            for mod_name in expected_exports:
+                self.assertIn(mod_name, docs_combined, f"Module {mod_name} not documented in docs/CHANGELOG")
+
+            # 4. E2E Visual 2-round workflow run: strict backstage-only invariant for visual diffs
+            hero_png = os.path.join(tmp_ws, "hero_final.png")
+            self._write_test_png(hero_png, 64, 48, (20, 60, 180, 255))
+
+            def _on_visual_stage(key, _role, _rid, rep):
+                if key.startswith(("stage_2_compete", "stage_2_synth")):
+                    rep["files_touched"] = ["hero_final.png"]
+                    rep["rendered_artifacts"] = [hero_png]
+                elif key.startswith("stage_3_r1_improve"):
+                    self._write_test_png(hero_png, 64, 48, (20, 60, 180, 255), box=(12, 10, 52, 38, (255, 255, 255, 255)))
+                    rep["files_touched"] = ["hero_final.png"]
+                    rep["rendered_artifacts"] = [hero_png]
+
+            os.chdir(tmp_ws)
+            r_e2e = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Verify backstage visual diff isolation across Round 1 and Round 2",
+                    "goal_title": "Backstage Visual Diff Isolation",
+                    "goal_subtitle": "Keep diff sheets strictly backstage for Jury only",
+                    "studios": "apps_web_ui",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {
+                            "name": "HeroVisual",
+                            "strategy": "Render hero_final.png cleanly",
+                            "owned_scope": "hero_final.png",
+                            "deliverable_contract": "Produce verified hero_final.png.",
+                        }
+                    ],
+                },
+                stub_overrides={"judge_scores": [84, 96], "on_stage_reply": _on_visual_stage},
+            )
+            self.assertEqual(r_e2e["result"]["rounds_run"], 2)
+            self.assertTrue(r_e2e["result"]["blind_audit"]["approved"])
+
+            # Backstage visual diff paths must NEVER leak into final_render_ready or UI-facing rendered_artifacts
+            fr_events = [e["data"] for e in r_e2e["events"] if e["type"] == "final_render_ready"]
+            self.assertGreaterEqual(len(fr_events), 1)
+            for ev in fr_events:
+                for path_str in [ev.get("primary_path", "")] + list(ev.get("artifacts") or []):
+                    norm_p = str(path_str).replace("\\", "/").lower()
+                    self.assertNotIn("before_after", norm_p, f"Backstage diff leaked into final_render_ready: {path_str}")
+                    self.assertNotIn("round_visuals", norm_p, f"Backstage snapshot leaked into final_render_ready: {path_str}")
+            for path_str in list(r_e2e["result"].get("final_render_artifacts") or []) + list(
+                (r_e2e["state"].get("best_champion") or {}).get("rendered_artifacts") or []
+            ):
+                norm_p = str(path_str).replace("\\", "/").lower()
+                self.assertNotIn("before_after", norm_p, f"Backstage diff leaked into rendered_artifacts: {path_str}")
+                self.assertNotIn("round_visuals", norm_p, f"Backstage snapshot leaked into rendered_artifacts: {path_str}")
+            for call in r_e2e["calls"]:
+                self.assertFalse(arena_core.detect_long_dashes(call["prompt"])["found"])
+        finally:
+            os.chdir(orig_cwd)
+            for d in (tmp_cwd, tmp_ws, tmp_runs):
+                shutil.rmtree(d, ignore_errors=True)
+
+    def test_61_round2_adversarial_edge_cases_and_security(self):
+        import concurrent.futures
+        import subprocess as sp
+
+        # 1. Isolated unregistered importlib load of foxswarm_contracts.py must succeed on Python 3.12+
+        unreg_name = "_foxswarm_contracts_unreg_probe"
+        sys.modules.pop(unreg_name, None)
+        c_path = os.path.join(SCRIPTS_DIR, "foxswarm_contracts.py")
+        c_spec = importlib.util.spec_from_file_location(unreg_name, c_path)
+        c_mod = importlib.util.module_from_spec(c_spec)
+        c_spec.loader.exec_module(c_mod)
+        self.assertNotIn(unreg_name, sys.modules)
+        self.assertTrue(callable(c_mod.check_cross_module_contracts))
+
+        # 2. Thread-safe concurrent load_sibling_module under ThreadPoolExecutor
+        sys.modules.pop("foxswarm_fastpath", None)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(arena_core.load_sibling_module, "foxswarm_fastpath") for _ in range(16)]
+            mods = [f.result() for f in futs]
+        self.assertTrue(all(m is not None and callable(getattr(m, "can_use_workspace_share", None)) for m in mods))
+        self.assertEqual(len({id(m) for m in mods}), 1)
+
+        # 3. foxswarm_probes_ext: boundary containment, empty work_dir, forward-slash PII, BatBadBut, alt timeout
+        pe = self._load_sibling_module("foxswarm_probes_ext")
+        tmp_parent = tempfile.mkdtemp(prefix="foxswarm_r2_sec_")
+        try:
+            ws_dir = os.path.join(tmp_parent, "ws")
+            out_dir = os.path.join(tmp_parent, "outside")
+            os.makedirs(ws_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+            evil_js = os.path.join(out_dir, "evil.js")
+            with open(evil_js, "w", encoding="utf-8") as f:
+                f.write("function broken( {\n")
+            good_js = os.path.join(ws_dir, "ok.js")
+            with open(good_js, "w", encoding="utf-8") as f:
+                f.write("const ok = 1;\n")
+            out_ts = os.path.join(out_dir, "out.ts")
+            with open(out_ts, "w", encoding="utf-8") as f:
+                f.write("export const x: number = 'bad';\n")
+            with open(os.path.join(tmp_parent, "tsconfig.json"), "w", encoding="utf-8") as f:
+                f.write('{"compilerOptions": {"noEmit": true}}\n')
+            with open(os.path.join(tmp_parent, "package.json"), "w", encoding="utf-8") as f:
+                f.write('{"type": "module"}\n')
+
+            invoked_cmds = []
+
+            def _rec_runner(cmd, **_kw):
+                invoked_cmds.append(list(cmd))
+                return sp.CompletedProcess(cmd, 0, "", "")
+
+            errs_escape = pe.probe_js_syntax_files(
+                ["../outside/evil.js", evil_js, "ok.js"],
+                ws_dir,
+                "node",
+                subprocess_runner=_rec_runner,
+            )
+            self.assertEqual(errs_escape, [])
+            self.assertEqual(len(invoked_cmds), 1)
+            self.assertTrue(os.path.realpath(invoked_cmds[0][-1]) == os.path.realpath(good_js))
+
+            # Empty work_dir must NOT walk upward to parent tsconfig.json or package.json
+            self.assertEqual(pe._find_nearest_tsconfig(out_ts, ""), "")
+            self.assertIsNone(pe._nearest_package_type(good_js, "", {}))
+
+            # Windows forward-slash path produces strictly 1 win_user_path hit (no duplicate macos_user_path)
+            win_fwd = "C:" + "/" + "Users" + "/" + "devuser" + "/project/app.py"
+            fwd_hits = pe.scan_personal_path_leaks(f'P = "{win_fwd}"\n', "cfg.py")
+            self.assertEqual(len(fwd_hits), 1, f"Expected single hit without macOS duplicate, got: {fwd_hits}")
+            self.assertIn("win_user_path", fwd_hits[0])
+            self.assertNotIn("devuser", fwd_hits[0])
+
+            # Fallback scan_personal_path_leaks in foxswarm_core redacts username
+            orig_loader = arena_core.load_sibling_module
+            try:
+                arena_core.load_sibling_module = lambda _name: None
+                fb_hits = arena_core.scan_personal_path_leaks(f'P = "{win_fwd}"\n', "cfg.py")
+                self.assertEqual(len(fb_hits), 1)
+                self.assertIn("<redacted>", fb_hits[0])
+                self.assertNotIn("devuser", fb_hits[0])
+            finally:
+                arena_core.load_sibling_module = orig_loader
+
+            # Windows .cmd BatBadBut metacharacter guard skips unsafe cfg_path containing '&'
+            amp_ws = os.path.join(tmp_parent, "ws_a&b")
+            os.makedirs(amp_ws, exist_ok=True)
+            amp_ts = os.path.join(amp_ws, "mod.mts")
+            with open(amp_ts, "w", encoding="utf-8") as f:
+                f.write("export const n: number = 1;\n")
+            with open(os.path.join(amp_ws, "tsconfig.json"), "w", encoding="utf-8") as f:
+                f.write('{"compilerOptions": {"noEmit": true}}\n')
+            orig_resolve_tsc = pe._resolve_tsc_command
+            cmd_called = []
+            try:
+                pe._resolve_tsc_command = lambda _d, _w: [os.path.join(amp_ws, "tsc.cmd")]
+                res_cmd = pe.probe_typescript_tsc(
+                    ["mod.mts"],
+                    amp_ws,
+                    subprocess_runner=lambda cmd, **_k: cmd_called.append(cmd) or sp.CompletedProcess(cmd, 0, "", ""),
+                )
+                self.assertEqual(res_cmd["status"], "skipped")
+                self.assertEqual(res_cmd["reason"], "unsafe_cmd_path")
+                self.assertEqual(cmd_called, [])
+            finally:
+                pe._resolve_tsc_command = orig_resolve_tsc
+
+            # Alt-extension timeout in probe_js_syntax_files must NOT append a false syntax error
+            esm_js = os.path.join(ws_dir, "esm_mod.js")
+            with open(esm_js, "w", encoding="utf-8") as f:
+                f.write("export const v = 1;\n")
+            call_n = [0]
+
+            def _timeout_alt_runner(cmd, **_kw):
+                call_n[0] += 1
+                if call_n[0] == 1:
+                    return sp.CompletedProcess(cmd, 1, "", "SyntaxError: Cannot use import statement outside a module\n")
+                raise sp.TimeoutExpired(cmd, 0.8)
+
+            timeout_errs = pe.probe_js_syntax_files(["esm_mod.js"], ws_dir, "node", subprocess_runner=_timeout_alt_runner)
+            self.assertEqual(timeout_errs, [])
+
+            # .mts/.cts picked up by run_local_preflight_probes + 5-tuple tsc cache eviction on failed fp
+            mts_file = os.path.join(ws_dir, "calc.mts")
+            with open(mts_file, "w", encoding="utf-8") as f:
+                f.write("export const x = 1; // clean\n")
+            mts_fp = arena_core._file_fingerprint(mts_file)
+            probe_cache = {
+                "tsc": {
+                    ("tsc", "cfg", None, None, (mts_fp,)): True,
+                    ("tsc", "other_cfg", None, None, (("other", 1, 1),)): True,
+                }
+            }
+            arena_core._evict_failed_fps_from_cache(probe_cache, {mts_fp})
+            self.assertEqual(len(probe_cache["tsc"]), 1)
+            self.assertIn(("tsc", "other_cfg", None, None, (("other", 1, 1),)), probe_cache["tsc"])
+
+            # enforce_dual_caps: co-occurring secret_hits + personal_path_hits under strict_benchmark=False
+            capped = arena_core.enforce_dual_caps(
+                [{"score": 95, "concrete_proof_verified": True, "world_benchmark_passed": True}],
+                strict_proof=True,
+                strict_benchmark=False,
+                static_errors={
+                    "secret_hits": ["env.ts (github_token)"],
+                    "personal_path_hits": ["cfg.py:1: personal path leak (win_user_path: C:\\Users\\<redacted>)"],
+                },
+            )
+            self.assertEqual(capped[0]["score"], 75)
+            self.assertIn("secret_leak_cap_75", capped[0]["caps_applied"])
+            self.assertIn("personal_path_cap_75", capped[0]["caps_applied"])
+            joined_blk = "\n".join(capped[0]["blocking_issues"])
+            self.assertIn("secret or API key", joined_blk)
+            self.assertIn("Personal user path leak", joined_blk)
+        finally:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
+
+        # 4. foxswarm_contracts: division-vs-regex, cyclic re-exports, deep templates, TS generic arrows
+        fc = self._load_sibling_module("foxswarm_contracts")
+        tmp_c = tempfile.mkdtemp(prefix="foxswarm_r2_contracts_")
+        try:
+            os.makedirs(os.path.join(tmp_c, "js"), exist_ok=True)
+            os.makedirs(os.path.join(tmp_c, "pypkg"), exist_ok=True)
+            c_files = {
+                "js/div_mod.ts": (
+                    "export function half(x: number) { return (x) / 2; } // trailing division comment\n"
+                    "export function checkRe(s: string) { if (s) /abc\\/def/.test(s); const fn = (v: string) => /xyz/.test(v); return fn(s); }\n"
+                    "export const pair = <A, B>(a: A, b: B): Record<string, unknown> => ({ a, b });\n"
+                    "export const cmpA = 1 < 2, cmpB = 3 > 1;\n"
+                    "export function keptAfterDiv() { return 42; }\n"
+                ),
+                "js/use_div.ts": (
+                    "import { half, checkRe, pair, cmpA, cmpB, keptAfterDiv } from './div_mod';\n"
+                    "export const res = [half, checkRe, pair, cmpA, cmpB, keptAfterDiv];\n"
+                ),
+                "js/bad_generic_import.ts": (
+                    "import { B } from './div_mod';\n"
+                    "export const bad = B;\n"
+                ),
+                "js/cyc_a.ts": "export const A_SYM = 1;\nexport * from './cyc_b';\n",
+                "js/cyc_b.ts": "export const B_SYM = 2;\nexport * from './cyc_a';\n",
+                "js/use_cyc.ts": (
+                    "import { B_SYM } from './cyc_a';\n"
+                    "import { A_SYM } from './cyc_b';\n"
+                    "export const both = [A_SYM, B_SYM];\n"
+                ),
+                "js/deep_tpl.js": (
+                    "export const tpl = " + ("`${" * 200) + "1" + ("}`" * 200) + ";\n"
+                    "export const okAfterTpl = true;\n"
+                ),
+                "pypkg/__init__.py": "",
+                "pypkg/cyc_a.py": "A_VAL = 1\nfrom .cyc_b import *\n",
+                "pypkg/cyc_b.py": "B_VAL = 2\nfrom .cyc_a import *\n",
+                "pypkg/use_cyc.py": "from .cyc_a import B_VAL\nfrom .cyc_b import A_VAL\n",
+            }
+            for rel, content in c_files.items():
+                with open(os.path.join(tmp_c, rel.replace("/", os.sep)), "w", encoding="utf-8") as f:
+                    f.write(content)
+
+            clean_r2 = fc.check_cross_module_contracts(
+                tmp_c,
+                ["js/div_mod.ts", "js/use_div.ts", "js/use_cyc.ts", "js/deep_tpl.js", "pypkg/use_cyc.py"],
+            )
+            self.assertEqual(clean_r2["drift_count"], 0, f"Unexpected drift on valid R2 edge cases: {clean_r2['issues']}")
+
+            # B must NOT be spuriously exported by `export const pair = <A, B>(...)`
+            bad_gen = fc.check_cross_module_contracts(tmp_c, ["js/bad_generic_import.ts"])
+            self.assertEqual(bad_gen["drift_count"], 1)
+            self.assertEqual(bad_gen["issues"][0]["symbol"], "B")
+
+            # Deeply nested destructuring must not raise RecursionError
+            deep_destr = ("{a:" * 150) + "leaf" + ("}" * 150)
+            self.assertIsInstance(fc._extract_destructuring_bindings(deep_destr), set)
+        finally:
+            shutil.rmtree(tmp_c, ignore_errors=True)
+
+        # 5. foxswarm_visual_diff: DecompressionBombError and corrupt PNG must not abort remaining valid pairs
+        vd = self._load_sibling_module("foxswarm_visual_diff")
+        if getattr(vd, "HAS_PILLOW", False) and getattr(vd, "Image", None) is not None:
+            tmp_vd_ws = tempfile.mkdtemp(prefix="foxswarm_r2_vd_ws_")
+            tmp_vd_run = tempfile.mkdtemp(prefix="foxswarm_r2_vd_run_")
+            try:
+                bomb_p = os.path.join(tmp_vd_ws, "bomb.png")
+                corrupt_p = os.path.join(tmp_vd_ws, "corrupt.png")
+                valid_p = os.path.join(tmp_vd_ws, "valid.png")
+                self._write_test_png(bomb_p, 48, 48, (10, 20, 30, 255))
+                self._write_test_png(corrupt_p, 48, 48, (10, 20, 30, 255))
+                self._write_test_png(valid_p, 48, 48, (10, 20, 30, 255))
+
+                snaps = vd.snapshot_round_visuals(tmp_vd_run, 1, [bomb_p, corrupt_p, valid_p])
+                self._write_test_png(bomb_p, 48, 48, (200, 200, 200, 255))
+                with open(corrupt_p, "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\nTRUNCATED_CORRUPT")
+                self._write_test_png(valid_p, 48, 48, (220, 40, 40, 255))
+
+                orig_open = vd.Image.open
+
+                def _bomb_open(path, *a, **kw):
+                    if os.path.basename(str(path)).endswith("bomb.png"):
+                        raise vd.Image.DecompressionBombError("synthetic_decompression_bomb")
+                    return orig_open(path, *a, **kw)
+
+                vd.Image.open = _bomb_open
+                try:
+                    sheets = vd.build_backstage_before_after_sheets(
+                        tmp_vd_run, 1, 2, snaps, [bomb_p, corrupt_p, valid_p], diff_threshold_pct=0.05
+                    )
+                finally:
+                    vd.Image.open = orig_open
+
+                self.assertEqual(len(sheets), 1, f"Expected 1 valid sheet after skipping bomb & corrupt PNG, got {sheets}")
+                self.assertEqual(sheets[0]["label"], "valid")
+            finally:
+                shutil.rmtree(tmp_vd_ws, ignore_errors=True)
+                shutil.rmtree(tmp_vd_run, ignore_errors=True)
+
+        # 6. foxswarm_workflow: multi-wave monotonic group numbering, BaseException outcome safety, explicit_safety_waived telemetry
+        tmp_wf_ws = tempfile.mkdtemp(prefix="foxswarm_r2_wf_ws_")
+        tmp_wf_runs = tempfile.mkdtemp(prefix="foxswarm_r2_wf_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            os.makedirs(os.path.join(tmp_wf_ws, "mods"), exist_ok=True)
+            tracks_20 = []
+            for i in range(1, 21):
+                rel = f"mods/m{i}.py"
+                with open(os.path.join(tmp_wf_ws, "mods", f"m{i}.py"), "w", encoding="utf-8") as f:
+                    f.write(f"V = {i}\n")
+                tracks_20.append({
+                    "name": f"Mod{i}",
+                    "strategy": f"Update {rel}",
+                    "owned_scope": rel,
+                    "deliverable_contract": f"Update {rel} cleanly.",
+                })
+
+            os.chdir(tmp_wf_ws)
+            r_wf = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Parallel build 20 independent modules with pipelined synthesis",
+                    "goal_title": "Multi-Wave Pipeline Monotonic Groups",
+                    "goal_subtitle": "Verify unique G1/G2 labels and explicit_safety_waived telemetry",
+                    "studios": "code_strategy",
+                    "execution_mode": "parallel_builders",
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "wave_size": 10,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_wf_runs,
+                    "tracks": tracks_20,
+                },
+                stub_overrides={"judge_scores": [95]},
+            )
+            plan_evs = [e["data"] for e in r_wf["events"] if e["type"] == "plan_ready"]
+            self.assertTrue(plan_evs)
+            self.assertEqual(plan_evs[0].get("direct_disjoint_reason"), "explicit_safety_waived")
+
+            group_roles = [c["role"] for c in r_wf["calls"] if str(c.get("key") or "").startswith("stage_2_semi")]
+            self.assertGreaterEqual(len(group_roles), 2, f"Expected >=2 pipelined groups across 2 waves, got {group_roles}")
+            self.assertEqual(len(group_roles), len(set(group_roles)), f"Duplicate multi-wave group labels: {group_roles}")
+            self.assertTrue(any("G1" in r for r in group_roles) and any("G2" in r for r in group_roles), f"Expected monotonic G1/G2 roles, got {group_roles}")
+
+            # Verify BaseException inside pipelined outcomes never crashes workflow normalization
+            pl_mod = self._load_sibling_module("foxswarm_pipeline")
+            orig_pipe_fn = pl_mod.run_wave_with_pipelined_groups
+            pipe_invoked = [False]
+
+            async def _pipe_with_raw_exc(wave_angles, run_comp_fn, run_group_fn, write_track_fn, **kw):
+                pipe_invoked[0] = True
+                res = await orig_pipe_fn(wave_angles, run_comp_fn, run_group_fn, write_track_fn, **kw)
+                if res["outcomes"]:
+                    res["outcomes"][0] = RuntimeError("raw_pipeline_exception")
+                return res
+
+            pl_mod.run_wave_with_pipelined_groups = _pipe_with_raw_exc
+            try:
+                r_exc = self._run_workflow_harness(
+                    {
+                        **self._sharpened_fast_fields(),
+                        "task": "Parallel build 11 modules with raw exception outcome",
+                        "goal_title": "Pipeline BaseException Normalization",
+                        "goal_subtitle": "Normalize non-dict outcomes safely",
+                        "studios": "code_strategy",
+                        "execution_mode": "parallel_builders",
+                        "apply_to_workspace": False,
+                        "git_safety": False,
+                        "backup_safety": False,
+                        "save_memory": False,
+                        "use_trajectory": False,
+                        "wave_size": 11,
+                        "judges_count": 1,
+                        "max_rounds": 1,
+                        "runs_dir": tmp_wf_runs,
+                        "tracks": tracks_20[:11],
+                    },
+                    stub_overrides={"judge_scores": [95]},
+                )
+                self.assertTrue(pipe_invoked[0], "Expected pipelined wave runner to execute")
+                self.assertTrue(r_exc["result"]["blind_audit"]["approved"])
+            finally:
+                pl_mod.run_wave_with_pipelined_groups = orig_pipe_fn
+        finally:
+            os.chdir(orig_cwd)
+            for d in (tmp_wf_ws, tmp_wf_runs):
+                shutil.rmtree(d, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

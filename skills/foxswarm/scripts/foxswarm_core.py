@@ -41,6 +41,36 @@ import time
 import unicodedata
 
 # ---------------------------------------------------------------------------
+# SIBLING MODULE LOADER (CWD-INDEPENDENT VIA Path(__file__).resolve().parent)
+# ---------------------------------------------------------------------------
+_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+_SIBLING_LOAD_LOCK = threading.RLock()
+
+
+def load_sibling_module(module_name):
+    """Load a sibling FoxSwarm module relative to Path(__file__).resolve().parent regardless of CWD."""
+    with _SIBLING_LOAD_LOCK:
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            return existing
+        mod_path = _SCRIPTS_DIR / f"{module_name}.py"
+        if not mod_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(module_name, str(mod_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except (ImportError, OSError, SyntaxError, RuntimeError, ValueError, TypeError, AttributeError):
+            sys.modules.pop(module_name, None)
+            return None
+        return mod
+
+# ---------------------------------------------------------------------------
 # PORTABLE CROSS-PLATFORM PATH AUTO-DISCOVERY (ZERO HARDCODED USER PATHS)
 # ---------------------------------------------------------------------------
 _HOME_DIR = os.path.expanduser("~")
@@ -118,7 +148,7 @@ FINAL_RENDER_EXTS = FINAL_RENDER_VIDEO_EXTS | FINAL_RENDER_IMAGE_EXTS
 JURY_NOTE_STATUSES = frozenset({"queued", "seen_by_jury", "applying", "resolved"})
 
 TEXT_SCAN_EXTS = frozenset({
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
     ".json", ".md", ".html", ".css", ".scss", ".gd", ".gdshader",
     ".txt", ".yml", ".yaml", ".ps1", ".sql", ".swift", ".kt", ".vue", ".svelte",
 })
@@ -392,6 +422,49 @@ def _has_multimodule_build_signal(raw_task, studio_blend):
     return bool(_MULTIMODULE_CUE_RE.search(norm) and _BUILD_VERB_RE.search(norm))
 
 
+def can_use_workspace_share(work_dir, git_enabled=False, git_root=None):
+    """0ms pre-check detecting whether workspace='share' is supported in work_dir."""
+    mod = load_sibling_module("foxswarm_fastpath")
+    fn = getattr(mod, "can_use_workspace_share", None) if mod is not None else None
+    if callable(fn):
+        return fn(work_dir, git_enabled=git_enabled, git_root=git_root)
+    if not git_enabled or not work_dir or not os.path.isdir(work_dir):
+        return False, "not_git_repo"
+    root = git_root or work_dir
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False, "missing_git_dir"
+    return True, "ok"
+
+
+def resolve_direct_disjoint_write(
+    apply_to_workspace,
+    is_parallel_builders,
+    disjoint_check,
+    git_enabled,
+    nongit_backup_ready,
+):
+    """Resolve whether parallel builders can safely write directly to disjoint owned_scope files."""
+    mod = load_sibling_module("foxswarm_fastpath")
+    fn = getattr(mod, "resolve_direct_disjoint_write", None) if mod is not None else None
+    if callable(fn):
+        return fn(
+            apply_to_workspace,
+            is_parallel_builders,
+            disjoint_check,
+            git_enabled,
+            nongit_backup_ready,
+        )
+    if not apply_to_workspace:
+        return False, "readonly_run"
+    if not is_parallel_builders:
+        return False, "not_parallel_builders"
+    if not (isinstance(disjoint_check, dict) and disjoint_check.get("disjoint")):
+        return False, str((disjoint_check or {}).get("reason") or "scopes_not_disjoint")
+    if not (git_enabled or nongit_backup_ready):
+        return False, "no_safety_backup"
+    return True, "ok"
+
+
 def resolve_execution_mode(
     raw_task,
     studio_blend,
@@ -401,6 +474,8 @@ def resolve_execution_mode(
     requested_mode="auto",
     director_mode=None,
     disjoint_scopes=False,
+    work_dir=None,
+    git_root=None,
 ):
     """Deterministic Stage 2 planner returning mode, effective_workspace, and reason."""
     req = str(requested_mode or "auto").strip().lower()
@@ -443,12 +518,28 @@ def resolve_execution_mode(
     else:
         mode, reason = "compete", "auto_default_compete"
 
+    share_check_reason = ""
     if mode == "parallel_builders" and can_apply and has_disjoint:
         effective_workspace = "inherit"
         reason = f"{reason}_direct_disjoint"
+    elif mode == "parallel_builders" and is_git:
+        if work_dir is not None:
+            can_share, share_check_reason = can_use_workspace_share(
+                work_dir, git_enabled=is_git, git_root=git_root
+            )
+            if can_share:
+                effective_workspace = "share"
+            else:
+                effective_workspace = "inherit"
+                reason = f"{reason}_share_unavailable"
+        else:
+            effective_workspace = "share"
     else:
-        effective_workspace = "share" if (mode == "parallel_builders" and is_git) else "inherit"
-    return {"mode": mode, "effective_workspace": effective_workspace, "reason": reason}
+        effective_workspace = "inherit"
+    res = {"mode": mode, "effective_workspace": effective_workspace, "reason": reason}
+    if share_check_reason:
+        res["share_check_reason"] = share_check_reason
+    return res
 
 
 def resolve_group_synthesis_threshold(direct_disjoint_write=False):
@@ -3284,7 +3375,9 @@ def format_preflight_markdown(preflight):
     json_errs = sc.get("json_errors") or []
     py_errs = sc.get("py_syntax_errors") or []
     js_errs = sc.get("js_syntax_errors") or []
+    ts_errs = sc.get("ts_errors") or []
     secrets_hits = sc.get("secret_hits") or []
+    pii_hits = sc.get("personal_path_hits") or []
     ruff_issues = sc.get("ruff_issues") or []
     if json_errs or py_errs or js_errs:
         lines.append("- Syntax/JSON errors (FAIL):")
@@ -3292,14 +3385,33 @@ def format_preflight_markdown(preflight):
             lines.append(f"  - {strip_long_dashes(str(e))}")
     else:
         lines.append("- Syntax & JSON checks: Clean (0 errors)")
+    if ts_errs:
+        lines.append("- TypeScript tsc errors (FAIL):")
+        for e in ts_errs[:8]:
+            lines.append(f"  - {truncate_clean_boundary(strip_long_dashes(str(e)), 200)}")
     if secrets_hits:
         lines.append("- Secret leaks detected (FAIL): " + ", ".join(strip_long_dashes(str(x)) for x in secrets_hits[:6]))
     else:
         lines.append("- Secret scanner: Clean (0 hits)")
+    if pii_hits:
+        lines.append("- Personal path leaks detected (FAIL): " + ", ".join(strip_long_dashes(str(x)) for x in pii_hits[:6]))
     if ruff_issues:
         lines.append(f"- Ruff lint notices ({len(ruff_issues)}):")
         for r in ruff_issues[:5]:
             lines.append(f"  - {truncate_clean_boundary(strip_long_dashes(str(r)), 200)}")
+
+    cdrift = preflight.get("contract_drift") or {}
+    if isinstance(cdrift, dict):
+        d_cnt = int(cdrift.get("drift_count") or 0)
+        c_cnt = int(cdrift.get("checked_files") or 0)
+        if d_cnt > 0:
+            d_block = format_contract_drift_block(cdrift).strip()
+            if d_block:
+                lines.append(f"\n{strip_long_dashes(d_block)}")
+            else:
+                lines.append(f"- Cross-module contract drift (WARN): {d_cnt} issue(s) across {c_cnt} file(s)")
+        elif c_cnt > 0:
+            lines.append(f"- Cross-module contracts: Clean (0 drift across {c_cnt} file(s))")
 
     anim = preflight.get("animation_quality") or {}
     if anim.get("low_fps_hits"):
@@ -3497,25 +3609,31 @@ def write_track_output_file(run_id, filename_slug, candidate, runs_dir=RUNS_DIR_
     return target_path
 
 
-def write_all_track_files(run_id, candidates, prefix="track", runs_dir=RUNS_DIR_PATH):
-    """Persist all candidates losslessly to runs/<run_id>/tracks/<prefix>_<idx>.md (or <prefix><idx>.md for _g)."""
+def write_single_track_entry(run_id, candidate, index, prefix="track", runs_dir=RUNS_DIR_PATH):
+    """Persist one candidate losslessly to runs/<run_id>/tracks/<prefix>_<index>.md and return its entry dict."""
     safe_prefix = _sanitize_track_slug(prefix, default="track")
     compact_group_suffix = bool(re.search(r"_g$", safe_prefix))
-    entries = []
-    for idx, cand in enumerate(candidates or [], start=1):
-        slug = f"{safe_prefix}{idx}" if compact_group_suffix else f"{safe_prefix}_{idx}"
-        target_path, char_count = _write_track_record(run_id, slug, cand, runs_dir=runs_dir)
-        is_dict = isinstance(cand, dict)
-        entries.append({
-            "index": idx,
-            "angle_name": _strip_prompt_md_noise(cand.get("angle_name") or f"Track {idx}", single_line=True) if is_dict else f"Track {idx}",
-            "summary": _strip_prompt_md_noise(cand.get("summary") or "", single_line=True) if is_dict else truncate_clean_boundary(_strip_prompt_md_noise(cand, single_line=True), 220),
-            "key_decisions": _clean_prompt_str_list(cand.get("key_decisions")) if is_dict else [],
-            "strengths": _clean_prompt_str_list(cand.get("strengths")) if is_dict else [],
-            "file_path": target_path,
-            "char_count": char_count,
-        })
-    return entries
+    idx = max(1, int(index))
+    slug = f"{safe_prefix}{idx}" if compact_group_suffix else f"{safe_prefix}_{idx}"
+    target_path, char_count = _write_track_record(run_id, slug, candidate, runs_dir=runs_dir)
+    is_dict = isinstance(candidate, dict)
+    return {
+        "index": idx,
+        "angle_name": _strip_prompt_md_noise(candidate.get("angle_name") or f"Track {idx}", single_line=True) if is_dict else f"Track {idx}",
+        "summary": _strip_prompt_md_noise(candidate.get("summary") or "", single_line=True) if is_dict else truncate_clean_boundary(_strip_prompt_md_noise(candidate, single_line=True), 220),
+        "key_decisions": _clean_prompt_str_list(candidate.get("key_decisions")) if is_dict else [],
+        "strengths": _clean_prompt_str_list(candidate.get("strengths")) if is_dict else [],
+        "file_path": target_path,
+        "char_count": char_count,
+    }
+
+
+def write_all_track_files(run_id, candidates, prefix="track", runs_dir=RUNS_DIR_PATH):
+    """Persist all candidates losslessly to runs/<run_id>/tracks/<prefix>_<idx>.md (or <prefix><idx>.md for _g)."""
+    return [
+        write_single_track_entry(run_id, cand, idx, prefix=prefix, runs_dir=runs_dir)
+        for idx, cand in enumerate(candidates or [], start=1)
+    ]
 
 
 def format_track_index_for_prompt(track_entries, heading_prefix="Track"):
@@ -3769,6 +3887,7 @@ _FINAL_RENDER_NEGATIVE_TOKENS = frozenset({
 _FINAL_RENDER_NEGATIVE_DIRS = frozenset({
     "visual_ab", "tmp", "temp", "debug", "raw", "frames", "keyframes",
     "intermediate", "scratch", "backups", "thumbs", "thumbnails", "dumps",
+    "before_after", "round_visuals",
 })
 
 
@@ -5267,6 +5386,281 @@ def build_preflight_change_digest(
     }
 
 
+_FALLBACK_PII_PLACEHOLDERS = frozenset({
+    "user", "username", "yourname", "your_name", "name", "example", "demo",
+    "runner", "runneradmin", "ubuntu", "ci", "test", "app", "node", "admin",
+})
+_FALLBACK_PII_PATH_RE = re.compile(
+    r"(?P<win>[A-Za-z]:[/\\]Users[/\\])(?P<win_user>[A-Za-z0-9._-]{2,40})"
+    r"|(?<![A-Za-z0-9_.:-])(?P<unix>/(?:Users|home)/)(?P<unix_user>[A-Za-z0-9._-]{2,40})"
+)
+
+
+def scan_personal_path_leaks(content, raw_path):
+    """Scan file content for personal user home path leaks via foxswarm_probes_ext (with safe fallback)."""
+    mod = load_sibling_module("foxswarm_probes_ext")
+    fn = getattr(mod, "scan_personal_path_leaks", None) if mod is not None else None
+    if callable(fn):
+        return list(fn(content, raw_path) or [])
+    if not content:
+        return []
+    hits = []
+    seen = set()
+    for m in _FALLBACK_PII_PATH_RE.finditer(str(content)):
+        prefix = m.group("win") or m.group("unix") or ""
+        uname = (m.group("win_user") or m.group("unix_user") or "").strip()
+        if not uname or uname.lower() in _FALLBACK_PII_PLACEHOLDERS or uname.startswith("<"):
+            continue
+        redacted = f"{prefix}<redacted>"
+        key = (prefix.lower(), uname.lower())
+        if key not in seen:
+            seen.add(key)
+            hits.append(f"{raw_path}: personal path leak ({redacted})")
+            if len(hits) >= 6:
+                break
+    return hits
+
+
+def probe_js_syntax_files(js_files, work_dir, node_exe, probe_cache=None, failed_fps=None, cache_stats=None):
+    """Delegate JS/MJS/CJS syntax probing to foxswarm_probes_ext (with stdlib fallback)."""
+    mod = load_sibling_module("foxswarm_probes_ext")
+    fn = getattr(mod, "probe_js_syntax_files", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(
+                js_files,
+                work_dir,
+                node_exe,
+                probe_cache=probe_cache,
+                failed_fps=failed_fps,
+                cache_stats=cache_stats,
+                subprocess_runner=run_subprocess_bounded,
+            )
+        except TypeError:
+            res = fn(
+                js_files,
+                work_dir,
+                node_exe,
+                probe_cache=probe_cache,
+                failed_fps=failed_fps,
+                cache_stats=cache_stats,
+            )
+        return list(res or [])
+    if not js_files or not node_exe:
+        return []
+    node_cache = _probe_cache_bucket(probe_cache, "node_js")
+    errs = []
+    for item in list(js_files)[:12]:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            raw_p, abs_p = item[0], item[1]
+            fp = item[2] if len(item) >= 3 else _file_fingerprint(abs_p)
+        else:
+            raw_p = str(item)
+            abs_p = _resolve_workspace_file(raw_p, work_dir)
+            fp = _file_fingerprint(abs_p) if abs_p else None
+        if not abs_p or not os.path.isfile(abs_p):
+            continue
+        if node_cache is not None and fp is not None and node_cache.get(fp) is True:
+            if isinstance(cache_stats, dict):
+                cache_stats["hits"] = cache_stats.get("hits", 0) + 1
+            continue
+        if isinstance(cache_stats, dict):
+            cache_stats["misses"] = cache_stats.get("misses", 0) + 1
+        try:
+            pr = run_subprocess_bounded(
+                [node_exe, "--check", abs_p],
+                cwd=work_dir if work_dir and os.path.isdir(work_dir) else None,
+                timeout=6,
+                text=True,
+            )
+            if pr.returncode != 0:
+                detail = ((pr.stderr or pr.stdout or "").strip().splitlines() or ["SyntaxError"])[-1]
+                errs.append(f"{raw_p}: {strip_long_dashes(detail)[:140]}")
+                _mark_probe_fail(node_cache, fp, failed_fps)
+            elif node_cache is not None and fp is not None:
+                node_cache[fp] = True
+        except (OSError, subprocess.SubprocessError):
+            _mark_probe_fail(node_cache, fp, failed_fps)
+    return errs
+
+
+def probe_typescript_tsc(ts_files, work_dir, probe_cache=None, failed_fps=None, cache_stats=None, timeout=20):
+    """Delegate bounded cached tsc --noEmit probing to foxswarm_probes_ext (graceful skip when absent)."""
+    mod = load_sibling_module("foxswarm_probes_ext")
+    fn = getattr(mod, "probe_typescript_tsc", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(
+                ts_files,
+                work_dir,
+                probe_cache=probe_cache,
+                failed_fps=failed_fps,
+                cache_stats=cache_stats,
+                timeout=timeout,
+                subprocess_runner=run_subprocess_bounded,
+            )
+        except TypeError:
+            res = fn(
+                ts_files,
+                work_dir,
+                probe_cache=probe_cache,
+                failed_fps=failed_fps,
+                cache_stats=cache_stats,
+                timeout=timeout,
+            )
+        return res if isinstance(res, dict) else {"status": "skipped", "reason": "invalid_result", "errors": []}
+    return {
+        "status": "skipped",
+        "reason": "no_ts_files" if not ts_files else "probe_unavailable",
+        "errors": [],
+    }
+
+
+def classify_mechanical_preflight_blockers(preflight_result):
+    """Classify deterministic mechanical preflight blockers eligible for 1-shot Pre-Jury auto-fix."""
+    mod = load_sibling_module("foxswarm_probes_ext")
+    fn = getattr(mod, "classify_mechanical_preflight_blockers", None) if mod is not None else None
+    if callable(fn):
+        res = fn(preflight_result)
+        if isinstance(res, dict):
+            return res
+    pf = preflight_result if isinstance(preflight_result, dict) else {}
+    blockers = []
+    dashes = pf.get("disk_long_dashes") or {}
+    if dashes.get("found"):
+        for f in (dashes.get("files") or [])[:6]:
+            if isinstance(f, dict) and f.get("path"):
+                blockers.append(f"Long dash on disk: {f['path']} ({f.get('count', 1)})")
+    sc = pf.get("static_checks") or {}
+    for label, key in (
+        ("JSON syntax error", "json_errors"),
+        ("Python syntax error", "py_syntax_errors"),
+        ("JS syntax error", "js_syntax_errors"),
+        ("TypeScript error", "ts_errors"),
+        ("Personal path leak", "personal_path_hits"),
+        ("Secret leak", "secret_hits"),
+    ):
+        for item in (sc.get(key) or [])[:6]:
+            blockers.append(f"{label}: {strip_long_dashes(str(item))}")
+    fix_brief = (
+        "Resolve ONLY these deterministic mechanical preflight blockers on disk:\n"
+        + "\n".join(f"- {b}" for b in blockers)
+        if blockers
+        else ""
+    )
+    return {
+        "has_mechanical_blockers": bool(blockers),
+        "blockers": blockers,
+        "fix_brief": fix_brief,
+    }
+
+
+def check_cross_module_contracts(work_dir, files_touched):
+    """Run 0-token cross-module import/export contract drift check via foxswarm_contracts."""
+    mod = load_sibling_module("foxswarm_contracts")
+    fn = getattr(mod, "check_cross_module_contracts", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(work_dir, files_touched)
+            if isinstance(res, dict):
+                return res
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return {"checked_files": 0, "drift_count": 0, "issues": [], "summary_md": ""}
+    return {"checked_files": 0, "drift_count": 0, "issues": [], "summary_md": ""}
+
+
+def format_contract_drift_block(report):
+    """Format cross-module contract drift report via foxswarm_contracts."""
+    mod = load_sibling_module("foxswarm_contracts")
+    fn = getattr(mod, "format_contract_drift_block", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(report) or "")
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return ""
+    if not isinstance(report, dict) or not report.get("drift_count"):
+        return ""
+    summary = strip_long_dashes(str(report.get("summary_md") or "").strip())
+    return f"\nCross-Module Contract Drift Gate (0-Token Check)\n{summary}\n" if summary else ""
+
+
+def snapshot_round_visuals(run_dir, round_idx, verified_artifacts):
+    """Save backstage-only Round N visual snapshots under <run_dir>/tracks/round_visuals/."""
+    mod = load_sibling_module("foxswarm_visual_diff")
+    fn = getattr(mod, "snapshot_round_visuals", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(run_dir, round_idx, verified_artifacts)
+            return dict(res) if isinstance(res, dict) else {}
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return {}
+    return {}
+
+
+def build_backstage_before_after_sheets(
+    run_dir,
+    prev_round_idx,
+    curr_round_idx,
+    prev_snapshots,
+    curr_artifacts,
+    diff_threshold_pct=0.05,
+):
+    """Build backstage-only Before | After visual comparison sheets strictly for Stage 3 Round 2+ Jury judges."""
+    mod = load_sibling_module("foxswarm_visual_diff")
+    fn = getattr(mod, "build_backstage_before_after_sheets", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(
+                run_dir,
+                prev_round_idx,
+                curr_round_idx,
+                prev_snapshots,
+                curr_artifacts,
+                diff_threshold_pct=diff_threshold_pct,
+            )
+            return list(res) if isinstance(res, list) else []
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return []
+    return []
+
+
+def format_backstage_diff_block(diff_sheets):
+    """Format backstage-only Before/After sheet instructions strictly for Jury judge prompts."""
+    mod = load_sibling_module("foxswarm_visual_diff")
+    fn = getattr(mod, "format_backstage_diff_block", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(diff_sheets) or "")
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return ""
+    return ""
+
+
+def _evict_failed_fps_from_cache(probe_cache, failed_fps):
+    """Evict failed file fingerprints from all probe cache buckets including 5-tuple tsc keys."""
+    if not isinstance(probe_cache, dict) or not failed_fps:
+        return
+    for bucket_name, b in probe_cache.items():
+        if not isinstance(b, dict):
+            continue
+        for ffp in failed_fps:
+            b.pop(ffp, None)
+        if bucket_name == "tsc":
+            stale_keys = [
+                k
+                for k in b
+                if isinstance(k, tuple)
+                and len(k) >= 5
+                and (
+                    k[2] in failed_fps
+                    or k[3] in failed_fps
+                    or (isinstance(k[4], tuple) and any(ffp in k[4] for ffp in failed_fps))
+                )
+            ]
+            for sk in stale_keys:
+                b.pop(sk, None)
+
+
 def run_local_preflight_probes(
     work_dir,
     files_touched=None,
@@ -5289,15 +5683,16 @@ def run_local_preflight_probes(
     1. Real disk em-dash / en-dash scan across touched files
     2. Real visual artifact existence check on disk for visual studios
     3. Compact git diff --stat (when Git safety is enabled)
-    4. Fast JSON / Python AST / ruff syntax check + secret leak scan on touched files
+    4. Fast JSON / Python AST / ruff / JS / cached tsc syntax checks + secret & personal path scan
+    5. Cross-module import/export contract drift check
     """
     studios_set = set(active_studios or [])
     is_visual_studio = bool(studios_set & VISUAL_STUDIO_IDS)
     cache_enabled = isinstance(probe_cache, dict)
-    cache_ns = ("text_scan", "ruff", "node_js", "animation", "web", "media")
+    cache_ns = ("text_scan", "ruff", "node_js", "tsc", "animation", "web", "media")
     buckets = {ns: (_probe_cache_bucket(probe_cache, ns) if cache_enabled else None) for ns in cache_ns}
     by_probe = {ns: {"hits": 0, "misses": 0} for ns in cache_ns}
-    text_cache, ruff_cache, node_cache = buckets["text_scan"], buckets["ruff"], buckets["node_js"]
+    text_cache, ruff_cache = buckets["text_scan"], buckets["ruff"]
     text_failed_fps = set()
 
     disk_dash_files = []
@@ -5307,7 +5702,9 @@ def run_local_preflight_probes(
     js_syntax_errors = []
     py_files_for_ruff = []
     js_files_for_node = []
+    ts_files_for_tsc = []
     secret_hits = []
+    personal_path_hits = []
     checked_files = []
     seen_checked_abs = set()
 
@@ -5327,8 +5724,10 @@ def run_local_preflight_probes(
             continue
         if ext_low == ".py":
             py_files_for_ruff.append((abs_p, fp))
-        elif ext_low in (".mjs", ".cjs"):
+        elif ext_low in (".js", ".mjs", ".cjs"):
             js_files_for_node.append((raw_p, abs_p, fp))
+        elif ext_low in (".ts", ".tsx", ".mts", ".cts"):
+            ts_files_for_tsc.append((raw_p, abs_p, fp))
         if text_cache is not None and fp is not None and text_cache.get(fp) is True:
             by_probe["text_scan"]["hits"] += 1
             continue
@@ -5338,7 +5737,13 @@ def run_local_preflight_probes(
                 content = f.read()
         except OSError:
             continue
-        d0, s0, j0, p0 = disk_dash_total, len(secret_hits), len(json_errors), len(py_syntax_errors)
+        d0, s0, pii0, j0, p0 = (
+            disk_dash_total,
+            len(secret_hits),
+            len(personal_path_hits),
+            len(json_errors),
+            len(py_syntax_errors),
+        )
 
         dscan = detect_long_dashes(content)
         if dscan["found"]:
@@ -5353,6 +5758,10 @@ def run_local_preflight_probes(
             if pat_re.search(content):
                 secret_hits.append(f"{raw_p} ({pat_name})")
 
+        pii_found = scan_personal_path_leaks(content, raw_p)
+        if pii_found:
+            personal_path_hits.extend(pii_found)
+
         if ext_low == ".json":
             try:
                 json.loads(content)
@@ -5363,25 +5772,30 @@ def run_local_preflight_probes(
                 ast.parse(content, filename=abs_p)
             except SyntaxError as exc:
                 py_syntax_errors.append(f"{raw_p}:{exc.lineno}: {exc.msg}")
-        if disk_dash_total > d0 or len(secret_hits) > s0 or len(json_errors) > j0 or len(py_syntax_errors) > p0:
+        if (
+            disk_dash_total > d0
+            or len(secret_hits) > s0
+            or len(personal_path_hits) > pii0
+            or len(json_errors) > j0
+            or len(py_syntax_errors) > p0
+        ):
             _mark_probe_fail(text_cache, fp, text_failed_fps)
         elif text_cache is not None and fp is not None:
             text_cache[fp] = True
 
-    uncached_py, uncached_js = [], []
+    if cache_enabled and text_failed_fps:
+        _evict_failed_fps_from_cache(probe_cache, text_failed_fps)
+
+    uncached_py = []
     for abs_p, fp in py_files_for_ruff[:12]:
         if ruff_cache is not None and fp is not None and ruff_cache.get(fp) is True and fp not in text_failed_fps:
             by_probe["ruff"]["hits"] += 1
         else:
             uncached_py.append((abs_p, fp))
             by_probe["ruff"]["misses"] += 1
-    for raw_p, abs_p, fp in js_files_for_node[:8]:
-        if node_cache is not None and fp is not None and node_cache.get(fp) is True and fp not in text_failed_fps:
-            by_probe["node_js"]["hits"] += 1
-        else:
-            uncached_js.append((raw_p, abs_p, fp))
-            by_probe["node_js"]["misses"] += 1
-    ruff_failed_fps, node_failed_fps, anim_failed_fps, web_failed_fps, media_failed_fps = set(), set(), set(), set(), set()
+
+    ruff_failed_fps, node_failed_fps, tsc_failed_fps = set(), set(), set()
+    anim_failed_fps, web_failed_fps, media_failed_fps = set(), set(), set()
 
     def _run_ruff_check():
         if not uncached_py:
@@ -5420,29 +5834,33 @@ def run_local_preflight_probes(
         return []
 
     def _run_node_js_syntax():
-        if not uncached_js:
+        if not js_files_for_node:
             return []
         node_exe = _resolve_stable_node_exe()
         if not node_exe:
             return []
-        errs = []
-        for raw_p, abs_p, fp in uncached_js:
-            try:
-                pr = run_subprocess_bounded(
-                    [node_exe, "--check", abs_p],
-                    cwd=work_dir if os.path.isdir(work_dir) else None,
-                    timeout=6,
-                    text=True,
-                )
-                if pr.returncode != 0:
-                    detail = ((pr.stderr or pr.stdout or "").strip().splitlines() or ["SyntaxError"])[-1]
-                    errs.append(f"{raw_p}: {strip_long_dashes(detail)[:140]}")
-                    _mark_probe_fail(node_cache, fp, node_failed_fps)
-                elif node_cache is not None and fp is not None and fp not in text_failed_fps:
-                    node_cache[fp] = True
-            except Exception:
-                _mark_probe_fail(node_cache, fp, node_failed_fps)
-        return errs
+        js_raw_list = [raw_p for raw_p, _, _ in js_files_for_node[:12]]
+        return probe_js_syntax_files(
+            js_raw_list,
+            work_dir,
+            node_exe,
+            probe_cache=probe_cache,
+            failed_fps=node_failed_fps,
+            cache_stats=by_probe["node_js"],
+        )
+
+    def _run_tsc_check():
+        if not ts_files_for_tsc:
+            return {"status": "skipped", "reason": "no_ts_files", "errors": []}
+        ts_raw_list = [raw_p for raw_p, _, _ in ts_files_for_tsc[:16]]
+        return probe_typescript_tsc(
+            ts_raw_list,
+            work_dir,
+            probe_cache=probe_cache,
+            failed_fps=tsc_failed_fps,
+            cache_stats=by_probe["tsc"],
+            timeout=20,
+        )
 
     verified_artifacts = []
     missing_artifacts = []
@@ -5496,28 +5914,75 @@ def run_local_preflight_probes(
     has_web_targets = any(os.path.splitext(p)[1].lower() in WEB_PROBE_EXTS for p in all_probe_candidates)
     has_media_targets = any(os.path.splitext(p)[1].lower() in MEDIA_PROBE_EXTS for p in all_probe_candidates)
     active_subproc_tasks = (
-        int(has_digest_work) + int(has_anim_targets) + int(bool(uncached_py))
-        + int(bool(uncached_js)) + int(has_web_targets) + int(has_media_targets)
+        int(has_digest_work)
+        + int(has_anim_targets)
+        + int(bool(uncached_py))
+        + int(bool(js_files_for_node))
+        + int(bool(ts_files_for_tsc))
+        + int(has_web_targets)
+        + int(has_media_targets)
     )
 
     if active_subproc_tasks >= 2:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, active_subproc_tasks)) as pool:
-            f_digest, f_anim, f_ruff, f_js, f_web, f_media = (
-                pool.submit(_run_digest), pool.submit(_run_anim), pool.submit(_run_ruff_check),
-                pool.submit(_run_node_js_syntax), pool.submit(_run_web), pool.submit(_run_media),
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(7, active_subproc_tasks)) as pool:
+            f_digest, f_anim, f_ruff, f_js, f_tsc, f_web, f_media = (
+                pool.submit(_run_digest),
+                pool.submit(_run_anim),
+                pool.submit(_run_ruff_check),
+                pool.submit(_run_node_js_syntax),
+                pool.submit(_run_tsc_check),
+                pool.submit(_run_web),
+                pool.submit(_run_media),
             )
-            change_digest, anim_probe, ruff_issues, js_syntax_errors, web_probe, media_probe = (
-                f_digest.result(), f_anim.result(), f_ruff.result(), f_js.result(), f_web.result(), f_media.result()
+            change_digest, anim_probe, ruff_issues, js_syntax_errors, tsc_probe, web_probe, media_probe = (
+                f_digest.result(),
+                f_anim.result(),
+                f_ruff.result(),
+                f_js.result(),
+                f_tsc.result(),
+                f_web.result(),
+                f_media.result(),
             )
     else:
-        change_digest, anim_probe, ruff_issues, js_syntax_errors, web_probe, media_probe = (
-            _run_digest(), _run_anim(), _run_ruff_check(), _run_node_js_syntax(), _run_web(), _run_media()
+        change_digest, anim_probe, ruff_issues, js_syntax_errors, tsc_probe, web_probe, media_probe = (
+            _run_digest(),
+            _run_anim(),
+            _run_ruff_check(),
+            _run_node_js_syntax(),
+            _run_tsc_check(),
+            _run_web(),
+            _run_media(),
         )
+
+    contract_drift = check_cross_module_contracts(work_dir, checked_files) if checked_files else {
+        "checked_files": 0,
+        "drift_count": 0,
+        "issues": [],
+        "summary_md": "",
+    }
+
     if cache_enabled:
-        for ffp in (text_failed_fps | ruff_failed_fps | node_failed_fps | anim_failed_fps | web_failed_fps | media_failed_fps):
-            for b in buckets.values():
-                if b is not None:
-                    b.pop(ffp, None)
+        all_failed_fps = (
+            text_failed_fps
+            | ruff_failed_fps
+            | node_failed_fps
+            | tsc_failed_fps
+            | anim_failed_fps
+            | web_failed_fps
+            | media_failed_fps
+        )
+        _evict_failed_fps_from_cache(probe_cache, all_failed_fps)
+
+    ts_errors = (
+        list(
+            tsc_probe.get("errors")
+            or tsc_probe.get("ts_errors")
+            or tsc_probe.get("diagnostics")
+            or []
+        )
+        if isinstance(tsc_probe, dict) and tsc_probe.get("status") != "skipped"
+        else []
+    )
 
     diff_stat = change_digest.get("git_diff_stat") or ""
     if not diff_stat and not change_digest.get("git_checked") and git_root and temp_git_index and base_tree_sha:
@@ -5545,12 +6010,16 @@ def run_local_preflight_probes(
         "animation_quality": anim_probe,
         "web_probe": web_probe,
         "media_probe": media_probe,
+        "tsc_probe": tsc_probe,
+        "contract_drift": contract_drift,
         "static_checks": {
             "json_errors": json_errors[:6],
             "py_syntax_errors": py_syntax_errors[:6],
             "js_syntax_errors": js_syntax_errors[:6],
+            "ts_errors": ts_errors[:8],
             "ruff_issues": ruff_issues,
             "secret_hits": secret_hits[:6],
+            "personal_path_hits": personal_path_hits[:8],
         },
         "git_diff_stat": diff_stat,
         "change_digest": {
@@ -5671,10 +6140,13 @@ def enforce_dual_caps(
 
         for sec in (static_err.get("secret_hits") or []):
             clean_anti_patterns.append(f"Potential secret or API key detected on disk: {sec}")
+        for pii in (static_err.get("personal_path_hits") or []):
+            clean_anti_patterns.append(f"Personal user path leak detected on disk: {pii}")
         for syn in (
             list(static_err.get("json_errors") or [])
             + list(static_err.get("py_syntax_errors") or [])
             + list(static_err.get("js_syntax_errors") or [])
+            + list(static_err.get("ts_errors") or [])
         ):
             clean_blockers.append(f"Syntax error detected by local probe: {syn}")
 
@@ -5721,14 +6193,24 @@ def enforce_dual_caps(
             caps_applied.append("anti_pattern_cap_75")
             for ap in item["anti_patterns_triggered"]:
                 clean_blockers.append(f"Disqualifying anti-pattern: {ap}")
-        elif static_err.get("secret_hits"):
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("secret_leak_cap_75")
-            for sec in (static_err.get("secret_hits") or []):
-                clean_blockers.append(f"Potential secret or API key detected on disk: {sec}")
+        else:
+            if static_err.get("secret_hits"):
+                capped_score = min(capped_score, 75)
+                caps_applied.append("secret_leak_cap_75")
+                for sec in (static_err.get("secret_hits") or []):
+                    clean_blockers.append(f"Potential secret or API key detected on disk: {sec}")
+            if static_err.get("personal_path_hits"):
+                capped_score = min(capped_score, 75)
+                caps_applied.append("personal_path_cap_75")
+                for pii in (static_err.get("personal_path_hits") or []):
+                    clean_blockers.append(f"Personal user path leak detected on disk: {pii}")
 
-        if static_err.get("json_errors") or static_err.get("py_syntax_errors") or static_err.get("js_syntax_errors"):
+        if (
+            static_err.get("json_errors")
+            or static_err.get("py_syntax_errors")
+            or static_err.get("js_syntax_errors")
+            or static_err.get("ts_errors")
+        ):
             if capped_score > 75:
                 capped_score = 75
             caps_applied.append("static_syntax_cap_75")
@@ -5897,12 +6379,75 @@ def parse_memory_blocks(raw_text):
     return blocks
 
 
-def load_memory_lessons(active_studios=None, max_chars=5500, memory_path=MEMORY_FILE_PATH):
+def extract_task_stack_tokens(raw_task, active_studios=None, files_touched=None):
+    """Extract normalized stack/domain tokens for smart memory ranking via foxswarm_memory."""
+    mod = load_sibling_module("foxswarm_memory")
+    fn = getattr(mod, "extract_task_stack_tokens", None) if mod is not None else None
+    if callable(fn):
+        return set(fn(raw_task, active_studios=active_studios, files_touched=files_touched) or ())
+    tokens = set()
+    for tok in re.findall(r"[a-z0-9_.-]{3,}", normalize_text(raw_task or "")):
+        tokens.add(tok)
+    for s in active_studios or ():
+        ns = normalize_text(s).strip()
+        if ns:
+            tokens.add(ns)
+    for fp in files_touched or ():
+        ext = os.path.splitext(str(fp or ""))[1].lower().lstrip(".")
+        if ext:
+            tokens.add(ext)
+    return tokens
+
+
+def rank_memory_lessons(memory_blocks, raw_task, active_studios=None, files_touched=None, top_k=5):
+    """Rank parsed memory blocks by stack/studio relevance, recency, and recurrence."""
+    if not memory_blocks:
+        return []
+    mod = load_sibling_module("foxswarm_memory")
+    fn = getattr(mod, "rank_memory_lessons", None) if mod is not None else None
+    if callable(fn):
+        return list(
+            fn(
+                memory_blocks,
+                raw_task,
+                active_studios=active_studios,
+                files_touched=files_touched,
+                top_k=top_k,
+            )
+            or []
+        )
+    active_set = set(active_studios or ())
+    scored = []
+    for idx, b in enumerate(memory_blocks):
+        if not isinstance(b, dict):
+            continue
+        studios = set(b.get("studios") or ())
+        score = (
+            (10 if b.get("is_permanent") else 0)
+            + (5 if (active_set & studios) else 0)
+            + (2 if "global" in studios else 0)
+        )
+        scored.append((score, idx, b))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [x[2] for x in scored[: max(1, int(top_k or 5))]]
+
+
+def load_memory_lessons(
+    active_studios=None,
+    max_chars=5500,
+    memory_path=MEMORY_FILE_PATH,
+    raw_task=None,
+    files_touched=None,
+    top_k=5,
+    include_permanent=True,
+):
     """
-    Load persistent lessons prioritizing permanent/[global] blocks first, then blocks
-    matching active_studios (newest first), then recent other blocks within max_chars.
+    Load persistent lessons prioritizing permanent/[global] blocks first (when include_permanent=True),
+    then smart stack-ranked lessons (when raw_task/files_touched are provided) or studio-matched
+    newest-first blocks strictly within max_chars.
     """
-    if not memory_path or not os.path.exists(memory_path):
+    limit = max(0, int(max_chars or 0))
+    if limit <= 0 or not memory_path or not os.path.exists(memory_path):
         return ""
     try:
         with open(memory_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -5914,32 +6459,51 @@ def load_memory_lessons(active_studios=None, max_chars=5500, memory_path=MEMORY_
 
     blocks = parse_memory_blocks(raw)
     if not blocks:
-        return raw[-max_chars:] if len(raw) > max_chars else raw
+        return raw[-limit:] if len(raw) > limit else raw
 
-    active_set = set(active_studios or [])
-    permanent = [b for b in blocks if b["is_permanent"]]
-    global_blocks = [b for b in blocks if not b["is_permanent"] and "global" in b["studios"]]
-    matching_blocks = [
-        b for b in blocks
-        if not b["is_permanent"] and "global" not in b["studios"] and bool(active_set & set(b["studios"]))
-    ]
-    other_blocks = [
-        b for b in blocks
-        if not b["is_permanent"] and "global" not in b["studios"] and not (active_set & set(b["studios"]))
-    ]
+    permanent = [b for b in blocks if b["is_permanent"]] if include_permanent else []
+    non_permanent = [b for b in blocks if not b["is_permanent"]]
 
-    # Order: permanent base rules, global lessons (newest first), studio-matched (newest first),
-    # then recent general lessons if space remains.
-    ordered = permanent + list(reversed(global_blocks)) + list(reversed(matching_blocks)) + list(reversed(other_blocks))
+    if raw_task is not None or files_touched is not None:
+        ranked = rank_memory_lessons(
+            non_permanent,
+            raw_task or "",
+            active_studios=active_studios,
+            files_touched=files_touched,
+            top_k=top_k,
+        )
+        if ranked:
+            ordered = permanent + [b for b in ranked if isinstance(b, dict) and b.get("raw")]
+        else:
+            ordered = permanent + list(reversed(non_permanent))[: max(1, int(top_k or 5))]
+    else:
+        active_set = set(active_studios or [])
+        global_blocks = [b for b in non_permanent if "global" in b["studios"]]
+        matching_blocks = [
+            b for b in non_permanent
+            if "global" not in b["studios"] and bool(active_set & set(b["studios"]))
+        ]
+        other_blocks = [
+            b for b in non_permanent
+            if "global" not in b["studios"] and not (active_set & set(b["studios"]))
+        ]
+
+        # Order: permanent base rules, global lessons (newest first), studio-matched (newest first),
+        # then recent general lessons if space remains.
+        ordered = permanent + list(reversed(global_blocks)) + list(reversed(matching_blocks)) + list(reversed(other_blocks))
 
     selected = []
     used = 0
     for b in ordered:
         text = b["raw"]
         sep = 2 if selected else 0
-        if used + sep + len(text) > max_chars:
+        if used + sep + len(text) > limit:
             if not selected:
-                selected.append(text[:max_chars])
+                trimmed = truncate_clean_boundary(text, limit)
+                if trimmed:
+                    selected.append(trimmed)
+                    used = len(trimmed)
+                break
             continue
         selected.append(text)
         used += sep + len(text)
