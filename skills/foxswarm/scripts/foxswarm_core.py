@@ -4061,12 +4061,11 @@ def select_final_render_artifacts(paths, max_items=3):
         ext = os.path.splitext(p)[1].lower()
         if ext not in FINAL_RENDER_EXTS:
             continue
-        norm_key = os.path.normcase(os.path.normpath(p))
+        norm_posix = p.replace("\\", "/")
+        norm_key = os.path.normcase(os.path.normpath(norm_posix)).replace("\\", "/")
         if norm_key in seen:
             continue
         seen.add(norm_key)
-
-        norm_posix = p.replace("\\", "/")
         base = os.path.basename(norm_posix)
         stem = os.path.splitext(base)[0].lower()
         dir_parts = [seg.lower() for seg in norm_posix.split("/")[:-1] if seg]
