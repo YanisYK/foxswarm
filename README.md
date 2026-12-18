@@ -170,9 +170,9 @@ FoxSwarm runs out of the box with **zero external dependencies** and automatical
 
 | Domain | Optional Tools | What It Unlocks |
 | --- | --- | --- |
-| **Web, UI & Design** | `playwright`, `chrome-devtools`, `figma`, `mobbin`, `60fps` | Headless multi-viewport visual QA, Lighthouse/accessibility audits, Figma-to-code fidelity, and real UI/motion references |
-| **Engineering & Codebases** | `context7`, `codegraph`, `sonarqube`, `coderabbit` | Up-to-date framework docs, fast large-repo mapping, and automated security/quality audits |
-| **Video, Motion & Audio** | `remotion`, `hyperframes`, `ffmpeg-skill`, `elevenlabs` | Programmatic 60fps videos, frame-by-frame visual QA, `-14 LUFS` loudness probes, and studio voice/SFX |
+| **Web, UI & Design** | `playwright`, `chrome-devtools`, `figma`, `mobbin`, `60fps`, `design-taste-frontend`, `21st-ui`, `gsap`, `canva` | Headless multi-viewport visual QA, Lighthouse/accessibility audits, Figma-to-code fidelity, anti-slop direction, UI/motion references, and brand visuals |
+| **Engineering & Codebases** | `context7`, `codegraph`, `graphify`, `sonarqube`, `coderabbit` | Up-to-date framework docs, fast large-repo knowledge mapping, and automated security/quality audits |
+| **Video, Motion & Audio** | `remotion`, `hyperframes`, `motion-canvas`, `ffmpeg-skill`, `elevenlabs`, `gemini-api`, `cinetic` | Programmatic 60fps videos, animated vector diagrams, frame-by-frame visual QA, `-14 LUFS` loudness probes, studio voice/SFX, and AI media |
 | **3D & Interactive WebGL** | `threejs`, `blender` | Interactive 3D web scenes and headless multi-angle 3D studio renders |
 
 ---
