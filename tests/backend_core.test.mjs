@@ -8641,5 +8641,19 @@ describe('FoxSwarm v1.2.1: Immediate live Jury readiness signal & smooth collaps
         eq(personalPathRe.test(txt), false, `${label} must have 0 personal paths`);
       }
     });
+
+    // 5. Keyboard shortcuts (1-4) for monitor tab switching and title hints
+    for (const [id, title] of [
+      ['tab-overview', 'Overview (1)'],
+      ['tab-members', 'Members (2)'],
+      ['tab-graph', 'Graph (3)'],
+      ['tab-jury', 'Jury (4)'],
+    ]) {
+      ok(sh.includes(`id="${id}"`) && sh.includes(`title="${title}"`), `ui/shell.html must include ${title} on #${id}`);
+      ok(bun.includes(`id="${id}"`) && bun.includes(`title="${title}"`), `ui/foxswarm.html must include ${title} on #${id}`);
+    }
+    for (const tok of ["'1': 'overview'", "'2': 'members'", "'3': 'graph'", "'4': 'jury'", '[contenteditable="true"]', 'state.lightboxOpen']) {
+      ok(appJs.includes(tok) && bun.includes(tok), `ui/app.js & bundle missing tab shortcut token "${tok}"`);
+    }
   });
 });
