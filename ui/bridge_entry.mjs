@@ -308,6 +308,7 @@ function createBridge() {
           artifactId: safeArtifactId,
         });
         const data = extractToolPayload(res);
+        if (data?.stream_only) return '';
         return data?.dataUri || '';
       } catch {
         return '';
@@ -315,6 +316,152 @@ function createBridge() {
     }
     const qs = new URLSearchParams({ runId: safeRunId, artifactId: safeArtifactId });
     return `/api/artifact?${qs.toString()}`;
+  }
+
+  async function getArtifactInfo(runId, artifactId) {
+    const safeRunId = String(runId || '');
+    const safeArtifactId = String(artifactId || '');
+    if (!safeRunId || !safeArtifactId || mode === 'offline') {
+      return { url: '', stream_only: false, name: '', mime: '' };
+    }
+    if (mode === 'mcp-app') {
+      if (!canCallServerTools()) return { url: '', stream_only: false, name: '', mime: '' };
+      try {
+        const res = await callMcpTool('foxswarm_get_artifact', {
+          runId: safeRunId,
+          artifactId: safeArtifactId,
+        });
+        const data = extractToolPayload(res);
+        if (data?.stream_only) {
+          return {
+            url: '',
+            stream_only: true,
+            name: String(data.name || data.filename || ''),
+            mime: String(data.mime || ''),
+          };
+        }
+        return {
+          url: String(data?.dataUri || ''),
+          stream_only: false,
+          name: String(data?.name || data?.filename || ''),
+          mime: String(data?.mime || ''),
+        };
+      } catch {
+        return { url: '', stream_only: false, name: '', mime: '' };
+      }
+    }
+    const qs = new URLSearchParams({ runId: safeRunId, artifactId: safeArtifactId });
+    return {
+      url: `/api/artifact?${qs.toString()}`,
+      stream_only: false,
+      name: '',
+      mime: '',
+    };
+  }
+
+  async function sendJuryNote(runIdOrPayload, maybePayload = null) {
+    const isObjFirst = Boolean(runIdOrPayload && typeof runIdOrPayload === 'object');
+    const src = isObjFirst
+      ? runIdOrPayload
+      : maybePayload && typeof maybePayload === 'object'
+        ? maybePayload
+        : { text: typeof maybePayload === 'string' ? maybePayload : '' };
+    const safeRunId = String(isObjFirst ? src.runId : runIdOrPayload || '').trim();
+    if (mode === 'offline' || !safeRunId) {
+      return { ok: false, error: mode === 'offline' ? 'offline' : 'invalid_run_id' };
+    }
+    const body = {
+      runId: safeRunId,
+      text: typeof src.text === 'string' ? src.text : '',
+    };
+    if (typeof src.timecode === 'string' && src.timecode.trim()) {
+      body.timecode = src.timecode.trim();
+    }
+    if (Array.isArray(src.attachments) && src.attachments.length > 0) {
+      body.attachments = src.attachments.map((att) => ({
+        name: String(att?.name || 'attachment'),
+        mime: String(att?.mime || ''),
+        dataBase64: String(att?.dataBase64 || att?.data_base64 || ''),
+      }));
+    }
+    if (mode === 'mcp-app') {
+      if (!canCallServerTools()) return { ok: false, error: 'mcp_unavailable' };
+      try {
+        const res = await callMcpTool('foxswarm_send_jury_note', body, 30000);
+        return extractToolPayload(res) || { ok: false, error: 'mcp_tool_error' };
+      } catch (err) {
+        return { ok: false, error: String(err?.message || 'mcp_tool_error') };
+      }
+    }
+    const r = await getHttpFetch()('/api/jury-note', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-FoxSwarm-CSRF': '1',
+      },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+    });
+    let data = null;
+    try {
+      data = await r.json();
+    } catch {}
+    if (!r.ok) {
+      return data && typeof data === 'object'
+        ? { ok: false, status: r.status, ...data }
+        : { ok: false, status: r.status, error: `http_${r.status}` };
+    }
+    return data && typeof data === 'object' ? data : { ok: true };
+  }
+
+  async function deleteJuryNote(runIdOrPayload, maybeNoteId = '') {
+    const isObjFirst = Boolean(runIdOrPayload && typeof runIdOrPayload === 'object');
+    const safeRunId = String(isObjFirst ? runIdOrPayload.runId : runIdOrPayload || '').trim();
+    const safeNoteId = String(
+      isObjFirst ? runIdOrPayload.noteId || runIdOrPayload.id : maybeNoteId || ''
+    ).trim();
+    if (mode === 'offline' || !safeRunId || !safeNoteId) {
+      return { ok: false, error: mode === 'offline' ? 'offline' : 'invalid_args' };
+    }
+    if (mode === 'mcp-app') {
+      if (!canCallServerTools()) return { ok: false, error: 'mcp_unavailable' };
+      try {
+        const res = await callMcpTool('foxswarm_delete_jury_note', {
+          runId: safeRunId,
+          noteId: safeNoteId,
+        });
+        return extractToolPayload(res) || { ok: false, error: 'mcp_tool_error' };
+      } catch (err) {
+        return { ok: false, error: String(err?.message || 'mcp_tool_error') };
+      }
+    }
+    const qs = new URLSearchParams({ runId: safeRunId, noteId: safeNoteId });
+    const reqInit = {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-FoxSwarm-CSRF': '1',
+      },
+      body: JSON.stringify({ runId: safeRunId, noteId: safeNoteId }),
+      cache: 'no-store',
+    };
+    let r = await getHttpFetch()(`/api/jury-note?${qs.toString()}`, reqInit);
+    if (r.status === 405) {
+      r = await getHttpFetch()('/api/jury-note/delete', {
+        ...reqInit,
+        method: 'POST',
+      });
+    }
+    let data = null;
+    try {
+      data = await r.json();
+    } catch {}
+    if (!r.ok) {
+      return data && typeof data === 'object'
+        ? { ok: false, status: r.status, ...data }
+        : { ok: false, status: r.status, error: `http_${r.status}` };
+    }
+    return data && typeof data === 'object' ? data : { ok: true, deleted: true, id: safeNoteId };
   }
 
   async function getPrefs() {
@@ -418,6 +565,9 @@ function createBridge() {
     getRun,
     getChat,
     getArtifactUrl,
+    getArtifactInfo,
+    sendJuryNote,
+    deleteJuryNote,
     getPrefs,
     setPrefs,
     subscribe,

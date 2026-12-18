@@ -6565,3 +6565,948 @@ describe('FoxSwarm v36: Recovered by Integrator, incremental transcript reader &
     });
   });
 });
+
+// FoxSwarm v37: Solo mascot fix, Final Render viewer, scoped Jury chat & Island alert
+describe('FoxSwarm v37: Solo mascot fix, Final Render viewer, scoped Jury chat & Island alert', () => {
+  const eq = assert.strictEqual, neq = assert.notStrictEqual, ok = assert.ok;
+  const baseMs = Date.now() - 120000;
+  const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+  const ev = (s, type, data) => ({ ts: iso(s), type, data });
+  const MINI_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const makeFakeMp4 = (size = 4096, seed = 1) => {
+    const buf = Buffer.alloc(size);
+    const ftyp = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+      0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+    ]);
+    ftyp.copy(buf, 0);
+    for (let i = ftyp.length; i < size; i++) buf[i] = (i + seed * 17) & 0xff;
+    return buf;
+  };
+  const writeRun = (id, evs) => {
+    const dir = join(fakeRunsDir, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+  const scanJsBalancedEnd = (src, openIdx, openCh = '{', closeCh = '}') => {
+    let depth = 0, i = openIdx, quote = null, lineComment = false, blockComment = false, inRegex = false, inRegexClass = false, prevSig = '';
+    while (i < src.length) {
+      const ch = src[i], next = src[i + 1];
+      if (lineComment) { if (ch === '\n') lineComment = false; i++; continue; }
+      if (blockComment) { if (ch === '*' && next === '/') { blockComment = false; i += 2; continue; } i++; continue; }
+      if (inRegex) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '[') inRegexClass = true;
+        else if (ch === ']') inRegexClass = false;
+        else if (ch === '/' && !inRegexClass) { inRegex = false; prevSig = '/'; }
+        i++; continue;
+      }
+      if (quote) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === quote) { quote = null; prevSig = ch; }
+        i++; continue;
+      }
+      if (ch === '/' && next === '/') { lineComment = true; i += 2; continue; }
+      if (ch === '/' && next === '*') { blockComment = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prevSig)) { inRegex = true; inRegexClass = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i++; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) { depth--; if (depth === 0) return i + 1; }
+      if (!/\s/.test(ch)) prevSig = ch;
+      i++;
+    }
+    return -1;
+  };
+  const extractAppFunction = (src, name) => {
+    const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
+    if (!m) return null;
+    const afterParams = scanJsBalancedEnd(src, m.index + m[0].length - 1, '(', ')');
+    if (afterParams === -1) return null;
+    const openBrace = src.indexOf('{', afterParams);
+    if (openBrace === -1) return null;
+    const endIdx = scanJsBalancedEnd(src, openBrace, '{', '}');
+    return endIdx > openBrace ? src.slice(m.index, endIdx) : null;
+  };
+  const collectTransitiveAppFns = (src, rootNames) => {
+    const collected = new Map();
+    const queue = [...rootNames];
+    while (queue.length) {
+      const name = queue.shift();
+      if (collected.has(name)) continue;
+      const code = extractAppFunction(src, name);
+      if (!code) continue;
+      collected.set(name, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const callee = m[1];
+        if (
+          !collected.has(callee) &&
+          callee !== name &&
+          !/^(?:render|mount|bind|init|poll|fetch|open|setTab|schedule|apply|sync)/i.test(callee)
+        ) {
+          queue.push(callee);
+        }
+      }
+    }
+    return [...collected.values()].join('\n');
+  };
+
+  it('(a) keeps solo update_steps tasks on directeur/Orchestrator regardless of specialist keywords while preserving real sub-agent & tournament mascots', () => {
+    // 1. Solo conversation (0 sub-agents): specialist keywords like fusionner/verifier MUST NEVER spawn octopus/owl mascots
+    const soloConv = 'f3700001-1111-4222-8333-444455550001';
+    const soloSteps = JSON.stringify([
+      { title: 'Fusionner les patches et synthétiser la release', status: 'done' },
+      { title: 'Vérifier les tests, auditer le code et valider avec le jury', status: 'in_progress' },
+      { title: 'Designer la maquette UI et comparer A/B visuel', status: 'pending' },
+      { title: 'Explorer le repo et implémenter le parser backend', status: 'pending' },
+    ]);
+    writeTranscript(soloConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(10), content: '<USER_REQUEST>/foxswarm Solo polish pass</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(12),
+        tool_calls: [{ name: 'update_steps', args: { steps: soloSteps } }],
+      },
+    ]);
+    const soloSnap = core.buildLiveConversationSnapshot(soloConv);
+    ok(soloSnap && soloSnap.tasks.length === 4, 'solo snapshot must expose all 4 update_steps tasks');
+    for (const task of soloSnap.tasks) {
+      eq(task.mascot_key, 'directeur', `solo task "${task.title}" must stay directeur, got ${task.mascot_key}`);
+      eq(task.agent_role, 'Orchestrator', `solo task "${task.title}" must stay Orchestrator, got ${task.agent_role}`);
+      neq(task.mascot_key, 'fusionneur', 'solo task must never get fake octopus fusionneur mascot');
+      neq(task.mascot_key, 'juge_tech', 'solo task must never get fake owl juge_tech mascot');
+    }
+
+    // 2. Solo follow-up overlaid onto a finished tournament (chat_<convId>) also keeps directeur/Orchestrator
+    const ovConv = 'f3700001-1111-4222-8333-444455550002';
+    const priorRunId = '20261218_131110_v37_prior_tourney';
+    writeRun(priorRunId, [
+      ev(0, 'run_started', { parent_conversation_id: ovConv, raw_task: 'Prior tournament', active_studios: ['code_strategy'] }),
+      ev(2, 'agent_started', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+      ev(8, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(12, 'round_judged', { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 · Tech', score: 96, blocking_issues: [] }] }),
+      ev(14, 'run_finished', { best_min_score: 96 }),
+    ]);
+    writeTranscript(ovConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(40), content: '<USER_REQUEST>Quick solo follow-up</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(42),
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: 'Fusionner les deux helpers', status: 'in_progress' },
+                { title: 'Vérifier la syntaxe finale', status: 'pending' },
+              ]),
+            },
+          },
+        ],
+      },
+    ]);
+    const ovSnap = core.getRunSnapshot(`chat_${ovConv}`);
+    ok(ovSnap && ovSnap.tasks.length === 2);
+    eq(ovSnap.is_solo_turn, true);
+    for (const task of ovSnap.tasks) {
+      eq(task.mascot_key, 'directeur', `overlaid solo task "${task.title}" must stay directeur`);
+      eq(task.agent_role, 'Orchestrator', `overlaid solo task "${task.title}" must stay Orchestrator`);
+    }
+
+    // 3. Mixed turn with 1 real sub-agent: matched step keeps real sub-agent mascot, unmatched Orchestrator steps stay directeur
+    const mixConv = 'f3700001-1111-4222-8333-444455550003';
+    writeTranscript(mixConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(50), content: '<USER_REQUEST>/foxswarm Audit & merge</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(52),
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: 'Fusionner les notes de cadrage', status: 'done' },
+                { title: 'Inspecter shared/backend_core.mjs', status: 'in_progress' },
+                { title: 'Vérifier la release finale', status: 'pending' },
+              ]),
+            },
+          },
+          {
+            name: 'invoke_subagent',
+            args: { Role: '"Codebase Researcher"', TypeName: '"research"', Prompt: '"Inspect backend_core.mjs"' },
+          },
+        ],
+      },
+    ]);
+    const mixSnap = core.buildLiveConversationSnapshot(mixConv);
+    eq(mixSnap.tasks.length, 3);
+    eq(mixSnap.tasks[0].mascot_key, 'directeur', 'unmatched done step with Fusionner must stay directeur');
+    eq(mixSnap.tasks[0].agent_role, 'Orchestrator');
+    eq(mixSnap.tasks[1].mascot_key, 'ancrage', 'active step matched to real Codebase Researcher keeps ancrage');
+    eq(mixSnap.tasks[2].mascot_key, 'directeur', 'unmatched pending step with Verifier must stay directeur');
+    eq(mixSnap.tasks[2].agent_role, 'Orchestrator');
+
+    // 4. Real tournament tracks & judges continue using their exact specialist mascots
+    const tourRunId = '20261218_131120_v37_real_tourney_mascots';
+    writeRun(tourRunId, [
+      ev(0, 'run_started', { raw_task: 'Real tournament mascots check', active_studios: ['code_strategy'] }),
+      ev(2, 'agent_started', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+      ev(8, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(10, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+    ]);
+    const tourSnap = core.getRunSnapshot(tourRunId);
+    const synthTask = tourSnap.tasks.find((t) => t.agent_id === 's2_synth' || t.id === 's2_synth' || String(t.title || '').includes('Lead Integrator'));
+    const judgeTask = tourSnap.tasks.find((t) => t.agent_id === 's3_j1' || t.id === 's3_j1' || String(t.title || '').includes('Technical'));
+    eq(synthTask?.mascot_key, 'fusionneur', 'real tournament Lead Integrator keeps fusionneur');
+    eq(judgeTask?.mascot_key, 'juge_tech', 'real tournament Technical Judge keeps juge_tech');
+  });
+
+  it('(b) gates final_render strictly to visual deliverables and scopes jury_chat_open strictly to active visual Jury/Improver runs', () => {
+    // 1. Pure-code run (both running in Jury stage AND finished): final_render MUST be null & jury_chat_open MUST be false
+    const codeRunId = '20261218_131200_v37_pure_code_run';
+    const codeDir = writeRun(codeRunId, [
+      ev(0, 'run_started', { raw_task: 'Refactor parser engine', active_studios: ['code_strategy'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+      ev(8, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(10, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+    ]);
+    writeFileSync(join(codeDir, 'summary.md'), '# Pure code output\n', 'utf8');
+    writeFileSync(join(codeDir, 'metrics.json'), JSON.stringify({ passed: 42 }), 'utf8');
+
+    const codeRunSnap = core.getRunSnapshot(codeRunId);
+    eq(codeRunSnap.status, 'running');
+    eq(codeRunSnap.final_render, null, 'pure-code running run must return final_render: null');
+    eq(codeRunSnap.jury_chat_open, false, 'pure-code running run must return jury_chat_open: false');
+    ok(Array.isArray(codeRunSnap.jury_notes), 'snapshot must expose jury_notes array');
+
+    writeRun(codeRunId, [
+      ev(0, 'run_started', { raw_task: 'Refactor parser engine', active_studios: ['code_strategy'], target_score: 93 }),
+      ev(8, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(14, 'round_judged', { round: 1, min_score: 96, avg_score: 96, rendered_artifacts: [], verdicts: [{ judge: 'R1 · Tech', score: 96, blocking_issues: [] }] }),
+      ev(16, 'run_finished', { best_min_score: 96 }),
+    ]);
+    const codeDoneSnap = core.getRunSnapshot(codeRunId);
+    eq(codeDoneSnap.status, 'done');
+    eq(codeDoneSnap.final_render, null, 'pure-code finished run must return final_render: null');
+    eq(codeDoneSnap.jury_chat_open, false, 'pure-code finished run must return jury_chat_open: false');
+
+    // Solo live conversation also has final_render: null & jury_chat_open: false
+    const soloConv = 'f3700002-1111-4222-8333-444455550001';
+    writeTranscript(soloConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(10), content: '<USER_REQUEST>/foxswarm Quick CLI tweak</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(12), tool_calls: [{ name: 'read_file', args: { Path: 'package.json' } }] },
+    ]);
+    const soloSnap = core.buildLiveConversationSnapshot(soloConv);
+    eq(soloSnap.final_render, null, 'solo live snapshot must expose final_render: null');
+    eq(soloSnap.jury_chat_open, false, 'solo live snapshot must expose jury_chat_open: false');
+
+    // 2. Visual video run lifecycle: pre-Jury (closed) -> Jury running (open) -> Improver/R2 revision bump (open) -> Done (persists render, closes chat!)
+    const vidConv = 'f3700002-1111-4222-8333-444455550002';
+    const vidRunId = '20261218_131300_v37_visual_video_run';
+    const vidDir = join(fakeRunsDir, vidRunId);
+    mkdirSync(vidDir, { recursive: true });
+    const mp4V1 = join(vidDir, 'final_promo_v1.mp4');
+    const mp4V2 = join(vidDir, 'final_promo_v2.mp4');
+    const heroDesktop = join(vidDir, 'hero_desktop_1440.png');
+    const heroMobile = join(vidDir, 'hero_mobile_390.png');
+    const proof1 = join(vidDir, 'intermediate_proof_1.png');
+    const proof2 = join(vidDir, 'intermediate_proof_2.png');
+    const proof3 = join(vidDir, 'intermediate_proof_3.png');
+    writeFileSync(mp4V1, makeFakeMp4(4096, 1));
+    for (const p of [heroDesktop, heroMobile, proof1, proof2, proof3]) writeFileSync(p, MINI_PNG);
+    const allV1Visuals = [proof1, proof2, heroDesktop, mp4V1, heroMobile, proof3];
+
+    // 2a. Pre-Jury build phase: jury_chat_open MUST remain false
+    const preEvs = [
+      ev(0, 'run_started', { parent_conversation_id: vidConv, raw_task: 'Launch trailer video', active_studios: ['video_motion', 'apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Motion Track' }),
+    ];
+    writeRun(vidRunId, preEvs);
+    const preSnap = core.getRunSnapshot(vidRunId);
+    eq(preSnap.jury_chat_open, false, 'pre-Jury build phase must keep jury_chat_open: false');
+
+    // 2b. Jury-stage running with 6 visual deliverables: video prioritized, items <= 3, jury_chat_open: true
+    const juryEvs = [
+      ...preEvs,
+      ev(10, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Motion Track', ok: true }),
+      ev(12, 'agent_started', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+      ev(20, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(21, 'final_render_ready', {
+        round: 1,
+        stage_id: 'stage_3_r1_judge',
+        rendered_artifacts: allV1Visuals,
+        artifacts: allV1Visuals,
+        files: allV1Visuals,
+        primary: mp4V1,
+      }),
+      ev(22, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+    ];
+    writeRun(vidRunId, juryEvs);
+    let rev1 = '', etag1 = '';
+    for (const rid of [vidRunId, `chat_${vidConv}`]) {
+      const s = core.getRunSnapshot(rid);
+      eq(s.status, 'running', `${rid} must be running`);
+      ok(s.final_render && s.final_render.ready === true, `${rid} must expose final_render.ready: true`);
+      eq(s.final_render.kind, 'video', `${rid} must prioritize video over screenshots`);
+      ok(typeof s.final_render.revision === 'string' && s.final_render.revision.length > 0, `${rid} must expose non-empty revision`);
+      ok(s.final_render.primary && typeof s.final_render.primary.id === 'string' && s.final_render.primary.id.length > 0);
+      eq(s.final_render.primary.kind, 'video');
+      eq(String(s.final_render.primary.ext || '').replace(/^\./, '').toLowerCase(), 'mp4');
+      eq(s.final_render.primary.mime, 'video/mp4');
+      ok(String(s.final_render.primary.name || '').includes('final_promo_v1.mp4'));
+      ok(typeof s.final_render.primary.url_hint === 'string' && s.final_render.primary.url_hint.length > 0);
+      ok(
+        Array.isArray(s.final_render.items) && s.final_render.items.length >= 1 && s.final_render.items.length <= 3,
+        `${rid} final_render.items must be capped at <= 3, got ${s.final_render.items?.length}`
+      );
+      eq(s.jury_chat_open, true, `${rid} running visual Jury stage must open jury_chat_open: true`);
+      if (rid === vidRunId) { rev1 = s.final_render.revision; etag1 = s.etag; }
+    }
+
+    // 2c. Improver phase stays open; new round 2 video bumps final_render.revision & invalidates ETag
+    const impEvs = [
+      ...juryEvs,
+      ev(30, 'round_judged', {
+        round: 1,
+        min_score: 88,
+        avg_score: 88,
+        rendered_artifacts: allV1Visuals,
+        verdicts: [{ judge: 'R1 · Tech', score: 88, blocking_issues: ['Tighten easing'] }],
+      }),
+      ev(32, 'agent_started', { agent_key: 's3_imp1', stage_id: 'stage_3_r1_improve', role: 'R1 · Improver' }),
+    ];
+    writeRun(vidRunId, impEvs);
+    const impSnap = core.getRunSnapshot(vidRunId);
+    eq(impSnap.final_render?.ready, true);
+    eq(impSnap.jury_chat_open, true, 'active visual Improver phase must keep jury_chat_open: true');
+
+    writeFileSync(mp4V2, makeFakeMp4(5120, 2));
+    const newerTime = new Date(Date.now() + 2500);
+    utimesSync(mp4V2, newerTime, newerTime);
+    const r2Evs = [
+      ...impEvs,
+      ev(42, 'agent_finished', { agent_key: 's3_imp1', stage_id: 'stage_3_r1_improve', role: 'R1 · Improver', ok: true }),
+      ev(43, 'final_render_ready', {
+        round: 2,
+        stage_id: 'stage_3_r2_judge',
+        rendered_artifacts: [mp4V2, heroDesktop],
+        artifacts: [mp4V2, heroDesktop],
+        files: [mp4V2, heroDesktop],
+        primary: mp4V2,
+      }),
+      ev(44, 'agent_started', { agent_key: 's3_j2', stage_id: 'stage_3_r2_judge', role: 'R2 · Technical & Proof Judge' }),
+    ];
+    writeRun(vidRunId, r2Evs);
+    const r2Snap = core.getRunSnapshot(vidRunId);
+    eq(r2Snap.final_render?.ready, true);
+    neq(r2Snap.final_render.revision, rev1, 'newer round 2 render must bump final_render.revision');
+    neq(r2Snap.etag, etag1, 'final_render.revision change must invalidate ETag');
+    eq(r2Snap.jury_chat_open, true);
+
+    // 2d. Finished run: final_render.ready STAYS true, jury_chat_open FLIPS to false, ETag invalidates
+    writeRun(vidRunId, [
+      ...r2Evs,
+      ev(52, 'round_judged', {
+        round: 2,
+        min_score: 96,
+        avg_score: 96,
+        rendered_artifacts: [mp4V2, heroDesktop],
+        verdicts: [{ judge: 'R2 · Tech', score: 96, blocking_issues: [] }],
+      }),
+      ev(55, 'run_finished', { best_min_score: 96 }),
+    ]);
+    for (const rid of [vidRunId, `chat_${vidConv}`]) {
+      const doneSnap = core.getRunSnapshot(rid);
+      eq(doneSnap.status, 'done');
+      ok(doneSnap.final_render && doneSnap.final_render.ready === true, `${rid} must keep final_render.ready: true after finish`);
+      eq(doneSnap.final_render.kind, 'video');
+      eq(doneSnap.jury_chat_open, false, `${rid} must flip jury_chat_open to false when finished`);
+      if (rid === vidRunId) neq(doneSnap.etag, r2Snap.etag, 'finish transition must invalidate ETag');
+    }
+
+    // 3. Visual image-only run + cancelled & failed runs strictly close jury_chat_open
+    const imgRunId = '20261218_131330_v37_visual_image_run';
+    const imgDir = join(fakeRunsDir, imgRunId);
+    mkdirSync(imgDir, { recursive: true });
+    const imgFiles = ['hero_final_desktop.png', 'hero_final_mobile.png', 'proof_a.png', 'proof_b.png'].map((f) => {
+      const full = join(imgDir, f);
+      writeFileSync(full, MINI_PNG);
+      return full;
+    });
+    const imgJuryEvs = [
+      ev(0, 'run_started', { raw_task: 'Landing hero visual polish', active_studios: ['apps_web_ui'] }),
+      ev(10, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(11, 'final_render_ready', { round: 1, rendered_artifacts: imgFiles, artifacts: imgFiles, files: imgFiles }),
+      ev(12, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark' }),
+    ];
+    writeRun(imgRunId, imgJuryEvs);
+    const imgSnap = core.getRunSnapshot(imgRunId);
+    eq(imgSnap.final_render?.ready, true);
+    eq(imgSnap.final_render?.kind, 'image');
+    eq(imgSnap.final_render?.primary?.kind, 'image');
+    eq(imgSnap.final_render?.primary?.mime, 'image/png');
+    ok(imgSnap.final_render.items.length >= 1 && imgSnap.final_render.items.length <= 3);
+    eq(imgSnap.jury_chat_open, true);
+
+    writeRun(imgRunId, [...imgJuryEvs, ev(20, 'run_finished', { status: 'cancelled' })]);
+    eq(core.getRunSnapshot(imgRunId).jury_chat_open, false, 'cancelled visual run must set jury_chat_open: false');
+
+    const failRunId = '20261218_131340_v37_visual_failed_run';
+    const failDir = join(fakeRunsDir, failRunId);
+    mkdirSync(failDir, { recursive: true });
+    const failPng = join(failDir, 'hero_final.png');
+    writeFileSync(failPng, MINI_PNG);
+    writeRun(failRunId, [
+      ev(0, 'run_started', { raw_task: 'Failed visual run', active_studios: ['apps_web_ui'] }),
+      ev(10, 'final_render_ready', { round: 1, rendered_artifacts: [failPng], artifacts: [failPng], files: [failPng] }),
+      ev(15, 'run_finished', { status: 'failed', ok: false, error: 'Render failed' }),
+    ]);
+    eq(core.getRunSnapshot(failRunId).jury_chat_open, false, 'failed visual run must set jury_chat_open: false');
+  });
+
+  it('(c) streams .mp4 via Sidecar HTTP 206 Partial Content Range requests and enforces CSRF-protected POST/DELETE /api/jury-note with attachments, ETag invalidation & security rejections', async () => {
+    const runId = '20261218_131500_v37_sidecar_http_test';
+    const runDir = join(fakeRunsDir, runId);
+    const safeWs = join(tmpRoot, 'v37_ws_safe');
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(safeWs, { recursive: true });
+
+    const mp4Buf = makeFakeMp4(4096, 7);
+    const mp4Path = join(runDir, 'final_promo.mp4');
+    const evilSvgPath = join(runDir, 'evil_xss.svg');
+    writeFileSync(mp4Path, mp4Buf);
+    writeFileSync(evilSvgPath, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8');
+
+    writeRun(runId, [
+      ev(0, 'run_started', { raw_task: 'Sidecar v37 HTTP 206 & Jury Notes', workspace_dir: safeWs, active_studios: ['video_motion', 'apps_web_ui'], target_score: 93 }),
+      ev(10, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true }),
+      ev(11, 'final_render_ready', { round: 1, rendered_artifacts: [mp4Path], artifacts: [mp4Path], files: [mp4Path], primary: mp4Path }),
+      ev(12, 'round_judged', { round: 1, min_score: 89, avg_score: 89, rendered_artifacts: [mp4Path, evilSvgPath], verdicts: [{ judge: 'R1 · Tech', score: 89, blocking_issues: ['Refine intro'] }] }),
+      ev(14, 'agent_started', { agent_key: 's3_imp1', stage_id: 'stage_3_r1_improve', role: 'R1 · Improver' }),
+    ]);
+
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      cwd: pluginRoot,
+      env: childEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      const base = `http://127.0.0.1:${port}`;
+      const sameOriginHeaders = {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Referer: `${base}/`,
+        'Sec-Fetch-Site': 'same-origin',
+      };
+
+      // 1. Snapshot exposes video final_render & open jury_chat_open
+      const snap0Res = await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`);
+      eq(snap0Res.status, 200);
+      const snap0 = await snap0Res.json();
+      eq(snap0.final_render?.ready, true);
+      eq(snap0.final_render?.kind, 'video');
+      eq(snap0.jury_chat_open, true);
+      const mp4Id = snap0.final_render.primary.id;
+      ok(typeof mp4Id === 'string' && mp4Id.length > 0);
+      const artUrl = `${base}/api/artifact?runId=${encodeURIComponent(runId)}&artifactId=${encodeURIComponent(mp4Id)}`;
+
+      // 2. Full GET + HTTP 206 Partial Content Range streaming (start, middle, open-ended tail, 416 out-of-range)
+      const fullRes = await fetch(artUrl);
+      eq(fullRes.status, 200);
+      ok((fullRes.headers.get('content-type') || '').toLowerCase().includes('video/mp4'));
+      eq((fullRes.headers.get('accept-ranges') || '').toLowerCase(), 'bytes');
+      eq(fullRes.headers.get('content-length'), String(mp4Buf.length));
+      ok(Buffer.from(await fullRes.arrayBuffer()).equals(mp4Buf), 'full mp4 GET must match file bytes');
+
+      const r1 = await fetch(artUrl, { headers: { Range: 'bytes=0-511' } });
+      eq(r1.status, 206, 'Range bytes=0-511 must return HTTP 206 Partial Content');
+      eq((r1.headers.get('accept-ranges') || '').toLowerCase(), 'bytes');
+      ok((r1.headers.get('content-type') || '').toLowerCase().includes('video/mp4'));
+      eq(r1.headers.get('content-range'), 'bytes 0-511/4096');
+      eq(r1.headers.get('content-length'), '512');
+      ok(Buffer.from(await r1.arrayBuffer()).equals(mp4Buf.subarray(0, 512)));
+
+      const r2 = await fetch(artUrl, { headers: { Range: 'bytes=1024-2047' } });
+      eq(r2.status, 206, 'Mid-file Range must return HTTP 206');
+      eq(r2.headers.get('content-range'), 'bytes 1024-2047/4096');
+      eq(r2.headers.get('content-length'), '1024');
+      ok(Buffer.from(await r2.arrayBuffer()).equals(mp4Buf.subarray(1024, 2048)));
+
+      const r3 = await fetch(artUrl, { headers: { Range: 'bytes=3584-' } });
+      eq(r3.status, 206, 'Open-ended Range must return HTTP 206');
+      eq(r3.headers.get('content-range'), 'bytes 3584-4095/4096');
+      eq(r3.headers.get('content-length'), '512');
+      ok(Buffer.from(await r3.arrayBuffer()).equals(mp4Buf.subarray(3584, 4096)));
+
+      const r416 = await fetch(artUrl, { headers: { Range: 'bytes=99999-100500' } });
+      eq(r416.status, 416, 'Out-of-bounds Range must return HTTP 416');
+
+      // 3. Path traversal, NTFS ADS & SVG protections on /api/artifact
+      for (const badId of ['../../package.json', '..\\..\\package.json', 'final_promo.mp4:Zone.Identifier']) {
+        const badRes = await fetch(`${base}/api/artifact?runId=${encodeURIComponent(runId)}&artifactId=${encodeURIComponent(badId)}`);
+        ok(badRes.status >= 400 && badRes.status < 500, `artifactId "${badId}" must fail with 4xx, got ${badRes.status}`);
+      }
+      const svgArt = (snap0.artifacts || []).find((a) => String(a.label || a.path || a.id || '').includes('evil_xss.svg'));
+      const svgRes = await fetch(`${base}/api/artifact?runId=${encodeURIComponent(runId)}&artifactId=${encodeURIComponent(svgArt ? svgArt.id : 'evil_xss.svg')}`);
+      if (svgRes.status === 200) {
+        ok((svgRes.headers.get('content-security-policy') || '').toLowerCase().includes('sandbox'));
+        eq((svgRes.headers.get('x-content-type-options') || '').toLowerCase(), 'nosniff');
+        ok((svgRes.headers.get('content-disposition') || '').toLowerCase().includes('attachment'));
+      } else {
+        ok(svgRes.status >= 400 && svgRes.status < 500, `active SVG must be blocked with 4xx, got ${svgRes.status}`);
+      }
+
+      // 4. CSRF/Origin & traversal/extension security checks on POST /api/jury-note
+      const notesFile = join(runDir, 'jury_notes.jsonl');
+      const attDir = join(runDir, 'jury_attachments');
+
+      const csrfPost = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ runId, text: 'Cross-origin forged note' }),
+      });
+      eq(csrfPost.status, 403, 'cross-origin POST /api/jury-note must be rejected with 403');
+      eq(existsSync(notesFile), false, 'blocked CSRF POST must not create jury_notes.jsonl');
+
+      const crossSitePost = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://attacker.invalid', 'Sec-Fetch-Site': 'cross-site' },
+        body: JSON.stringify({ runId, text: 'Cross-site forged note' }),
+      });
+      eq(crossSitePost.status, 403, 'Sec-Fetch-Site: cross-site POST must be rejected with 403');
+
+      for (const badRunId of ['../../etc', '..\\..\\Windows', 'nonexistent_v37_run']) {
+        const badRunRes = await fetch(`${base}/api/jury-note`, {
+          method: 'POST',
+          headers: sameOriginHeaders,
+          body: JSON.stringify({ runId: badRunId, text: 'Invalid run target' }),
+        });
+        ok(badRunRes.status >= 400 && badRunRes.status < 500, `POST with runId "${badRunId}" must return 4xx, got ${badRunRes.status}`);
+      }
+
+      const badExtRes = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: sameOriginHeaders,
+        body: JSON.stringify({
+          runId,
+          text: '',
+          attachments: [{ name: '../../payload.exe', mime: 'application/x-msdownload', dataBase64: Buffer.from('MZ90').toString('base64') }],
+        }),
+      });
+      ok(badExtRes.status >= 400 && badExtRes.status < 500, `disallowed .exe attachment must return 4xx, got ${badExtRes.status}`);
+      const leakedExe = existsSync(attDir) ? readdirSync(attDir).filter((f) => /\.exe$/i.test(f)) : [];
+      eq(leakedExe.length, 0, 'disallowed .exe attachment must never be written to disk');
+
+      // 5. Valid POST /api/jury-note persists JSONL + sanitized base64 PNG attachment + invalidates ETag
+      const post1Res = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: sameOriginHeaders,
+        body: JSON.stringify({
+          runId,
+          text: 'Tighten intro easing at 00:14',
+          timecode: '00:14',
+          attachments: [{ name: '../frame 00_14.png', mime: 'image/png', dataBase64: MINI_PNG.toString('base64') }],
+        }),
+      });
+      ok(post1Res.status === 200 || post1Res.status === 201, `valid POST /api/jury-note failed: ${post1Res.status}`);
+      const post1Body = await post1Res.json();
+      const note1 = post1Body.note || post1Body;
+      ok(typeof note1.id === 'string' && note1.id.length > 0, 'created note must have id');
+      eq(note1.status, 'queued');
+      eq(note1.text, 'Tighten intro easing at 00:14');
+      eq(note1.timecode, '00:14');
+      ok(Array.isArray(note1.attachments) && note1.attachments.length === 1);
+
+      ok(existsSync(notesFile), 'jury_notes.jsonl must be persisted on disk');
+      ok(existsSync(attDir), 'jury_attachments/ directory must be created');
+      const attFiles = readdirSync(attDir);
+      eq(attFiles.length, 1, 'exactly 1 sanitized attachment file must exist');
+      ok(attFiles[0].endsWith('.png') && !attFiles[0].includes('..'), `attachment filename must be sanitized: ${attFiles[0]}`);
+      ok(readFileSync(join(attDir, attFiles[0])).equals(MINI_PNG), 'saved attachment bytes must match decoded base64 PNG');
+      eq(existsSync(join(runDir, 'frame 00_14.png')), false, 'attachment traversal must never escape jury_attachments/');
+      eq(existsSync(join(fakeRunsDir, 'frame 00_14.png')), false, 'attachment traversal must never escape run_dir');
+
+      const snap1 = await (await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      neq(snap1.etag, snap0.etag, 'adding a Jury note must invalidate snapshot ETag');
+      const snapNote1 = (snap1.jury_notes || []).find((n) => n.id === note1.id);
+      ok(snapNote1 && snapNote1.status === 'queued' && snapNote1.attachments?.length === 1);
+      const attArtId = snapNote1.attachments[0].artifact_id;
+      ok(typeof attArtId === 'string' && attArtId.length > 0, 'attachment must expose artifact_id');
+      const attFetch = await fetch(`${base}/api/artifact?runId=${encodeURIComponent(runId)}&artifactId=${encodeURIComponent(attArtId)}`);
+      eq(attFetch.status, 200, 'persisted Jury attachment must be readable via /api/artifact');
+      ok((attFetch.headers.get('content-type') || '').toLowerCase().includes('image/png'));
+      ok(Buffer.from(await attFetch.arrayBuffer()).equals(MINI_PNG));
+
+      // 6. CSRF-protected DELETE /api/jury-note (or POST /api/jury-note/delete): queued succeeds, non-queued rejected
+      let usePostDelete = false;
+      const sendDelete = async (rid, nid, headers) => {
+        if (!usePostDelete) {
+          const r = await fetch(`${base}/api/jury-note?runId=${encodeURIComponent(rid)}&noteId=${encodeURIComponent(nid)}`, {
+            method: 'DELETE',
+            headers,
+            body: JSON.stringify({ runId: rid, noteId: nid }),
+          });
+          if (r.status !== 404 && r.status !== 405) return r;
+          usePostDelete = true;
+        }
+        return fetch(`${base}/api/jury-note/delete`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ runId: rid, noteId: nid }),
+        });
+      };
+
+      const csrfDel = await sendDelete(runId, note1.id, { 'Content-Type': 'application/json', Origin: 'https://evil.example' });
+      eq(csrfDel.status, 403, 'cross-origin DELETE /api/jury-note must be rejected with 403');
+
+      const post2Res = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: sameOriginHeaders,
+        body: JSON.stringify({ runId, text: 'Temporary queued note to delete' }),
+      });
+      ok(post2Res.status === 200 || post2Res.status === 201);
+      const note2Body = await post2Res.json();
+      const note2 = note2Body.note || note2Body;
+      const snap2 = await (await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      eq(snap2.jury_notes.length, 2);
+
+      const delQueuedRes = await sendDelete(runId, note2.id, sameOriginHeaders);
+      ok(delQueuedRes.status === 200 || delQueuedRes.status === 204, `deleting queued note must succeed, got ${delQueuedRes.status}`);
+      const snapAfterDel = await (await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      neq(snapAfterDel.etag, snap2.etag, 'deleting a queued note must invalidate ETag');
+      eq(snapAfterDel.jury_notes.some((n) => n.id === note2.id), false, 'deleted queued note must disappear');
+      eq(snapAfterDel.jury_notes.some((n) => n.id === note1.id), true, 'remaining note must stay intact');
+
+      // Mark note1 as seen_by_jury on disk (simulating Python orchestrator pickup) -> DELETE MUST be rejected!
+      const updatedLines = readFileSync(notesFile, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((ln) => {
+          const obj = JSON.parse(ln);
+          if (obj.id === note1.id) obj.status = 'seen_by_jury';
+          return JSON.stringify(obj);
+        });
+      writeFileSync(notesFile, `${updatedLines.join('\n')}\n`, 'utf8');
+      const bump = new Date(Date.now() + 1500);
+      utimesSync(notesFile, bump, bump);
+
+      const snapSeen = await (await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      eq(snapSeen.jury_notes.find((n) => n.id === note1.id)?.status, 'seen_by_jury');
+      neq(snapSeen.etag, snapAfterDel.etag, 'status change to seen_by_jury must invalidate ETag');
+
+      const delNonQueued = await sendDelete(runId, note1.id, sameOriginHeaders);
+      ok(delNonQueued.status >= 400 && delNonQueued.status < 500, `deleting non-queued note must fail with 4xx, got ${delNonQueued.status}`);
+      const snapAfterReject = await (await fetch(`${base}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      eq(snapAfterReject.jury_notes.some((n) => n.id === note1.id), true, 'non-queued note must remain intact after rejected delete');
+    } finally {
+      await stopChild(child);
+    }
+    ok(child.exitCode !== null || child.killed, 'Sidecar exited cleanly');
+  });
+
+  it('(d) prioritizes Needs-you > Final render ready > normal running in buildFocusIslandPayload with revision acknowledgment and enforces v37 static/bundle invariants', () => {
+    const files = [
+      ['ui', 'shell.html'],
+      ['ui', 'styles.css'],
+      ['ui', 'app.js'],
+      ['ui', 'graph.js'],
+      ['ui', 'bridge_entry.mjs'],
+      ['shared', 'backend_core.mjs'],
+      ['sidecars', sidecarName, 'main.mjs'],
+      ['mcp', 'foxswarm_app_server.mjs'],
+      ['ui', 'foxswarm.html'],
+      ['skills', 'foxswarm', 'scripts', 'foxswarm_core.py'],
+      ['skills', 'foxswarm', 'scripts', 'foxswarm_workflow.py'],
+      ['tests', 'backend_core.test.mjs'],
+    ];
+    const srcs = files.map((p) => readFileSync(join(pluginRoot, ...p), 'utf8'));
+    const [sh, css, appJs, , bridgeMjs, backendMjs, sidecarSrc, mcpSrc, bun, pyCore, pyWf] = srcs;
+
+    // 1. VM behavioral test: buildFocusIslandPayload priority (Needs-you > Final render ready > normal running) & revision acknowledgment
+    const buildFn = extractAppFunction(appJs, 'buildFocusIslandPayload');
+    ok(buildFn, 'ui/app.js must define function buildFocusIslandPayload(...)');
+    const vmCode = `${collectTransitiveAppFns(appJs, ['buildFocusIslandPayload', 'resolveFocusTitleText'])}\nthis.buildFocusIslandPayload = buildFocusIslandPayload;`;
+    const islandSb = {
+      state: { seenFinalRenderRev: '', tab: 'overview', activeTab: 'overview' },
+      VALID_MASCOT_KEYS: new Set([
+        'directeur', 'studios', 'ancrage', 'codeur', 'designer', 'visuel_ab',
+        'fusionneur', 'juge_tech', 'juge_mondial', 'juge_design', 'avocat_diable', 'repos',
+      ]),
+      window: {},
+      document: {},
+      console,
+    };
+    runInNewContext(vmCode, islandSb, { filename: 'ui/app.js#v37-focus-island' });
+
+    const paramStr = (buildFn.match(/function\s+buildFocusIslandPayload\s*\(([^)]*)\)/)?.[1] || '').trim();
+    const params = paramStr ? paramStr.split(',').map((s) => s.trim().replace(/=.*$/, '').trim()) : [];
+    const usesRunKey = /seenFinalRenderRev[\s\S]{0,160}run_id|run_id[\s\S]{0,160}seenFinalRenderRev/.test(vmCode);
+    const ackKeyFor = (rid, rev, payload) => {
+      const explicit = payload && (payload.renderRevision || payload.finalRenderRev || payload.render_revision || payload.revision);
+      if (typeof explicit === 'string' && explicit.length > 0 && explicit.includes(rev)) return explicit;
+      return usesRunKey ? `${rid}:${rev}` : rev;
+    };
+    const callIsland = (snap, seenKey = '') => {
+      islandSb.state.seenFinalRenderRev = seenKey;
+      if (params.length >= 2) {
+        const p2 = params[1];
+        if (/^(?:opt|cfg|ctx|st|state)/i.test(p2) || p2.startsWith('{')) {
+          return islandSb.buildFocusIslandPayload(snap, {
+            seenFinalRenderRev: seenKey,
+            seenRev: seenKey,
+            activeTab: 'overview',
+            tab: 'overview',
+          });
+        }
+        return islandSb.buildFocusIslandPayload(snap, seenKey);
+      }
+      return islandSb.buildFocusIslandPayload(snap);
+    };
+    const isRenderReady = (p) =>
+      Boolean(
+        p &&
+          (p.isRenderReady ||
+            p.renderReady ||
+            p.finalRenderReady ||
+            p.render_ready ||
+            p.mode === 'render_ready' ||
+            p.kind === 'render_ready' ||
+            p.targetTab === 'jury' ||
+            p.jumpToJury)
+      );
+    const isNeedsUser = (p) =>
+      Boolean(p && (p.needsUser || p.needs_user || p.isNeedsYou || p.agent?.needs_user));
+
+    const tOld = '2026-12-18T13:10:10.000Z';
+    const tNew = '2026-12-18T13:10:55.000Z';
+    const makeFinalRender = (rev) => ({
+      ready: true,
+      kind: 'video',
+      revision: rev,
+      primary: { id: `vid_${rev}`, name: 'final_promo.mp4', kind: 'video', ext: '.mp4', url_hint: `/api/artifact?runId=r_v37&artifactId=vid_${rev}`, mime: 'video/mp4' },
+      items: [{ id: `vid_${rev}`, name: 'final_promo.mp4', kind: 'video', ext: '.mp4', url_hint: `/api/artifact?runId=r_v37&artifactId=vid_${rev}`, mime: 'video/mp4' }],
+    });
+
+    // Priority #1: Needs-you MUST beat unacknowledged Final render ready
+    const pNeeds = callIsland({
+      run_id: 'r_v37',
+      status: 'running',
+      needs_user_count: 1,
+      final_render: makeFinalRender('rev-1'),
+      agents: [
+        { id: 'w2_fast', raw_stage: 'stage_2_compete_2', role: 'W2 · Fast', status: 'running', updated_at: tNew, needs_user: false, needs_user_reason: '' },
+        { id: 'w1_blocked', raw_stage: 'stage_2_compete_1', role: 'W1 · Blocked', conversation_id: 'conv-blk', status: 'running', updated_at: tOld, needs_user: true, needs_user_reason: 'Awaiting command approval' },
+      ],
+    }, '');
+    eq(pNeeds.isLive, true);
+    eq(isNeedsUser(pNeeds), true, 'Needs-you must win Priority #1 over Final render ready');
+    eq(pNeeds.agentId, 'w1_blocked');
+    eq(isRenderReady(pNeeds), false, 'Needs-you must suppress Final render ready flag');
+
+    // Priority #2: Unacknowledged Final render ready MUST beat normal running agent
+    const runningWithRender = {
+      run_id: 'r_v37',
+      status: 'running',
+      needs_user_count: 0,
+      final_render: makeFinalRender('rev-1'),
+      agents: [
+        { id: 'w1_early', raw_stage: 'stage_2_compete_1', role: 'W1 · Early', status: 'running', updated_at: tOld, needs_user: false, needs_user_reason: '' },
+        { id: 'w2_latest', raw_stage: 'stage_2_compete_2', role: 'W2 · Latest', status: 'running', updated_at: tNew, needs_user: false, needs_user_reason: '', live_action_fr: 'Polishing Jury pass' },
+      ],
+    };
+    const pRender = callIsland(runningWithRender, '');
+    eq(pRender.isLive, true);
+    eq(isRenderReady(pRender), true, 'unacknowledged Final render ready must win Priority #2 over normal running');
+    eq(isNeedsUser(pRender), false);
+    const renderCopy = [pRender.title, pRender.actionTitle, pRender.compactLabel, pRender.detail, pRender.meta, pRender.clock].filter(Boolean).join(' ');
+    ok(/final render ready|render ready/i.test(renderCopy), `Final render ready payload copy missing expected cue, got "${renderCopy}"`);
+    eq(pRender.compactLabel, 'Render ready', 'Option C compact label must be crisp "Render ready"');
+    eq(pRender.compactCountText, '', 'Option C render-ready mode must never show a nested badge pill');
+    eq(pRender.actionTitle, 'Final render ready', 'Option C expanded title must be "Final render ready"');
+    ok(/Jury stage/.test(pRender.clock || ''), `Option C expanded clock footer must include Jury stage, got "${pRender.clock}"`);
+    eq(/[\u2013\u2014]/.test(renderCopy), false, 'Final render ready payload copy must contain 0 long dashes');
+
+    // Priority #3: Once rev-1 is acknowledged, Dynamic Island falls back cleanly to normal running agent
+    const ackRev1 = ackKeyFor('r_v37', 'rev-1', pRender);
+    const pAcked = callIsland(runningWithRender, ackRev1);
+    eq(pAcked.isLive, true);
+    eq(isRenderReady(pAcked), false, 'acknowledged revision rev-1 must clear Final render ready state');
+    eq(pAcked.agentId, 'w2_latest', 'after acknowledging rev-1, Dynamic Island must resume normal running agent');
+
+    // Newer unacknowledged revision rev-2 re-triggers Final render ready
+    const pNewRev = callIsland({ ...runningWithRender, final_render: makeFinalRender('rev-2') }, ackRev1);
+    eq(pNewRev.isLive, true);
+    eq(isRenderReady(pNewRev), true, 'newer revision rev-2 must trigger Final render ready again');
+
+    // Cancelled snapshot stays non-live
+    const pCancel = callIsland({ ...runningWithRender, status: 'cancelled' }, '');
+    eq(pCancel.isLive, false, 'cancelled run must keep Dynamic Island closed');
+
+    // 2. Static UI, CSS, Backend, Sidecar, MCP, Bridge, Python & Bundle invariants
+    const uiCombined = `${sh}\n${appJs}`;
+    for (const tok of [
+      'juryFinalRender',
+      'juryFinalVideo',
+      'juryFinalImg',
+      'renderLightbox',
+      'juryChatBox',
+      'juryNotesList',
+      'juryAttachBtn',
+      'juryAttachInput',
+      'juryPinTimeBtn',
+      'juryNoteInput',
+      'jurySendBtn',
+      'is-render-ready',
+      'seenFinalRenderRev',
+      'focusActionLink',
+      'focus-action-sep',
+      'Render ready',
+      'Final render ready',
+      'Open Jury',
+    ]) {
+      ok(uiCombined.includes(tok) && bun.includes(tok), `UI sources & bundle must include "${tok}"`);
+    }
+    eq(appJs.includes('Review in Jury >') || bun.includes('Review in Jury >'), false, 'nested HTML pill text "Review in Jury >" must be removed');
+    ok(css.includes('.is-render-ready') && bun.includes('.is-render-ready'), 'styles.css & bundle must define .is-render-ready');
+    eq(/transition\s*:\s*all\b/i.test(css), false, 'styles.css must contain 0 transition: all');
+    ok(appJs.includes('const FOCUS_HOVER_INTENT_MS = 180;'), '180ms hover-intent preserved');
+    ok(/#focusIslandShell\.is-open\s*\+\s*#mainPanels\s*\{[^}]*padding-top\s*:\s*14px/s.test(css), '14px symmetry preserved');
+    ok(/\.focus-island\s*\{[^}]*contain\s*:\s*layout\s+style/s.test(css), '0px CLS containment preserved');
+
+    // Zero Copy relaunch button, zero bell/sound, zero search bar
+    for (const [label, txt] of [['ui/shell.html', sh], ['ui/styles.css', css], ['ui/app.js', appJs], ['ui/foxswarm.html', bun]]) {
+      eq(/copy\s+relaunch/i.test(txt), false, `${label} must contain 0 Copy relaunch button`);
+      eq(/type\s*=\s*["']search["']/i.test(txt), false, `${label} must contain 0 search inputs`);
+      for (const banned of ['notifyToggleBtn', 'notify-btn', 'playSoftNotificationChime', 'playGentleWebAudioChime', 'AudioContext', 'webkitAudioContext', 'createOscillator', 'notifyEnabled', 'requestPermission', 'memberSearch', 'members-search']) {
+        eq(txt.includes(banned), false, `${label} must contain 0 "${banned}"`);
+      }
+    }
+    for (const doc of [sh, bun]) {
+      const m = /<div\b[^>]*class="[^"]*\b(?:hdr-right|header-right)\b[^"]*"[^>]*>/i.exec(doc);
+      ok(m, 'header right container must exist');
+      let d = 1, end = -1;
+      const re = /<\/?div\b[^>]*>/gi;
+      re.lastIndex = m.index + m[0].length;
+      for (let tm; (tm = re.exec(doc)); ) {
+        d += tm[0].startsWith('</') ? -1 : tm[0].endsWith('/>') ? 0 : 1;
+        if (d === 0) { end = tm.index; break; }
+      }
+      const h = end > -1 ? doc.slice(m.index + m[0].length, end) : '';
+      ok(end > -1 && !/<button\b/i.test(h) && !/<svg\b/i.test(h), 'header right pill must have 0 buttons & 0 bell SVGs');
+    }
+
+    // Cross-module v37 contract hooks
+    for (const tok of ['final_render', 'jury_notes', 'jury_chat_open']) ok(backendMjs.includes(tok), `backend_core.mjs missing ${tok}`);
+    ok(
+      sidecarSrc.includes('/api/jury-note') &&
+        /accept-ranges/i.test(sidecarSrc) &&
+        /content-range/i.test(sidecarSrc) &&
+        /\b206\b/.test(sidecarSrc),
+      'sidecar main.mjs must implement /api/jury-note and HTTP 206 Range streaming'
+    );
+    for (const tok of ['foxswarm_send_jury_note', 'foxswarm_delete_jury_note', 'stream_only']) ok(mcpSrc.includes(tok), `mcp server missing ${tok}`);
+    for (const tok of ['sendJuryNote', 'deleteJuryNote']) ok(bridgeMjs.includes(tok) && bun.includes(tok), `bridge_entry & bundle missing ${tok}`);
+    for (const tok of ['def load_jury_notes(', 'def mark_jury_notes_status(', 'def format_jury_notes_block(']) ok(pyCore.includes(tok), `foxswarm_core.py missing ${tok}`);
+    for (const tok of ['final_render_ready', 'jury_notes']) ok(pyWf.includes(tok), `foxswarm_workflow.py missing ${tok}`);
+
+    // Bundle budget, 23 WebP, 0 inline webm, 0 BOM, 0 long dashes, 0 personal paths
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'compiled ui/foxswarm.html must stay < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'compiled bundle must embed 23 WebP sprites');
+    eq((bun.match(/data:video\/webm/g) || []).length, 0, 'compiled bundle must embed 0 inline webm');
+
+    const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+    files.forEach((rel, i) => {
+      eq(readFileSync(join(pluginRoot, ...rel)).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${rel.join('/')} must have 0 UTF-8 BOM`);
+      eq(/[\u2013\u2014]/.test(srcs[i]), false, `${rel.join('/')} must have 0 em/en dashes`);
+      if (i < files.length - 1) eq(personalPathRe.test(srcs[i]), false, `${rel.join('/')} must have 0 hardcoded personal paths`);
+    });
+  });
+});
+
+// FoxSwarm v38: Focused 1-Specialist + 2-Judge Jury mode & SKILL.md parity
+describe('FoxSwarm v38: Focused 1-Specialist + 2-Judge Jury mode & SKILL.md parity', () => {
+  const eq = assert.strictEqual, ok = assert.ok;
+  const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+  const extractPyDef = (src, name) => {
+    const m = new RegExp(`^def\\s+${name}\\s*\\(`, 'm').exec(src);
+    if (!m) return '';
+    const next = src.slice(m.index + m[0].length).search(/\n(?:def|async def|class)\s+/);
+    return next === -1 ? src.slice(m.index) : src.slice(m.index, m.index + m[0].length + next);
+  };
+  it('(a) enforces Systematic Jury Rule, Focused 1-Specialist + 2-Judge Jury mode, and hygiene in SKILL.md', () => {
+    const skillRaw = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'));
+    const skillMd = skillRaw.toString('utf8');
+    eq(skillRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false);
+    eq(/[\u2013\u2014]/.test(skillMd), false);
+    eq(personalPathRe.test(skillMd), false);
+    ok(skillMd.trimEnd().split(/\r?\n/).length < 95);
+    const expectedUri = sidecarName === 'foxswarm' ? 'sidecar://foxswarm/foxswarm/' : 'sidecar://arena-studio-ui/arena_board/';
+    ok(skillMd.includes(`[Open FoxSwarm](${expectedUri})`));
+    ok(/Systematic Jury Rule/i.test(skillMd));
+    ok(/1 Specialist \+ 2 Independent Judges/i.test(skillMd));
+    ok(/execution_mode\s*=\s*["']focused["']|"execution_mode"\s*:\s*"focused"/i.test(skillMd));
+    ok(/execution_mode.*auto/i.test(skillMd) && /never force ["']?compete["']?/i.test(skillMd));
+    ok(/2 to 50\+/i.test(skillMd));
+    ok(/pure verbal Q&A/i.test(skillMd) && /Git\/PR/i.test(skillMd));
+    ok(/Focused Fast-Start/i.test(skillMd));
+    ok(skillMd.includes('tracks/track_1.md') && skillMd.includes('champion_r1.md') && skillMd.includes('tracks/track_X.md'));
+  });
+  it('(b) verifies foxswarm_core.py and foxswarm_workflow.py focused-mode contracts and focused run snapshot support', () => {
+    const coreRaw = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'scripts', 'foxswarm_core.py'));
+    const wfRaw = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'scripts', 'foxswarm_workflow.py'));
+    const coreSrc = coreRaw.toString('utf8'), wfSrc = wfRaw.toString('utf8');
+    for (const [raw, txt] of [[coreRaw, coreSrc], [wfRaw, wfSrc]]) {
+      eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false);
+      eq(/[\u2013\u2014]/.test(txt), false);
+      eq(personalPathRe.test(txt), false);
+    }
+    const resolveDef = extractPyDef(coreSrc, 'resolve_execution_mode');
+    ok(resolveDef.length > 0 && /['"]focused['"]/.test(resolveDef));
+    const sharpenDef = extractPyDef(coreSrc, 'is_request_already_sharpened') || extractPyDef(coreSrc, 'is_brief_already_sharpened');
+    ok(sharpenDef.length > 0 && /focused|==\s*1|>=\s*1|<\s*1/.test(sharpenDef));
+    ok(/(?:^def\s+is_brief_already_sharpened\s*\(|^is_brief_already_sharpened\s*=\s*is_request_already_sharpened\b)/m.test(coreSrc));
+    ok(/resolve_execution_mode\s*\(/.test(wfSrc) && /['"]focused['"]/.test(wfSrc));
+    ok(/fast_start_enabled/.test(wfSrc) && /write_champion_deliverable_file|champion_r1\.md/.test(wfSrc) && /final_render_ready/.test(wfSrc));
+    const runId = '20261218_141000_v38_focused_mode_run', runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const baseMs = Date.now() - 45000, iso = (s) => new Date(baseMs + s * 1000).toISOString();
+    const events = [
+      { ts: iso(0), type: 'run_started', data: { raw_task: 'Focused single-component CSS polish', execution_mode: 'focused', active_studios: ['apps_web_ui'], target_score: 93 } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'Focused Specialist · UI Polish' } },
+      { ts: iso(12), type: 'agent_finished', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'Focused Specialist · UI Polish', ok: true, duration_s: 10 } },
+      { ts: iso(14), type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' } },
+      { ts: iso(14), type: 'agent_started', data: { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge' } },
+      { ts: iso(22), type: 'agent_finished', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge', ok: true, duration_s: 8 } },
+      { ts: iso(23), type: 'agent_finished', data: { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge', ok: true, duration_s: 9 } },
+      { ts: iso(24), type: 'round_judged', data: { round: 1, min_score: 95, avg_score: 96, verdicts: [{ judge: 'R1 · Technical & Proof Judge', score: 95, score_engineering: 96, score_design: 95, score_polish: 95, blocking_issues: [] }, { judge: 'R1 · World Benchmark Judge', score: 97, score_engineering: 97, score_design: 96, score_polish: 97, blocking_issues: [] }] } },
+      { ts: iso(25), type: 'run_finished', data: { best_min_score: 95 } },
+    ];
+    writeFileSync(join(runDir, 'live_events.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    const snap = core.getRunSnapshot(runId);
+    ok(snap); eq(snap.status, 'done'); eq(snap.best_min_score, 95);
+    ok(snap.agents.some((a) => a.id === 's2_c1'));
+    ok(snap.agents.filter((a) => String(a.raw_stage || '').includes('judge')).length >= 2);
+    eq(snap.agents.some((a) => a.raw_stage === 'stage_2_synth'), false);
+    if (sidecarName === 'foxswarm') {
+      for (const rel of [['README.md'], ['CHANGELOG.md'], ['docs', 'ARCHITECTURE.md']]) {
+        const raw = readFileSync(join(pluginRoot, ...rel)), txt = raw.toString('utf8');
+        eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false);
+        eq(/[\u2013\u2014]/.test(txt), false); eq(personalPathRe.test(txt), false);
+        ok(/focused/i.test(txt) && /final render/i.test(txt) && /jury/i.test(txt));
+      }
+    }
+  });
+});

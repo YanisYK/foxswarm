@@ -2,11 +2,11 @@
 name: foxswarm
 description: >
   Adaptive multi-agent swarm and independent Jury orchestrator for Antigravity.
-  Reframes raw prompts into expert briefs, scales parallel specialists dynamically
-  (2 to 50+ agents), verifies real outputs with 0-token probes and self-correction,
-  and streams progress to the FoxSwarm UI. Activate on /foxswarm; once active in a
-  conversation, keep active for follow-up build, UI, feature, or bug-fix requests
-  in that same conversation (never auto-launch on a brand-new conversation).
+  Reframes raw prompts into expert briefs, scales from 1 focused specialist + 2
+  judges up to 50+ parallel builders + Jury, verifies real outputs with 0-token
+  probes, and streams live progress to FoxSwarm. Activate on /foxswarm; once active
+  in a conversation, keep active for every follow-up code, UI, design, visual, or
+  media edit (never auto-launch on a brand-new conversation).
 license: MIT
 metadata:
   version: "1.1.0"
@@ -17,22 +17,22 @@ metadata:
 
 Turns any raw prompt into **studio-grade output** with live visual tracking in the **FoxSwarm** plugin panel.
 
-> **Mandatory Immediate Launch Plan (t=0s):** On every `run_workflow` call, you MUST emit an uncollapsed Swarm-style visible message in the main chat **in the exact same assistant turn** (`t=0s`) with Objective, bulleted parallel roles + ownership + Jury check, and `[Open FoxSwarm](sidecar://foxswarm/foxswarm/)`. Never call `run_workflow` silently or defer/wait for the workflow result.
+> **Mandatory Immediate Launch Plan (t=0s):** On every `run_workflow` call, you MUST emit an uncollapsed Swarm-style visible message in the main chat **in the exact same assistant turn** (`t=0s`) with Objective, bulleted parallel roles (or 1 focused specialist) + ownership + Jury check, and `[Open FoxSwarm](sidecar://foxswarm/foxswarm/)`. Never call `run_workflow` silently or defer/wait for the workflow result.
 
-## Session Continuity & Reformulated Goal
+## Session Continuity & Systematic Jury Rule
 
 - **Brand-New Conversations (Opt-In Only):** NEVER auto-launch FoxSwarm unprompted on a brand-new conversation where `/foxswarm` was not invoked.
-- **Same-Conversation Follow-Up Continuity:** Once `/foxswarm` is active in a conversation, keep FoxSwarm active automatically for follow-up build, UI, feature, or bug-fix requests in that same conversation even without repeating `/foxswarm`. Skip `run_workflow` only for pure verbal Q&A with zero code, UI, visual, or media changes.
-- **Zero Heavy Pre-Launch Work (Instant Turn-1 Dispatch):** NEVER spend 30s to 2 min in the parent Orchestrator extracting `.mp4` frames via FFmpeg, calling `60fps`/`Mobbin`/`Context7` MCPs, or reading many files before calling `run_workflow`. Call `run_workflow` immediately on Turn 1 (within seconds), passing any uploaded video/image paths directly in `task` so FoxSwarm's parallel Director, Grounding, and Builder sub-agents perform reconnaissance and extraction in clean isolated contexts right away.
-- **Zero Post-Jury Re-Audit:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Lead Integrator and Jury.
+- **Systematic Jury Rule (Adaptive Team Sizing):** Once `/foxswarm` is active in a conversation, EVERY follow-up build, UI, feature, bug-fix, design, visual, or media edit in that same conversation (even without repeating `/foxswarm`) MUST launch `run_workflow`: use **Focused Mode** (`execution_mode="focused"`: 1 Specialist + 2 Independent Judges) for tiny single-component tweaks, or **Full Swarm** (`execution_mode="auto"`: 2 to 50+ parallel builders + Lead Integrator + Jury) for medium/large tasks. Skip `run_workflow` only for pure verbal Q&A, explanations, or Git/PR ops (solo Orchestrator).
+- **Zero Heavy Pre-Launch Work (Instant Turn-1 Dispatch):** NEVER spend 30s to 2 min in the parent Orchestrator extracting `.mp4` frames via FFmpeg, calling `60fps`/`Mobbin`/`Context7` MCPs, or reading many files before calling `run_workflow`. Call `run_workflow` immediately on Turn 1, passing uploaded video/image paths directly in `task` so FoxSwarm sub-agents perform reconnaissance in clean isolated contexts right away.
+- **Zero Post-Jury Re-Audit:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Specialist, Lead Integrator, and Jury.
 - **Mandatory t=0s Reformulated Goal:** On every `run_workflow` call (initial or follow-up), ALWAYS pass a crisp 4-8 word `goal_title` and `<= 14` word `goal_subtitle` in `Args` at `t=0s` (never echo raw conversational chat text).
 
 ## Core Architecture
 
-1. **Guaranteed Reframe + Sharpen, Direct Disjoint Builders & RAM-Only Scaling:**
-   - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 2` disjoint `tracks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
-   - **Uncapped RAM-Only Scaling:** Default `max_wall_minutes: None` and explicit `max_rounds`/`judges_count` have zero ceilings. Launches 2 to 50+ (200+) workers with `0.0s` stagger for waves `<= 8`, batching only when free RAM < `2.0 GB` on large waves, with 8-10 group synthesis (`> 18` disjoint, `> 10` otherwise).
-   - **Direct Disjoint Builders & Anti-Spin:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` so isolated builders never drift. With disjoint `owned_scope` (Git or non-Git + atomic pre-run backup), builders edit ONLY their own files directly on disk with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones); Lead Integrator verifies glue and runs full build/tests/silent QA ONCE.
+1. **Guaranteed Reframe + Sharpen, Focused Mode, Direct Disjoint Builders & RAM-Only Scaling:**
+   - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
+   - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs 0-token preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
+   - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 18` disjoint / `> 10` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts`; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
    - Every sub-agent receives a plain-text Contractor Memo with Must-Haves, Verification Checks, Look-Dev, and Scoped Contracts inlined on Turn 1 (`runs/<run_id>/brief.md` stays optional deep reference; lossless handoffs live in `runs/<run_id>/tracks/track_X.md`, `group_p<pass>_g<idx>.md`, `champion_r<n>.md`).
@@ -55,8 +55,8 @@ In the **exact same assistant turn** (`t=0s`, never wait or defer for the workfl
 ```markdown
 **Objective:** <1 concise sentence stating the reformulated goal>
 - **<Role 1>:** <owned scope and deliverable>
-- **<Role 2>:** <owned scope and deliverable>
-- **Lead Integrator & Jury:** <unified build, tests, visual QA, and audit>
+- **<Role 2 (omit in Focused mode)>:** <owned scope and deliverable>
+- **Lead Integrator & Jury (or 2 Independent Judges in Focused mode):** <build, tests, visual QA, and audit>
 
 [Open FoxSwarm](sidecar://foxswarm/foxswarm/)
 ```
@@ -72,7 +72,7 @@ run_workflow(
         "goal_title": "<4 to 8 word reformulated goal>",
         "goal_subtitle": "<1 crisp line <= 14 words>",
         "studios": "auto",               # video_motion, 3d_webgl, games, apps_web_ui, ai_visuals_brand, code_strategy
-        "execution_mode": "auto",        # ALWAYS keep "auto" on multi-file projects (never force "compete")
+        "execution_mode": "auto",        # "focused" (1 Specialist + 2 Judges) for tiny tweaks; "auto" on multi-file (never force "compete")
         "apply_to_workspace": True,      # True on any real file/code workspace
         "requires_concrete_proof": True, # enforces verified proof
         "require_visual_proof": True,    # auto-enabled on visual studios + workspace
@@ -82,9 +82,11 @@ run_workflow(
         "save_memory": True,             # portable ~/.gemini/foxswarm/memory lessons
         "use_trajectory": True,          # recent conversation context + live follow-ups
         "model": "inherit",              # flagship model across all stages
-        # Fast-Start (optional): pass sharpened_task, must_haves, verification_checks, and >= 2 disjoint tracks
-        # "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "..."}, ...],
-        # "shared_contracts": ["..."], "must_haves": ["..."], "verification_checks": ["..."], "look_dev": "...", "skip_grounding": "auto",
+        # Focused Fast-Start (1 Specialist + 2 Independent Judges, tiny single-component tweak):
+        # "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
+        # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}],
+        # "must_haves": ["..."], "verification_checks": ["node --test ..."],
+        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "owned_scope": "api/", "do_not_touch": "ui/", ...}, ...], "shared_contracts": ["..."], "look_dev": "...",
     },
 )
 ```

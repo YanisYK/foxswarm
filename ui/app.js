@@ -283,6 +283,40 @@
         const p = new URLSearchParams({ runId, artifactId });
         return `/api/artifact?${p.toString()}`;
       },
+      async sendJuryNote(runIdOrPayload, maybePayload) {
+        const payload =
+          typeof runIdOrPayload === 'object' && runIdOrPayload !== null
+            ? runIdOrPayload
+            : { ...(maybePayload || {}), runId: runIdOrPayload };
+        const r = await httpFetch()('/api/jury-note', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FoxSwarm-CSRF': '1' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        });
+        const json = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(json?.error || `HTTP ${r.status}`);
+        return json;
+      },
+      async deleteJuryNote(runIdOrPayload, maybeNoteId) {
+        const payload =
+          typeof runIdOrPayload === 'object' && runIdOrPayload !== null
+            ? runIdOrPayload
+            : { runId: runIdOrPayload, noteId: maybeNoteId };
+        const reqInit = {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json', 'X-FoxSwarm-CSRF': '1' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        };
+        let r = await httpFetch()('/api/jury-note', reqInit);
+        if (r.status === 405) {
+          r = await httpFetch()('/api/jury-note/delete', { ...reqInit, method: 'POST' });
+        }
+        const json = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(json?.error || `HTTP ${r.status}`);
+        return json;
+      },
       async getPrefs() {
         const r = await httpFetch()('/api/prefs', { cache: 'no-store' });
         if (!r.ok) return null;
@@ -423,6 +457,18 @@
     baseElapsed: 0,
     syncedAt: Date.now(),
     refreshInFlight: false,
+    seenFinalRenderRev: '',
+    selectedFinalRenderId: '',
+    finalRenderUrlCache: new Map(),
+    finalRenderMediaSeq: 0,
+    lastFinalRenderKey: '',
+    lastFinalRenderSwitchSig: '',
+    lastJuryNotesSig: '',
+    juryPendingAttachments: [],
+    juryPinnedTimecode: '',
+    jurySending: false,
+    juryDeletingIds: new Set(),
+    lightboxOpen: false,
   };
 
   function esc(v) {
@@ -1167,6 +1213,16 @@
     const appVisible = !$('appShell')?.classList.contains('hidden');
     const islandOpen = Boolean($('focusIslandShell')?.classList.contains('is-open'));
     document.querySelectorAll('video').forEach((v) => {
+      if (v.id === 'juryFinalVideo' || v.hasAttribute('controls')) {
+        const panel = v.closest('.panel');
+        const renderVisible =
+          appVisible &&
+          (!panel || panel.classList.contains('is-active')) &&
+          !v.classList.contains('hidden') &&
+          !v.closest('.hidden');
+        if (!renderVisible && !v.paused) v.pause();
+        return;
+      }
       const inIsland = Boolean(v.closest('#focusIslandShell'));
       const panel = v.closest('.panel');
       let isVisible = false;
@@ -1270,6 +1326,19 @@
     bgNotifier.reset();
     state.lastAnimatedScore = null;
     state.chatCache.clear();
+    state.seenFinalRenderRev = '';
+    state.selectedFinalRenderId = '';
+    state.finalRenderUrlCache.clear();
+    state.finalRenderMediaSeq += 1;
+    state.lastFinalRenderKey = '';
+    state.lastFinalRenderSwitchSig = '';
+    state.lastJuryNotesSig = '';
+    state.juryPendingAttachments = [];
+    state.juryPinnedTimecode = '';
+    state.jurySending = false;
+    state.juryDeletingIds.clear();
+    closeRenderLightbox(false);
+    resetJuryComposerUi();
     setGoalCardOpen(false);
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
@@ -1308,7 +1377,7 @@
   // Single elevated capsule morphs on hover/focus with instant 0ms collapse
   // on pointerleave, simultaneous dual-layer crossfade, and dwell coalescing.
   // -------------------------------------------------------------------------
-  function buildFocusIslandPayload(snap) {
+  function buildFocusIslandPayload(snap, opts = {}) {
     const stripDashes = (v) =>
       typeof stripLongDashes === 'function'
         ? stripLongDashes(v)
@@ -1392,6 +1461,26 @@
         snap.status !== 'cancelled' &&
         (needsUserCount > 0 || snap.status === 'running' || runningAgents.length > 0)
     );
+    const fr = snap?.final_render && typeof snap.final_render === 'object' ? snap.final_render : null;
+    const frRev =
+      fr && fr.ready === true
+        ? String(fr.revision || fr.primary?.id || fr.primary?.name || 'ready').trim()
+        : '';
+    const seenRev =
+      opts && Object.prototype.hasOwnProperty.call(opts, 'seenFinalRenderRev')
+        ? String(opts.seenFinalRenderRev || '')
+        : typeof state !== 'undefined' && state
+          ? String(state.seenFinalRenderRev || '')
+          : '';
+    const renderReady = Boolean(
+      isLive &&
+        !needsUser &&
+        needsUserCount === 0 &&
+        fr &&
+        fr.ready === true &&
+        frRev &&
+        frRev !== seenRev
+    );
     const activeCount =
       snap?.status === 'cancelled'
         ? 0
@@ -1401,13 +1490,17 @@
             ? reportedActive
             : 0;
 
-    const mascot = activeAg
-      ? typeof mascotForAgent === 'function'
-        ? mascotForAgent(activeAg, !isLive)
-        : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' }
-      : typeof packMascot === 'function'
-        ? packMascot('directeur', 'var(--ar-tile-sleep)', 'Orchestrator', true)
-        : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-sleep)', shortRole: 'Orchestrator' };
+    const mascot = renderReady
+      ? typeof packMascot === 'function'
+        ? packMascot('juge_design', 'var(--ar-tile-emerald)', 'Jury', false)
+        : { key: 'juge_design', src: '', videoSrc: '', tile: 'var(--ar-tile-emerald)', shortRole: 'Jury' }
+      : activeAg
+        ? typeof mascotForAgent === 'function'
+          ? mascotForAgent(activeAg, !isLive)
+          : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' }
+        : typeof packMascot === 'function'
+          ? packMascot('directeur', 'var(--ar-tile-sleep)', 'Orchestrator', true)
+          : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-sleep)', shortRole: 'Orchestrator' };
 
     const isJudge = activeAg
       ? typeof isJudgeAgent === 'function'
@@ -1570,40 +1663,63 @@
       ? needsUserCount > 1
         ? `Needs you · ${needsUserCount}`
         : 'Needs you'
-      : activeCount > 1
-        ? `+${activeCount - 1}`
-        : '';
+      : renderReady
+        ? ''
+        : activeCount > 1
+          ? `+${activeCount - 1}`
+          : '';
     const activeBadgeText = needsUser
       ? needsUserCount > 1
         ? `· ${needsUserCount} need you`
         : '· Needs you'
-      : activeCount > 1
-        ? `· ${activeCount} active`
-        : '';
+      : renderReady
+        ? '· Render ready'
+        : activeCount > 1
+          ? `· ${activeCount} active`
+          : '';
+    const renderFileLabel = renderReady ? cleanCopy(fr?.primary?.name || '', 40) : '';
+    const finalCompactLabel = renderReady ? 'Render ready' : compactLabel;
+    const finalActionTitle = renderReady ? 'Final render ready' : title;
+    const finalMeta = renderReady
+      ? [
+          renderFileLabel || (fr?.kind === 'video' ? 'Video deliverable' : 'Visual deliverable'),
+          ...(activeCount > 0 ? [`${activeCount} active`] : []),
+        ].join(' · ')
+      : meta;
+    const finalDetail = renderReady
+      ? snap?.jury_chat_open === true
+        ? 'Final visual deliverable is ready in the Jury tab. Click anywhere to inspect or add a fix note.'
+        : 'Final visual deliverable is ready in the Jury tab. Click anywhere to inspect.'
+      : detail;
+    const finalClock = renderReady ? (clock ? `${clock} · Jury stage` : 'Jury stage') : clock;
     const agentId = activeAg ? String(activeAg.id || '') : '';
     const agentKey = activeAg ? String(activeAg.id || activeAg.conversation_id || activeAg.role || '') : '';
     const mediaSig = `${mascot.videoSrc || mascot.src || ''}|${mascot.key || ''}|${mascot.tile || ''}`;
-    const ariaLabel = activeAg
-      ? needsUser
-        ? `Open ${roleLabel} chat (needs your input)`
-        : activeAg.conversation_id
-          ? `Open ${roleLabel} chat`
-          : `View ${roleLabel} details`
-      : 'Open active agent chat';
+    const ariaLabel = renderReady
+      ? 'Final render ready. Open Jury tab to inspect'
+      : activeAg
+        ? needsUser
+          ? `Open ${roleLabel} chat (needs your input)`
+          : activeAg.conversation_id
+            ? `Open ${roleLabel} chat`
+            : `View ${roleLabel} details`
+        : 'Open active agent chat';
 
-    const actionTitle = title;
+    const actionTitle = finalActionTitle;
     const signature = [
       isLive ? '1' : '0',
       needsUser ? '1' : '0',
       String(needsUserCount),
       needsUserReason,
+      renderReady ? '1' : '0',
+      renderReady ? frRev : '',
       agentKey,
       mediaSig,
-      compactLabel,
+      finalCompactLabel,
       String(activeCount),
       actionTitle,
-      meta,
-      detail,
+      finalMeta,
+      finalDetail,
     ].join('|');
 
     return {
@@ -1611,22 +1727,24 @@
       needsUser,
       needsUserCount,
       needsUserReason,
+      renderReady,
+      renderRevision: renderReady ? frRev : '',
       agent: activeAg,
       agentId,
       agentKey,
       role: roleLabel,
-      stage: stageLabel,
+      stage: renderReady ? 'Jury' : stageLabel,
       mascot,
       mediaSig,
-      compactLabel,
+      compactLabel: finalCompactLabel,
       activeCount,
       compactCountText,
       activeBadgeText,
       actionTitle,
       title: actionTitle,
-      meta,
-      detail,
-      clock,
+      meta: finalMeta,
+      detail: finalDetail,
+      clock: finalClock,
       ariaLabel,
       signature,
     };
@@ -2133,7 +2251,7 @@
         cancelFocusEnterTimer();
         state.focusPointerInside = false;
         state.focusViaPointer = false;
-        island.classList.remove('is-needs-you');
+        island.classList.remove('is-needs-you', 'is-render-ready');
         setFocusIslandExpanded(false, { instantTitle: true });
         if (document.activeElement === island || (document.activeElement && island.contains(document.activeElement))) {
           island.blur();
@@ -2173,6 +2291,7 @@
       islandEl.removeAttribute('title');
       islandEl.setAttribute('aria-label', payload.ariaLabel);
       islandEl.classList.toggle('is-needs-you', Boolean(payload.needsUser));
+      islandEl.classList.toggle('is-render-ready', Boolean(payload.renderReady && !payload.needsUser));
       if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
       else delete islandEl.dataset.agentId;
     }
@@ -2215,7 +2334,20 @@
     }
     const cueEl = $('focusNeedsCue');
     if (cueEl) {
-      cueEl.textContent = payload.needsUser ? 'Open chat >' : '';
+      const cueText = payload.needsUser
+        ? 'Open chat'
+        : payload.renderReady
+          ? 'Open Jury'
+          : '';
+      if (!cueText) {
+        if (cueEl.dataset.cueText || cueEl.innerHTML) {
+          cueEl.innerHTML = '';
+          delete cueEl.dataset.cueText;
+        }
+      } else if (cueEl.dataset.cueText !== cueText) {
+        cueEl.dataset.cueText = cueText;
+        cueEl.innerHTML = `<span>${esc(cueText)}</span><svg class="focus-action-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M6 3.5L10.5 8L6 12.5"/></svg>`;
+      }
     }
 
     syncVisibleVideos();
@@ -2247,10 +2379,41 @@
       payload.needsUser &&
         (!schedState.committedPayload?.needsUser || schedState.committedPayload?.agentKey !== payload.agentKey)
     );
-    focusScheduler.push(payload, urgentNeedsTransition ? { force: true } : undefined);
+    const renderReadyTransition =
+      Boolean(payload.renderReady) !== Boolean(schedState.committedPayload?.renderReady) ||
+      Boolean(payload.renderReady && schedState.committedPayload?.renderRevision !== payload.renderRevision);
+    focusScheduler.push(
+      payload,
+      urgentNeedsTransition || renderReadyTransition ? { force: true } : undefined
+    );
   }
 
   function openFocusIslandAgent() {
+    const activePayload =
+      state.displayedFocusPayload ||
+      (typeof focusScheduler !== 'undefined' && focusScheduler?.getState
+        ? focusScheduler.getState().committedPayload
+        : null);
+    if (activePayload?.renderReady && !activePayload?.needsUser) {
+      if (activePayload.renderRevision) {
+        state.seenFinalRenderRev = activePayload.renderRevision;
+      }
+      setFocusIslandExpanded(false);
+      if (state.tab !== 'jury') setTab('jury');
+      if (state.snap) {
+        renderFinalRender(state.snap);
+        renderFocusIsland(state.snap);
+        applyFocusVisibility();
+      }
+      requestAnimationFrame(() => {
+        const renderCard = $('juryFinalRender');
+        if (renderCard && !renderCard.classList.contains('hidden')) {
+          const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          renderCard.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+        }
+      });
+      return;
+    }
     const ag = state.displayedFocusAgent || state.focusAgent;
     if (!ag) return;
     if (ag.conversation_id && window.ArenaBridge.canOpenNativeConversation()) {
@@ -2641,13 +2804,21 @@
           : '<span class="tasks-idle-ico" aria-hidden="true"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.75" opacity="0.55"/></svg></span>';
       const toggleLabelHtml = `${doneCount} of ${tasks.length} ${esc(taskWord)}<span class="tasks-done-word"> done</span>`;
 
+      const hasSubAgents = (snap.agents || []).some(
+        (a) => a && !a.is_planned && a.id !== 'live_lead' && a.raw_stage !== 'coordinator'
+      );
       const listItemsHtml = tasks
         .map((t) => {
           const st = effectiveTaskStatus(t.status, snap);
           const rawMKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
+          const roleForFallback = String(t.agent_role || '').trim();
           const mKey = VALID_MASCOT_KEYS.has(rawMKey)
             ? rawMKey
-            : mascotForAgent({ role: t.agent_role || t.title }, false).key;
+            : roleForFallback
+              ? mascotForAgent({ role: roleForFallback }, false).key
+              : hasSubAgents
+                ? mascotForAgent({ role: t.title }, false).key
+                : 'directeur';
           const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
             ? TILE_BY_MASCOT_KEY[mKey]
             : 'var(--ar-fill)';
@@ -4044,6 +4215,875 @@
     `;
   }
 
+  // -------------------------------------------------------------------------
+  // JURY FINAL RENDER VIEWER, LIVE CHAT & FULLSCREEN LIGHTBOX
+  // -------------------------------------------------------------------------
+  const MAX_JURY_ATTACHMENTS = 5;
+  const MAX_JURY_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+  const ALLOWED_JURY_ATTACHMENT_EXTS = new Set([
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif',
+    '.pdf', '.txt', '.md', '.json', '.csv', '.log',
+    '.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac',
+    '.mp4', '.webm', '.mov',
+  ]);
+  const MIME_EXT_FALLBACK = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/bmp': '.bmp',
+    'image/avif': '.avif',
+    'application/pdf': '.pdf',
+    'text/plain': '.txt',
+    'text/markdown': '.md',
+    'application/json': '.json',
+    'text/csv': '.csv',
+    'audio/mpeg': '.mp3',
+    'audio/wav': '.wav',
+    'audio/mp4': '.m4a',
+    'audio/ogg': '.ogg',
+    'audio/flac': '.flac',
+    'audio/aac': '.aac',
+    'video/mp4': '.mp4',
+    'video/webm': '.webm',
+    'video/quicktime': '.mov',
+  };
+  const JURY_NOTE_STATUS_META = {
+    queued: { label: 'Queued', cls: 'is-queued' },
+    seen_by_jury: { label: 'Read by Jury', cls: 'is-seen' },
+    applying: { label: 'Applying fix', cls: 'is-applying' },
+    resolved: { label: 'Resolved', cls: 'is-resolved' },
+  };
+
+  function resolveRenderItemKind(item, fallbackKind) {
+    const rawKind = String(item?.kind || '').toLowerCase().trim();
+    if (rawKind === 'video' || rawKind === 'image') return rawKind;
+    const mime = String(item?.mime || '').toLowerCase();
+    if (mime.startsWith('video/')) return 'video';
+    if (mime.startsWith('image/')) return 'image';
+    const ext = String(item?.ext || item?.name || '').toLowerCase();
+    if (/\.(mp4|webm|mov|m4v)$/.test(ext)) return 'video';
+    if (/\.(png|jpe?g|webp|gif|bmp|avif)$/.test(ext)) return 'image';
+    return fallbackKind === 'video' ? 'video' : 'image';
+  }
+
+  function cleanRenderFileName(rawName) {
+    const base = String(rawName || '').split(/[\\/]/).pop() || '';
+    return stripLongDashes(base.trim());
+  }
+
+  function normalizeFinalRenderData(fr) {
+    if (!fr || typeof fr !== 'object' || fr.ready !== true) return null;
+    const rawItems = Array.isArray(fr.items) ? fr.items.filter((x) => x && typeof x === 'object') : [];
+    const merged = [];
+    const seen = new Set();
+    const pushUnique = (item) => {
+      if (!item || typeof item !== 'object') return;
+      const key = String(item.id || item.name || item.url_hint || '').trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      merged.push({
+        id: String(item.id || item.name || `item_${merged.length}`).trim(),
+        name: cleanRenderFileName(item.name || item.id || 'Final render'),
+        kind: resolveRenderItemKind(item, fr.kind),
+        ext: String(item.ext || '').toLowerCase().trim(),
+        url_hint: typeof item.url_hint === 'string' ? item.url_hint.trim() : '',
+        mime: String(item.mime || '').trim(),
+        label: typeof item.label === 'string' ? item.label.trim() : '',
+      });
+    };
+    if (fr.primary) pushUnique(fr.primary);
+    for (const it of rawItems) pushUnique(it);
+    if (merged.length === 0) return null;
+
+    const primary = merged[0];
+    const primaryKind = resolveRenderItemKind(primary, fr.kind);
+    const imageItems = merged.filter((it) => it.kind === 'image');
+    const switcherImages = primaryKind === 'image' && imageItems.length >= 2 ? imageItems.slice(0, 2) : [];
+    const revision = String(fr.revision || primary.id || primary.name || 'ready').trim();
+    return {
+      revision,
+      primary,
+      primaryKind,
+      items: merged,
+      switcherImages,
+    };
+  }
+
+  function formatRenderItemPillLabels(pair) {
+    if (!Array.isArray(pair) || pair.length < 2) return [];
+    const [a, b] = pair;
+    if (a.label && b.label && a.label.toLowerCase() !== b.label.toLowerCase()) {
+      return [stripLongDashes(a.label), stripLongDashes(b.label)];
+    }
+    const textOf = (it) => `${it.name || ''} ${it.id || ''}`.toLowerCase();
+    const ta = textOf(a);
+    const tb = textOf(b);
+    const isMob = (s) => /\b(mobile|phone|portrait|390|420|narrow|sm)\b|_(mobile|390|420)\b/.test(s);
+    const isDesk = (s) => /\b(desktop|wide|landscape|1280|1440|1920|lg)\b|_(desktop|1280|1440)\b/.test(s);
+    if ((isDesk(ta) && isMob(tb)) || (isMob(ta) && isDesk(tb))) {
+      return [isMob(ta) ? 'Mobile' : 'Desktop', isMob(tb) ? 'Mobile' : 'Desktop'];
+    }
+    const isDark = (s) => /\bdark\b|_dark\b/.test(s);
+    const isLight = (s) => /\blight\b|_light\b/.test(s);
+    if ((isDark(ta) && isLight(tb)) || (isLight(ta) && isDark(tb))) {
+      return [isDark(ta) ? 'Dark' : 'Light', isDark(tb) ? 'Dark' : 'Light'];
+    }
+    const isBefore = (s) => /\bbefore\b|_before\b/.test(s);
+    const isAfter = (s) => /\bafter\b|_after\b/.test(s);
+    if ((isBefore(ta) && isAfter(tb)) || (isAfter(ta) && isBefore(tb))) {
+      return [isBefore(ta) ? 'Before' : 'After', isBefore(tb) ? 'Before' : 'After'];
+    }
+    const stemOf = (it) => {
+      const s = cleanRenderFileName(it.name || '')
+        .replace(/\.[a-z0-9]{2,5}$/i, '')
+        .replace(/^(v\d+|final|hero|render|screen|shot|preview)[_-]+/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim();
+      if (!s || s.length > 14) return '';
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    };
+    const sa = stemOf(a);
+    const sb = stemOf(b);
+    if (sa && sb && sa.toLowerCase() !== sb.toLowerCase()) return [sa, sb];
+    return ['View 1', 'View 2'];
+  }
+
+  function appendArtifactRevision(url, revision) {
+    if (!url || !revision || !url.startsWith('/api/artifact')) return url;
+    if (/[?&]rev=/.test(url)) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}rev=${encodeURIComponent(revision)}`;
+  }
+
+  function resolveFinalRenderMediaUrlSync(runId, item, revision) {
+    const cacheKey = `${runId}|${item.id}|${revision}`;
+    if (state.finalRenderUrlCache.has(cacheKey)) {
+      return state.finalRenderUrlCache.get(cacheKey);
+    }
+    const hint = String(item.url_hint || '').trim();
+    if (/^(data:|blob:|https?:\/\/)/i.test(hint)) {
+      const res = { url: hint, streamOnly: false };
+      state.finalRenderUrlCache.set(cacheKey, res);
+      return res;
+    }
+    const mode = typeof window.ArenaBridge?.getMode === 'function' ? window.ArenaBridge.getMode() : 'http';
+    if (mode === 'http' && hint.startsWith('/api/artifact')) {
+      const res = { url: appendArtifactRevision(hint, revision), streamOnly: false };
+      state.finalRenderUrlCache.set(cacheKey, res);
+      return res;
+    }
+    return null;
+  }
+
+  async function resolveFinalRenderMediaUrl(runId, item, revision) {
+    const syncHit = resolveFinalRenderMediaUrlSync(runId, item, revision);
+    if (syncHit) return syncHit;
+    const cacheKey = `${runId}|${item.id}|${revision}`;
+    try {
+      const raw =
+        typeof window.ArenaBridge?.getArtifactInfo === 'function'
+          ? await window.ArenaBridge.getArtifactInfo(runId, item.id)
+          : typeof window.ArenaBridge?.getArtifactUrl === 'function'
+            ? await window.ArenaBridge.getArtifactUrl(runId, item.id)
+            : `/api/artifact?${new URLSearchParams({ runId, artifactId: item.id }).toString()}`;
+      let res = { url: '', streamOnly: false, name: item.name, mime: item.mime };
+      if (typeof raw === 'string' && raw.trim()) {
+        res = { url: appendArtifactRevision(raw.trim(), revision), streamOnly: false };
+      } else if (raw && typeof raw === 'object') {
+        if (raw.stream_only) {
+          res = {
+            url: '',
+            streamOnly: true,
+            name: cleanRenderFileName(raw.name || item.name),
+            mime: String(raw.mime || item.mime || ''),
+          };
+        } else if (typeof raw.url === 'string' && raw.url.trim()) {
+          res = { url: appendArtifactRevision(raw.url.trim(), revision), streamOnly: false };
+        } else if (typeof raw.dataUrl === 'string' && raw.dataUrl.trim()) {
+          res = { url: raw.dataUrl.trim(), streamOnly: false };
+        }
+      }
+      if (!res.url && !res.streamOnly && item.kind === 'video') {
+        res = { url: '', streamOnly: true, name: item.name, mime: item.mime };
+      }
+      if (state.finalRenderUrlCache.size >= 36) {
+        const oldest = state.finalRenderUrlCache.keys().next().value;
+        if (oldest !== undefined) state.finalRenderUrlCache.delete(oldest);
+      }
+      state.finalRenderUrlCache.set(cacheKey, res);
+      return res;
+    } catch {
+      return {
+        url: '',
+        streamOnly: item.kind === 'video',
+        name: item.name,
+        mime: item.mime,
+      };
+    }
+  }
+
+  function renderFinalRenderSwitchers(switcherImages, activeId) {
+    const sig = switcherImages.length >= 2
+      ? `${switcherImages.map((x) => `${x.id}:${x.name}`).join('|')}|${activeId}`
+      : '';
+    if (sig === state.lastFinalRenderSwitchSig) return;
+    state.lastFinalRenderSwitchSig = sig;
+
+    const mainSwitch = $('juryFinalSwitch');
+    const lbSwitch = $('renderLightboxSwitch');
+    if (switcherImages.length < 2) {
+      if (mainSwitch) {
+        mainSwitch.classList.add('hidden');
+        mainSwitch.innerHTML = '';
+      }
+      if (lbSwitch) {
+        lbSwitch.classList.add('hidden');
+        lbSwitch.innerHTML = '';
+      }
+      return;
+    }
+    const labels = formatRenderItemPillLabels(switcherImages);
+    const html = switcherImages
+      .map((it, idx) => {
+        const active = it.id === activeId;
+        return `<button type="button" class="seg-btn" data-select-render-item="${esc(it.id)}" aria-pressed="${String(active)}">${esc(labels[idx] || `View ${idx + 1}`)}</button>`;
+      })
+      .join('');
+    if (mainSwitch) {
+      mainSwitch.innerHTML = html;
+      mainSwitch.classList.remove('hidden');
+    }
+    if (lbSwitch) {
+      lbSwitch.innerHTML = html;
+      lbSwitch.classList.remove('hidden');
+    }
+  }
+
+  function setJuryChatError(msg) {
+    const errEl = $('juryChatError');
+    if (!errEl) return;
+    const clean = stripLongDashes(String(msg || '').trim());
+    errEl.textContent = clean;
+    errEl.classList.toggle('hidden', !clean);
+  }
+
+  function resetJuryComposerUi() {
+    const inp = $('juryNoteInput');
+    if (inp) inp.value = '';
+    const fileInp = $('juryAttachInput');
+    if (fileInp) fileInp.value = '';
+    const chatBox = $('juryChatBox');
+    if (chatBox) chatBox.classList.remove('is-dragover');
+    setJuryChatError('');
+    renderPendingJuryAttachments();
+    updateJurySendButtonState();
+  }
+
+  function syncPinTimeButtonLabel() {
+    const pinBtn = $('juryPinTimeBtn');
+    const videoEl = $('juryFinalVideo');
+    if (!pinBtn || !videoEl) return;
+    const sec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    const tc = formatMMSS(sec);
+    const label = `@ ${tc}`;
+    if (pinBtn.textContent !== label) pinBtn.textContent = label;
+  }
+
+  function parseTimecodeToSeconds(tc) {
+    const parts = String(tc || '').trim().replace(/^@\s*/, '').split(':').map(Number);
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  }
+
+  function updateJurySendButtonState() {
+    const sendBtn = $('jurySendBtn');
+    const inp = $('juryNoteInput');
+    if (!sendBtn) return;
+    const hasText = Boolean(inp && inp.value.trim().length > 0);
+    const hasAtts = state.juryPendingAttachments.length > 0;
+    sendBtn.disabled = state.jurySending || (!hasText && !hasAtts);
+  }
+
+  function renderPendingJuryAttachments() {
+    const wrap = $('juryPendingAttachments');
+    if (!wrap) return;
+    const list = state.juryPendingAttachments;
+    if (!Array.isArray(list) || list.length === 0) {
+      wrap.classList.add('hidden');
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    wrap.innerHTML = list
+      .map((att) => {
+        const thumbHtml = att.previewUrl
+          ? `<img class="jury-att-thumb" src="${esc(att.previewUrl)}" alt="">`
+          : `<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M9.8 4.4 5.5 8.7a1.8 1.8 0 0 0 2.55 2.55l4.9-4.9a3 3 0 0 0-4.24-4.24L3.8 7a4.2 4.2 0 0 0 5.94 5.94l4.1-4.1"/></svg>`;
+        return `
+          <span class="jury-att-chip" title="${esc(att.name)}">
+            ${thumbHtml}
+            <span class="jury-att-name">${esc(att.name)}</span>
+            <button type="button" class="jury-att-remove" data-remove-pending-att="${esc(att.localId)}" aria-label="Remove ${esc(att.name)}">
+              <svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+            </button>
+          </span>
+        `;
+      })
+      .join('');
+  }
+
+  function renderJuryNotesList(snap, isPlayableVideo) {
+    const listEl = $('juryNotesList');
+    if (!listEl) return;
+    const notes = Array.isArray(snap?.jury_notes)
+      ? snap.jury_notes.filter((n) => n && typeof n === 'object')
+      : [];
+    const delKey = Array.from(state.juryDeletingIds).sort().join(',');
+    const sig = JSON.stringify([notes, Boolean(isPlayableVideo), delKey]);
+    if (sig === state.lastJuryNotesSig) return;
+    state.lastJuryNotesSig = sig;
+
+    if (notes.length === 0) {
+      listEl.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+
+    listEl.classList.remove('hidden');
+    listEl.innerHTML = notes
+      .map((note) => {
+        const nid = String(note.id || '');
+        const stKey = String(note.status || 'queued').toLowerCase();
+        const stMeta = JURY_NOTE_STATUS_META[stKey] || JURY_NOTE_STATUS_META.queued;
+        const canDelete = stKey === 'queued' && Boolean(nid);
+        const isDeleting = state.juryDeletingIds.has(nid);
+        const clk = formatClockHHMM(note.created_at);
+        const tcRaw = String(note.timecode || '').trim().replace(/^@\s*/, '');
+        const tcHtml = tcRaw
+          ? isPlayableVideo
+            ? `<button type="button" class="jury-note-tc tnum" data-seek-video="${esc(tcRaw)}" title="Jump video to ${esc(tcRaw)}">@ ${esc(tcRaw)}</button>`
+            : `<span class="jury-note-tc tnum">@ ${esc(tcRaw)}</span>`
+          : '';
+        const delHtml = canDelete
+          ? `<button type="button" class="jury-note-del" data-delete-jury-note="${esc(nid)}" title="Delete queued note" aria-label="Delete queued note"${isDeleting ? ' disabled' : ''}>
+              <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+            </button>`
+          : '';
+        const atts = Array.isArray(note.attachments) ? note.attachments.filter((a) => a && typeof a === 'object') : [];
+        const attsHtml =
+          atts.length > 0
+            ? `<div class="jury-note-atts">${atts
+                .map((a) => {
+                  const aName = cleanRenderFileName(a.name || a.id || 'Attachment');
+                  return `<span class="jury-note-att" title="${esc(aName)}"><svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M9.8 4.4 5.5 8.7a1.8 1.8 0 0 0 2.55 2.55l4.9-4.9a3 3 0 0 0-4.24-4.24L3.8 7a4.2 4.2 0 0 0 5.94 5.94l4.1-4.1"/></svg><span class="jury-note-att-name">${esc(aName)}</span></span>`;
+                })
+                .join('')}</div>`
+            : '';
+        const bodyText = stripLongDashes(String(note.text || '').trim());
+        return `
+          <div class="jury-note" data-jury-note-id="${esc(nid)}">
+            <div class="jury-note-head">
+              <div class="jury-note-head-left">
+                <span class="jury-status-pill ${esc(stMeta.cls)}">${esc(stMeta.label)}</span>
+                ${tcHtml}
+              </div>
+              <div class="jury-note-head-right">
+                ${clk ? `<span class="jury-note-time tnum">${esc(clk)}</span>` : ''}
+                ${delHtml}
+              </div>
+            </div>
+            ${bodyText ? `<p class="jury-note-text">${esc(bodyText)}</p>` : ''}
+            ${attsHtml}
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  function isJuryChatCurrentlyOpen(snap) {
+    if (!snap || typeof snap !== 'object') return false;
+    if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled') return false;
+    return snap.jury_chat_open === true && snap.final_render?.ready === true;
+  }
+
+  function renderJuryChat(snap, isPlayableVideo) {
+    const chatBox = $('juryChatBox');
+    if (!chatBox) return;
+    const chatOpen = isJuryChatCurrentlyOpen(snap);
+    chatBox.classList.toggle('hidden', !chatOpen);
+    chatBox.hidden = !chatOpen;
+    chatBox.setAttribute('aria-hidden', String(!chatOpen));
+    chatBox.inert = !chatOpen;
+
+    if (!chatOpen) {
+      chatBox.classList.remove('is-dragover');
+      setJuryChatError('');
+      return;
+    }
+
+    const pinBtn = $('juryPinTimeBtn');
+    if (pinBtn) {
+      const showPin = Boolean(isPlayableVideo);
+      pinBtn.classList.toggle('hidden', !showPin);
+      pinBtn.hidden = !showPin;
+      if (showPin) syncPinTimeButtonLabel();
+    }
+
+    renderJuryNotesList(snap, isPlayableVideo);
+    renderPendingJuryAttachments();
+    updateJurySendButtonState();
+  }
+
+  function openRenderLightbox() {
+    const lb = $('renderLightbox');
+    const lbImg = $('renderLightboxImg');
+    const mainImg = $('juryFinalImg');
+    if (!lb || !lbImg || !mainImg || !mainImg.src || mainImg.classList.contains('hidden')) return;
+    lbImg.src = mainImg.src;
+    lbImg.alt = mainImg.alt || 'Final render full size';
+    const cap = $('renderLightboxCaption');
+    if (cap) cap.textContent = $('juryFinalMeta')?.textContent || 'Final render';
+    state.lightboxOpen = true;
+    lb.classList.remove('hidden');
+    lb.hidden = false;
+    lb.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => $('renderLightboxClose')?.focus());
+  }
+
+  function closeRenderLightbox(restoreFocus = true) {
+    const lb = $('renderLightbox');
+    const wasOpen = state.lightboxOpen || Boolean(lb && !lb.classList.contains('hidden'));
+    state.lightboxOpen = false;
+    if (lb) {
+      lb.classList.add('hidden');
+      lb.hidden = true;
+      lb.setAttribute('aria-hidden', 'true');
+    }
+    if (wasOpen && restoreFocus) {
+      const trigger = $('juryFinalImgBtn');
+      if (trigger && !trigger.classList.contains('hidden')) trigger.focus();
+    }
+  }
+
+  function applyFinalRenderMediaDom(kind, item, renderKey, mediaRes, snap) {
+    const videoWrap = $('juryFinalVideoWrap');
+    const videoEl = $('juryFinalVideo');
+    const streamFallback = $('juryFinalStreamFallback');
+    const imgBtn = $('juryFinalImgBtn');
+    const imgEl = $('juryFinalImg');
+    const isVideo = kind === 'video';
+
+    if (isVideo) {
+      closeRenderLightbox(false);
+      if (imgBtn) imgBtn.classList.add('hidden');
+      if (imgEl) {
+        imgEl.classList.add('hidden');
+        imgEl.removeAttribute('src');
+        delete imgEl.dataset.renderKey;
+      }
+      if (videoWrap) videoWrap.classList.remove('hidden');
+      const playable = Boolean(mediaRes?.url && !mediaRes.streamOnly);
+      if (videoEl) {
+        videoEl.classList.toggle('hidden', !playable);
+        videoEl.hidden = !playable;
+        if (playable) {
+          if (videoEl.dataset.renderKey !== renderKey) {
+            videoEl.dataset.renderKey = renderKey;
+            videoEl.src = mediaRes.url;
+            videoEl.load();
+          }
+          syncPinTimeButtonLabel();
+        } else {
+          if (!videoEl.paused) videoEl.pause();
+          videoEl.removeAttribute('src');
+          delete videoEl.dataset.renderKey;
+        }
+      }
+      if (streamFallback) {
+        streamFallback.classList.toggle('hidden', playable);
+        if (!playable) {
+          const fname = cleanRenderFileName(mediaRes?.name || item.name || 'final video');
+          streamFallback.textContent = `Video render ready (${fname}). Open in Sidecar panel for full streaming playback.`;
+        }
+      }
+      renderJuryChat(snap, playable);
+    } else {
+      if (videoWrap) videoWrap.classList.add('hidden');
+      if (videoEl) {
+        if (!videoEl.paused) videoEl.pause();
+        videoEl.classList.add('hidden');
+        videoEl.hidden = true;
+        videoEl.removeAttribute('src');
+        delete videoEl.dataset.renderKey;
+      }
+      if (streamFallback) streamFallback.classList.add('hidden');
+      if (imgBtn) imgBtn.classList.remove('hidden');
+      if (imgEl) {
+        imgEl.classList.remove('hidden');
+        imgEl.alt = item.name ? `Final render preview: ${item.name}` : 'Final render preview';
+        if (mediaRes?.url && imgEl.dataset.renderKey !== renderKey) {
+          imgEl.dataset.renderKey = renderKey;
+          imgEl.src = mediaRes.url;
+        }
+      }
+      if (state.lightboxOpen && mediaRes?.url) {
+        const lbImg = $('renderLightboxImg');
+        if (lbImg) {
+          lbImg.src = mediaRes.url;
+          lbImg.alt = item.name ? `Final render full size: ${item.name}` : 'Final render full size';
+        }
+        const cap = $('renderLightboxCaption');
+        if (cap) cap.textContent = item.name || 'Final render';
+      }
+      renderJuryChat(snap, false);
+    }
+  }
+
+  function renderFinalRender(snap) {
+    const card = $('juryFinalRender');
+    if (!card) return;
+    const data = normalizeFinalRenderData(snap?.final_render);
+    if (!data) {
+      card.classList.add('hidden');
+      card.setAttribute('aria-hidden', 'true');
+      card.inert = true;
+      state.lastFinalRenderKey = '';
+      state.lastFinalRenderSwitchSig = '';
+      state.lastJuryNotesSig = '';
+      const videoEl = $('juryFinalVideo');
+      if (videoEl) {
+        if (!videoEl.paused) videoEl.pause();
+        videoEl.removeAttribute('src');
+        delete videoEl.dataset.renderKey;
+      }
+      const imgEl = $('juryFinalImg');
+      if (imgEl) {
+        imgEl.removeAttribute('src');
+        delete imgEl.dataset.renderKey;
+      }
+      closeRenderLightbox(false);
+      renderJuryChat(snap, false);
+      return;
+    }
+
+    card.classList.remove('hidden');
+    card.setAttribute('aria-hidden', 'false');
+    card.inert = false;
+
+    const selectable = data.switcherImages.length >= 2 ? data.switcherImages : [data.primary];
+    let activeItem = selectable.find((it) => it.id === state.selectedFinalRenderId) || selectable[0];
+    state.selectedFinalRenderId = activeItem.id;
+
+    const metaEl = $('juryFinalMeta');
+    if (metaEl && metaEl.textContent !== activeItem.name) {
+      metaEl.textContent = activeItem.name;
+      metaEl.title = activeItem.name;
+    }
+
+    renderFinalRenderSwitchers(data.switcherImages, activeItem.id);
+
+    const runId = String(snap?.run_id || state.runId || '');
+    const activeKind = resolveRenderItemKind(activeItem, data.primaryKind);
+    const renderKey = `${runId}|${activeItem.id}|${data.revision}|${activeKind}`;
+    const syncMedia = resolveFinalRenderMediaUrlSync(runId, activeItem, data.revision);
+    if (syncMedia) {
+      state.lastFinalRenderKey = renderKey;
+      applyFinalRenderMediaDom(activeKind, activeItem, renderKey, syncMedia, snap);
+      return;
+    }
+
+    // Async path (MCP App bridge or uncached artifact URL)
+    const isAlreadyLoadedVideo = Boolean(
+      activeKind === 'video' &&
+        $('juryFinalVideo')?.dataset.renderKey === renderKey &&
+        !$('juryFinalVideo')?.classList.contains('hidden')
+    );
+    renderJuryChat(snap, isAlreadyLoadedVideo);
+    if (state.lastFinalRenderKey === renderKey) return;
+    state.lastFinalRenderKey = renderKey;
+    const seq = ++state.finalRenderMediaSeq;
+    resolveFinalRenderMediaUrl(runId, activeItem, data.revision).then((mediaRes) => {
+      if (seq !== state.finalRenderMediaSeq || !state.snap) return;
+      if (String(state.snap.run_id || state.runId || '') !== runId) return;
+      applyFinalRenderMediaDom(activeKind, activeItem, renderKey, mediaRes, state.snap);
+    });
+  }
+
+  function fileToBase64Attachment(file, customName) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read file.'));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const commaIdx = dataUrl.indexOf(',');
+        if (commaIdx === -1) {
+          reject(new Error('Invalid file encoding.'));
+          return;
+        }
+        const dataBase64 = dataUrl.slice(commaIdx + 1);
+        const mime = String(file.type || 'application/octet-stream').toLowerCase();
+        const isImg = mime.startsWith('image/') && mime !== 'image/svg+xml';
+        resolve({
+          localId: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: customName,
+          mime,
+          size: Number(file.size || 0),
+          dataBase64,
+          previewUrl: isImg ? dataUrl : '',
+        });
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function addPendingJuryFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    setJuryChatError('');
+    const errors = [];
+
+    for (const file of files) {
+      if (state.juryPendingAttachments.length >= MAX_JURY_ATTACHMENTS) {
+        errors.push(`Up to ${MAX_JURY_ATTACHMENTS} attachments per note.`);
+        break;
+      }
+      const mime = String(file.type || '').toLowerCase().trim();
+      let name = cleanRenderFileName(file.name || '');
+      let extMatch = name.toLowerCase().match(/(\.[a-z0-9]{2,6})$/);
+      let ext = extMatch ? extMatch[1] : MIME_EXT_FALLBACK[mime] || '';
+      if (!name || /^image\.(png|jpe?g|webp)$/i.test(name)) {
+        const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+        name = `pasted_${stamp}${ext || '.png'}`;
+        ext = ext || '.png';
+      }
+      if (mime === 'image/svg+xml' || ext === '.svg' || !ALLOWED_JURY_ATTACHMENT_EXTS.has(ext)) {
+        errors.push(`Unsupported file type: ${name}`);
+        continue;
+      }
+      if (Number(file.size || 0) > MAX_JURY_ATTACHMENT_BYTES) {
+        errors.push(`${name} exceeds the 10 MiB limit.`);
+        continue;
+      }
+      try {
+        const att = await fileToBase64Attachment(file, name);
+        state.juryPendingAttachments.push(att);
+      } catch {
+        errors.push(`Could not attach ${name}.`);
+      }
+    }
+
+    renderPendingJuryAttachments();
+    updateJurySendButtonState();
+    if (errors.length > 0) setJuryChatError(errors[0]);
+  }
+
+  function captureVideoFramePng(videoEl, timecode) {
+    if (!videoEl || videoEl.readyState < 2) return null;
+    const vw = Number(videoEl.videoWidth || 0);
+    const vh = Number(videoEl.videoHeight || 0);
+    if (vw <= 0 || vh <= 0) return null;
+    try {
+      const scale = vw > 1280 ? 1280 / vw : 1;
+      const cw = Math.max(1, Math.round(vw * scale));
+      const ch = Math.max(1, Math.round(vh * scale));
+      const cv = document.createElement('canvas');
+      cv.width = cw;
+      cv.height = ch;
+      const ctx = cv.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(videoEl, 0, 0, cw, ch);
+      const dataUrl = cv.toDataURL('image/png');
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx === -1) return null;
+      const dataBase64 = dataUrl.slice(commaIdx + 1);
+      const safeTc = String(timecode || '00:00').replace(/:/g, '-');
+      return {
+        localId: `frame_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: `frame_${safeTc}.png`,
+        mime: 'image/png',
+        size: Math.round((dataBase64.length * 3) / 4),
+        dataBase64,
+        previewUrl: dataUrl,
+        isFrameSnap: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function pinCurrentVideoFrame() {
+    const videoEl = $('juryFinalVideo');
+    const inp = $('juryNoteInput');
+    if (!videoEl || videoEl.classList.contains('hidden')) return;
+    setJuryChatError('');
+    const sec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    const tc = formatMMSS(sec);
+    state.juryPinnedTimecode = tc;
+
+    if (inp) {
+      const cur = inp.value;
+      const prefixRe = /^@\s*\d{1,2}:\d{2}(?::\d{2})?\s*/;
+      if (prefixRe.test(cur)) {
+        inp.value = cur.replace(prefixRe, `@ ${tc} `);
+      } else {
+        inp.value = cur ? `@ ${tc} ${cur}` : `@ ${tc} `;
+      }
+      inp.focus();
+      const endPos = inp.value.length;
+      try { inp.setSelectionRange(endPos, endPos); } catch {}
+    }
+
+    const snapAtt = captureVideoFramePng(videoEl, tc);
+    if (snapAtt) {
+      if (state.juryPendingAttachments.length >= MAX_JURY_ATTACHMENTS) {
+        const prevFrameIdx = state.juryPendingAttachments.findIndex((a) => a.isFrameSnap);
+        if (prevFrameIdx >= 0) {
+          state.juryPendingAttachments.splice(prevFrameIdx, 1, snapAtt);
+        } else {
+          setJuryChatError(`Up to ${MAX_JURY_ATTACHMENTS} attachments per note.`);
+        }
+      } else {
+        state.juryPendingAttachments.push(snapAtt);
+      }
+      renderPendingJuryAttachments();
+    }
+    updateJurySendButtonState();
+  }
+
+  async function sendJuryNoteViaBridge(runId, notePayload) {
+    const fullPayload = { runId, ...notePayload };
+    if (typeof window.ArenaBridge?.sendJuryNote === 'function') {
+      const res = await window.ArenaBridge.sendJuryNote(runId, fullPayload);
+      if (res && res.ok === false) {
+        throw new Error(res.error || (res.status ? `HTTP ${res.status}` : 'Could not send note to Jury.'));
+      }
+      return res;
+    }
+    const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const r = await fetcher('/api/jury-note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-FoxSwarm-CSRF': '1' },
+      body: JSON.stringify(fullPayload),
+      cache: 'no-store',
+    });
+    const json = await r.json().catch(() => ({}));
+    if (!r.ok || json?.ok === false) throw new Error(json?.error || `HTTP ${r.status}`);
+    return json;
+  }
+
+  async function deleteJuryNoteViaBridge(runId, noteId) {
+    if (typeof window.ArenaBridge?.deleteJuryNote === 'function') {
+      const res = await window.ArenaBridge.deleteJuryNote(runId, noteId);
+      if (res && res.ok === false) {
+        throw new Error(res.error || (res.status ? `HTTP ${res.status}` : 'Could not delete note.'));
+      }
+      return res;
+    }
+    const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const reqInit = {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', 'X-FoxSwarm-CSRF': '1' },
+      body: JSON.stringify({ runId, noteId }),
+      cache: 'no-store',
+    };
+    let r = await fetcher('/api/jury-note', reqInit);
+    if (r.status === 405) {
+      r = await fetcher('/api/jury-note/delete', { ...reqInit, method: 'POST' });
+    }
+    const json = await r.json().catch(() => ({}));
+    if (!r.ok || json?.ok === false) throw new Error(json?.error || `HTTP ${r.status}`);
+    return json;
+  }
+
+  async function submitJuryNote() {
+    if (state.jurySending || !state.snap || !isJuryChatCurrentlyOpen(state.snap)) return;
+    const inp = $('juryNoteInput');
+    const rawText = inp ? inp.value.trim() : '';
+    const atts = state.juryPendingAttachments.map((a) => ({
+      name: a.name,
+      mime: a.mime,
+      dataBase64: a.dataBase64,
+    }));
+    if (!rawText && atts.length === 0) return;
+
+    const parsedTcMatch = rawText.match(/@\s*(\d{1,2}:\d{2}(?::\d{2})?)/);
+    const timecode = parsedTcMatch ? parsedTcMatch[1] : state.juryPinnedTimecode || '';
+    const text = rawText || (timecode ? `Review frame at @ ${timecode}` : 'Attached reference');
+    const runId = String(state.snap.run_id || state.runId || '');
+    if (!runId) return;
+
+    state.jurySending = true;
+    setJuryChatError('');
+    updateJurySendButtonState();
+
+    try {
+      const res = await sendJuryNoteViaBridge(runId, {
+        text,
+        ...(timecode ? { timecode } : {}),
+        ...(atts.length > 0 ? { attachments: atts } : {}),
+      });
+      if (inp) inp.value = '';
+      state.juryPendingAttachments = [];
+      state.juryPinnedTimecode = '';
+      renderPendingJuryAttachments();
+
+      const createdNote = res?.note && typeof res.note === 'object' ? res.note : null;
+      if (createdNote && state.snap && String(state.snap.run_id || state.runId || '') === runId) {
+        const curNotes = Array.isArray(state.snap.jury_notes) ? state.snap.jury_notes.slice() : [];
+        if (!curNotes.some((n) => n && n.id === createdNote.id)) {
+          curNotes.push(createdNote);
+          state.snap.jury_notes = curNotes;
+          state.lastJuryNotesSig = '';
+          const playableVideo = Boolean(
+            $('juryFinalVideo') && !$('juryFinalVideo').classList.contains('hidden')
+          );
+          renderJuryNotesList(state.snap, playableVideo);
+        }
+      }
+      refresh(true);
+    } catch (err) {
+      setJuryChatError(err?.message || 'Could not send note to Jury.');
+    } finally {
+      state.jurySending = false;
+      updateJurySendButtonState();
+    }
+  }
+
+  async function handleDeleteJuryNote(noteId) {
+    if (!noteId || !state.snap || state.juryDeletingIds.has(noteId)) return;
+    const notes = Array.isArray(state.snap.jury_notes) ? state.snap.jury_notes : [];
+    const target = notes.find((n) => n && String(n.id) === noteId);
+    if (!target || String(target.status || '').toLowerCase() !== 'queued') return;
+    const runId = String(state.snap.run_id || state.runId || '');
+    if (!runId) return;
+
+    state.juryDeletingIds.add(noteId);
+    setJuryChatError('');
+    const playableVideo = Boolean(
+      $('juryFinalVideo') && !$('juryFinalVideo').classList.contains('hidden')
+    );
+    renderJuryNotesList(state.snap, playableVideo);
+
+    try {
+      await deleteJuryNoteViaBridge(runId, noteId);
+      if (state.snap && String(state.snap.run_id || state.runId || '') === runId) {
+        state.snap.jury_notes = (state.snap.jury_notes || []).filter((n) => !n || String(n.id) !== noteId);
+        state.lastJuryNotesSig = '';
+        renderJuryNotesList(state.snap, playableVideo);
+      }
+      refresh(true);
+    } catch (err) {
+      setJuryChatError(err?.message || 'Could not delete note.');
+      refresh(true);
+    } finally {
+      state.juryDeletingIds.delete(noteId);
+      if (state.snap) renderJuryNotesList(state.snap, playableVideo);
+    }
+  }
+
   async function renderJury(snap) {
     const verdicts = snap.verdicts || [];
     const exps = snap.experiment_log || [];
@@ -4070,6 +5110,8 @@
         phaseTimings: snap.phase_timings || [],
       }
     );
+
+    renderFinalRender(snap);
 
     if (verdicts.length === 0) {
       const livePartials = Array.isArray(snap.live_partial_verdicts) ? snap.live_partial_verdicts : [];
@@ -4219,6 +5261,7 @@
 
   function showEmptyState() {
     $('skeleton').classList.add('hidden');
+    closeRenderLightbox(false);
     setFocusIslandOpen(false);
     setGoalCardOpen(false);
     bgNotifier.reset();
@@ -4398,6 +5441,15 @@
           state.lastGoalSig = '';
           state.lastGroupsStructSig = '';
           state.lastMembersStructSig = '';
+          state.seenFinalRenderRev = '';
+          state.selectedFinalRenderId = '';
+          state.lastFinalRenderKey = '';
+          state.lastFinalRenderSwitchSig = '';
+          state.lastJuryNotesSig = '';
+          state.juryPendingAttachments = [];
+          state.juryPinnedTimecode = '';
+          closeRenderLightbox(false);
+          resetJuryComposerUi();
           if (state.openAgentId) {
             const stillCurrent = (snap.agents || []).some((a) => a && !a.is_historical && a.id === state.openAgentId);
             if (!stillCurrent) state.openAgentId = null;
@@ -4678,10 +5730,163 @@
       renderJury(state.snap);
       return;
     }
+
+    const closeLb = e.target.closest('[data-close-lightbox]');
+    if (closeLb) {
+      closeRenderLightbox(true);
+      return;
+    }
+
+    const renderSwitchBtn = e.target.closest('[data-select-render-item]');
+    if (renderSwitchBtn && state.snap) {
+      const nextItemId = renderSwitchBtn.getAttribute('data-select-render-item');
+      if (nextItemId && state.selectedFinalRenderId !== nextItemId) {
+        state.selectedFinalRenderId = nextItemId;
+        state.lastFinalRenderKey = '';
+        renderFinalRender(state.snap);
+      }
+      return;
+    }
+
+    const remAttBtn = e.target.closest('[data-remove-pending-att]');
+    if (remAttBtn) {
+      const localId = remAttBtn.getAttribute('data-remove-pending-att');
+      state.juryPendingAttachments = state.juryPendingAttachments.filter((a) => a.localId !== localId);
+      renderPendingJuryAttachments();
+      updateJurySendButtonState();
+      return;
+    }
+
+    const delNoteBtn = e.target.closest('[data-delete-jury-note]');
+    if (delNoteBtn) {
+      const noteId = delNoteBtn.getAttribute('data-delete-jury-note');
+      if (noteId) handleDeleteJuryNote(noteId);
+      return;
+    }
+
+    const seekBtn = e.target.closest('[data-seek-video]');
+    if (seekBtn) {
+      const tc = seekBtn.getAttribute('data-seek-video');
+      const sec = parseTimecodeToSeconds(tc);
+      const videoEl = $('juryFinalVideo');
+      if (sec !== null && videoEl && !videoEl.classList.contains('hidden')) {
+        try {
+          videoEl.currentTime = sec;
+          syncPinTimeButtonLabel();
+          videoEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch {
+          // ignore seek errors before metadata loads
+        }
+      }
+      return;
+    }
+  });
+
+  $('juryFinalImgBtn')?.addEventListener('click', () => {
+    openRenderLightbox();
+  });
+
+  $('renderLightboxClose')?.addEventListener('click', () => {
+    closeRenderLightbox(true);
+  });
+
+  $('juryAttachBtn')?.addEventListener('click', () => {
+    $('juryAttachInput')?.click();
+  });
+
+  $('juryAttachInput')?.addEventListener('change', (e) => {
+    const inp = e.currentTarget;
+    if (inp?.files && inp.files.length > 0) {
+      addPendingJuryFiles(inp.files);
+      inp.value = '';
+    }
+  });
+
+  $('juryPinTimeBtn')?.addEventListener('click', () => {
+    pinCurrentVideoFrame();
+  });
+
+  const juryVideoEl = $('juryFinalVideo');
+  if (juryVideoEl) {
+    juryVideoEl.addEventListener('timeupdate', syncPinTimeButtonLabel);
+    juryVideoEl.addEventListener('seeked', syncPinTimeButtonLabel);
+    juryVideoEl.addEventListener('loadedmetadata', syncPinTimeButtonLabel);
+  }
+
+  $('juryNoteInput')?.addEventListener('input', () => {
+    setJuryChatError('');
+    updateJurySendButtonState();
+  });
+
+  $('juryNoteInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submitJuryNote();
+    }
+  });
+
+  $('jurySendBtn')?.addEventListener('click', () => {
+    submitJuryNote();
+  });
+
+  const juryChatBoxEl = $('juryChatBox');
+  if (juryChatBoxEl) {
+    let dragDepth = 0;
+    const hasFiles = (e) => {
+      const types = e.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes('Files'));
+    };
+    juryChatBoxEl.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      juryChatBoxEl.classList.add('is-dragover');
+    });
+    juryChatBoxEl.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      juryChatBoxEl.classList.add('is-dragover');
+    });
+    juryChatBoxEl.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) juryChatBoxEl.classList.remove('is-dragover');
+    });
+    juryChatBoxEl.addEventListener('drop', (e) => {
+      dragDepth = 0;
+      juryChatBoxEl.classList.remove('is-dragover');
+      if (!e.dataTransfer?.files || e.dataTransfer.files.length === 0) return;
+      e.preventDefault();
+      addPendingJuryFiles(e.dataTransfer.files);
+    });
+  }
+
+  document.addEventListener('paste', (e) => {
+    if (!state.snap || !isJuryChatCurrentlyOpen(state.snap)) return;
+    if (state.tab !== 'jury') return;
+    const chatBox = $('juryChatBox');
+    if (!chatBox || chatBox.classList.contains('hidden')) return;
+    const active = document.activeElement;
+    const renderCard = $('juryFinalRender');
+    if (active && active !== document.body && renderCard && !renderCard.contains(active)) return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const fileItems = items
+      .filter((it) => it && it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    const directFiles = fileItems.length > 0 ? fileItems : Array.from(e.clipboardData?.files || []);
+    if (directFiles.length === 0) return;
+    e.preventDefault();
+    addPendingJuryFiles(directFiles);
   });
 
   document.addEventListener('keydown', (e) => {
     state.focusViaPointer = false;
+    if (e.key === 'Escape' && state.lightboxOpen) {
+      e.preventDefault();
+      closeRenderLightbox(true);
+      return;
+    }
     if (e.key === 'Escape' && (state.focusExpanded || focusEnterTimer)) {
       e.preventDefault();
       cancelFocusEnterTimer();

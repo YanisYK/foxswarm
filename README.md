@@ -48,7 +48,7 @@ https://github.com/user-attachments/assets/3c1d2d7e-319e-4dc3-9c71-e5899e6a8032
 
 ## The 3-Stage Pipeline
 
-Single-pass AI outputs optimize for speed and routinely ship subtle regressions: broken keyboard flows, unverified edge cases, or drifting contracts across files. `/foxswarm` turns any coding, UI/UX, video, 3D, game, or research prompt into a deterministic 3-stage pipeline that scales from 2 to 50+ parallel specialists and gates delivery on local probes and an independent Jury.
+Single-pass AI outputs optimize for speed and routinely ship subtle regressions: broken keyboard flows, unverified edge cases, or drifting contracts across files. `/foxswarm` turns any coding, UI/UX, video, 3D, game, or research prompt into a deterministic 3-stage pipeline that scales from **Focused Mode** (1 Specialist + 2 Independent Judges for single-component tweaks) up to 2 to 50+ parallel specialists, gating delivery on local probes and an independent Jury.
 
 <p align="center">
   <img src="marketing/github/pipeline-diagram.svg" alt="FoxSwarm 3-stage pipeline: Raw Prompt into Stage 1 Reframe and Sharpen, Stage 2 Parallel Specialists (2 to 50+) with 8-10 group synthesis, and Stage 3 0-Token Preflight and Independent Jury with Surgical Patch loop and Git checkpoint delivery" width="100%" />
@@ -60,11 +60,11 @@ Before spawning a single worker, Stage 1 applies the `/reframe` and `/sharpen` w
 
 ### Stage 2: Parallel Specialists
 
-FoxSwarm sizes the swarm automatically: 2 to 3 specialists for targeted fixes, 4 to 8 for feature builds, or 20 to 50+ parallel specialists for large multi-module efforts. Every specialist receives a concise plain-text contractor memo with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints. Large waves fold through hierarchical 8-10 group synthesis into a Lead Integrator to prevent context truncation, while follow-up messages sent mid-run steer synthesis and revision rounds live.
+FoxSwarm sizes the team automatically: **Focused Mode** (`execution_mode="focused"`, or `execution_mode="auto"` with 1 preplanned track) dispatches 1 specialist directly on disk, writes lossless `tracks/track_1.md` and `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, and enters Stage 3 Jury verification directly; larger scopes scale to 2 to 3 specialists for targeted fixes, 4 to 8 for feature builds, or 20 to 50+ parallel specialists with hierarchical 8-10 group synthesis into a Lead Integrator. Every specialist receives a concise plain-text contractor memo with explicit ownership boundaries and `DON'T / INSTEAD / BECAUSE` constraints, while mid-run follow-up messages steer synthesis and revision rounds live.
 
 ### Stage 3: 0-Token Preflight & Independent Jury
 
-Before any judge spends tokens, deterministic local probes validate syntax, JSON structure, secret hygiene, typography/dash rules, visual proof artifacts, optional headless Playwright browser health, and optional FFmpeg `-14 LUFS` media loudness. An independent Jury then grades **Engineering**, **Design**, and **Polish**; blocking findings trigger targeted patch rounds and re-probes. Non-destructive Git tree checkpoints (and local backups outside Git repositories) guarantee clean rollback on regressions.
+Before any judge spends tokens, deterministic local probes validate syntax, JSON structure, secret hygiene, typography/dash rules, visual proof artifacts, optional headless Playwright browser health, and optional FFmpeg `-14 LUFS` media loudness. Visual runs emit `final_render_ready` so you can preview rendered videos or screenshots live and send scoped feedback notes (with attachments and video timecodes) directly into Jury and Improver rounds. An independent Jury (at least 2 judges, including in Focused Mode) grades **Engineering**, **Design**, and **Polish**; blocking findings trigger targeted patch rounds and re-probes. Non-destructive Git tree checkpoints (and local backups outside Git repositories) guarantee clean rollback on regressions.
 
 For the complete stage contracts, synthesis thresholds, and retry semantics, see [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md).
 
@@ -75,11 +75,11 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 | Dimension | Single-Pass Prompt | FoxSwarm (`/foxswarm`) |
 | --- | --- | --- |
 | **Prompt framing** | Executes the raw prompt verbatim with implicit assumptions | **Stage 1 Reframe & Sharpen** locks domain terms, scope, and acceptance criteria |
-| **Execution model** | Single linear context window that degrades on broad tasks | **2 to 50+ parallel specialists** working in disjoint `owned_scope` modules |
+| **Execution model** | Single linear context window that degrades on broad tasks | **Focused Mode (1 specialist + 2 judges)** up to **50+ parallel specialists** in disjoint `owned_scope` modules |
 | **Cross-file contracts** | Ad-hoc edits prone to drift and merge conflicts | Explicit `shared_contracts` with plain-text `DON'T / INSTEAD / BECAUSE` briefs |
 | **Large-scale integration** | Truncates or drops details when synthesizing many outputs | **Hierarchical 8-10 group synthesis** feeding a Lead Integrator |
 | **Automated verification** | Manual inspection or skipped checks | **0-token local preflight probes** (syntax, JSON, secrets, hygiene, optional Playwright & FFmpeg) |
-| **Quality scoring** | Self-assessed inside the same generation context | **Independent Jury** scoring **Engineering**, **Design**, and **Polish** with surgical self-correction |
+| **Quality scoring** | Self-assessed inside the same generation context | **Independent Jury** (`>= 2` judges) with live visual Final Render review, scoped feedback chat, and surgical self-correction |
 | **Rollback safety** | Direct workspace writes without run-level checkpoints | **Non-destructive Git tree checkpoints** (or local backups outside Git) |
 | **Run observability** | Opaque chat stream until completion | **Live four-tab Side Panel & full-screen MCP App** with transcript drill-down |
 
@@ -91,12 +91,12 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 
 ## Live Monitor
 
-FoxSwarm ships a read-only visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same read-only run engine (`shared/`) with live SSE push (`GET /api/stream` in HTTP mode) and ETag-based change detection.
+FoxSwarm ships a visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same snapshot engine (`shared/`) with live SSE push (`GET /api/stream` in HTTP mode), HTTP `206` Range video streaming, CSRF-protected live Jury feedback notes, and ETag-based change detection.
 
-- **Overview**: Single-surface Dynamic Island status pill with amber **Needs you** priority alerts, enlarged pixel mascots, active specialist telemetry, calm **Recovered by Integrator** task tracking, and 1-click links into active agent transcripts.
+- **Overview**: Single-surface Dynamic Island status pill ranking **Needs you** (#1) > native macOS Option C **Final render ready** alert (#2, crisp `"Render ready"` compact state, expanded `"Final render ready"` + `"Open Jury"` link, per-revision acknowledgment) > active running agent (#3), enlarged pixel mascots with strict solo-turn mascot fidelity (solo Orchestrator steps stay on the Director mascot rather than guessing specialist roles from keywords), calm **Recovered by Integrator** task tracking, and 1-click links into active agent transcripts.
 - **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) with **Needs you** agents pinned first and wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
 - **Graph (`Steps` & `Network`)**: Switch between a 4-lane pipeline flow with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
-- **Jury**: Current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
+- **Jury**: Visual-only **Final Render** viewer (HTTP `206` Range video player + image lightbox, strictly hidden on pure-code runs), scoped live **Jury feedback chat** with image attachments and video timecode pins (open only while a visual run is actively in Jury or Improver stages), current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
 
 <p align="center">
   <img src="marketing/github/four-tabs-overview.png" alt="FoxSwarm four-tab monitor showing Overview, Members, Graph, and Jury views" width="100%" />
@@ -162,7 +162,7 @@ Or specify an explicit specialist count for larger tasks:
 /foxswarm Use 16 parallel agents to refactor the API layer, frontend store, and test suite
 ```
 
-Open **FoxSwarm** from the link emitted at launch, the right side panel (`+` Aux Pane), or the global sidebar entrypoint to watch every specialist live.
+Once `/foxswarm` is active in a conversation, follow-up code, UI, design, visual, or media edits automatically apply the Systematic Jury Rule (scaling down to Focused 1-Specialist + 2-Judge Jury mode for tiny single-component tweaks, while keeping pure verbal Q&A and Git/PR tasks on the solo Orchestrator). Open **FoxSwarm** from the link emitted at launch, the right side panel (`+` Aux Pane), or the global sidebar entrypoint to watch every specialist live.
 
 ### Optional Ecosystem Accelerators
 

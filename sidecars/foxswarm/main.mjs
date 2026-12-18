@@ -7,23 +7,27 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  addJuryNote,
   closeSummariesDb,
+  deleteJuryNote,
   ensureSqliteReady,
   getAgentChat,
   getConversationTitle,
   getRunSnapshot,
   getUiPrefs,
   listRuns,
+  readArtifactByteRange,
   readSafeArtifact,
   resolveRootConversationId,
   resolveRunsDirs as resolveCoreRunsDirs,
   resolveRunsForConversation,
+  resolveSafeArtifactFile,
   setUiPrefs,
 } from '../../shared/backend_core.mjs';
 
@@ -97,7 +101,64 @@ function buildStaticAssets(injectPreload) {
   return map;
 }
 
-function handleApiRoute(pathname, params, defaultConvId = '') {
+const SIDECAR_RANGE_SLICE_BYTES = 4 * 1024 * 1024;
+const MAX_JURY_NOTE_BODY_BYTES = 72 * 1024 * 1024;
+const MAX_JURY_DELETE_BODY_BYTES = 64 * 1024;
+
+function parseByteRangeHeader(rangeHeader, totalSize) {
+  if (typeof rangeHeader !== 'string' || !Number.isFinite(totalSize) || totalSize <= 0) {
+    return { ok: false };
+  }
+  const m = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return { ok: false };
+  const rawStart = m[1];
+  const rawEnd = m[2];
+  if (!rawStart && !rawEnd) return { ok: false };
+
+  let start;
+  let end;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isInteger(suffix) || suffix <= 0) return { ok: false };
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    if (!Number.isInteger(start) || start < 0 || start >= totalSize) return { ok: false };
+    if (!rawEnd) {
+      end = totalSize - 1;
+    } else {
+      end = Number(rawEnd);
+      if (!Number.isInteger(end) || end < start) return { ok: false };
+      end = Math.min(end, totalSize - 1);
+    }
+  }
+  return { ok: true, start, end };
+}
+
+function handleJuryNoteApi(action, payload, activeSseStreams = null) {
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const result =
+    action === 'delete'
+      ? deleteJuryNote(String(data.runId || ''), String(data.noteId || data.id || ''))
+      : addJuryNote(String(data.runId || ''), {
+          text: data.text,
+          timecode: data.timecode,
+          attachments: data.attachments,
+        });
+  if (result.ok && activeSseStreams) {
+    broadcastSseUpdate(activeSseStreams, 'jury_notes.jsonl');
+  }
+  const status = Number(result.status) || (result.ok ? 200 : 400);
+  const { status: _omit, ...bodyObj } = result;
+  return {
+    status,
+    contentType: 'application/json; charset=utf-8',
+    body: JSON.stringify(bodyObj),
+  };
+}
+
+function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null) {
   if (pathname === '/api/health') {
     return {
       status: 200,
@@ -204,6 +265,81 @@ function handleApiRoute(pathname, params, defaultConvId = '') {
     };
   }
   if (pathname === '/api/artifact') {
+    const meta = resolveSafeArtifactFile(params.runId || '', params.artifactId || '');
+    if (!meta) {
+      return {
+        status: 404,
+        contentType: 'application/json; charset=utf-8',
+        body: '{"error":"artifact_not_found"}',
+        headers: { 'X-Content-Type-Options': 'nosniff' },
+      };
+    }
+    const baseArtHeaders = {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Accept-Ranges': 'bytes',
+    };
+    const rangeHeader =
+      (reqHeaders && (reqHeaders.range || reqHeaders.Range)) ||
+      (typeof params.range === 'string' ? params.range : '');
+    if (rangeHeader) {
+      const parsed = parseByteRangeHeader(String(rangeHeader), meta.size);
+      if (!parsed.ok) {
+        return {
+          status: 416,
+          contentType: 'application/json; charset=utf-8',
+          body: '{"error":"range_not_satisfiable"}',
+          headers: {
+            ...baseArtHeaders,
+            'Content-Range': `bytes */${meta.size}`,
+          },
+        };
+      }
+      const end = Math.min(parsed.end, parsed.start + SIDECAR_RANGE_SLICE_BYTES - 1);
+      const sliceBuf = readArtifactByteRange(meta.realPath, parsed.start, end);
+      if (!sliceBuf) {
+        return {
+          status: 404,
+          contentType: 'application/json; charset=utf-8',
+          body: '{"error":"artifact_not_found"}',
+          headers: { 'X-Content-Type-Options': 'nosniff' },
+        };
+      }
+      const actualEnd = parsed.start + sliceBuf.length - 1;
+      return {
+        status: 206,
+        contentType: meta.mime,
+        body: sliceBuf,
+        headers: {
+          ...baseArtHeaders,
+          'Content-Range': `bytes ${parsed.start}-${actualEnd}/${meta.size}`,
+          'Content-Length': String(sliceBuf.length),
+        },
+      };
+    }
+    if (meta.isVideo && meta.size > SIDECAR_RANGE_SLICE_BYTES) {
+      const end = Math.min(meta.size - 1, SIDECAR_RANGE_SLICE_BYTES - 1);
+      const sliceBuf = readArtifactByteRange(meta.realPath, 0, end);
+      if (!sliceBuf) {
+        return {
+          status: 404,
+          contentType: 'application/json; charset=utf-8',
+          body: '{"error":"artifact_not_found"}',
+          headers: { 'X-Content-Type-Options': 'nosniff' },
+        };
+      }
+      return {
+        status: 206,
+        contentType: meta.mime,
+        body: sliceBuf,
+        headers: {
+          ...baseArtHeaders,
+          'Content-Range': `bytes 0-${sliceBuf.length - 1}/${meta.size}`,
+          'Content-Length': String(sliceBuf.length),
+        },
+      };
+    }
     const art = readSafeArtifact(params.runId || '', params.artifactId || '', { includeDataUri: false });
     if (!art) {
       return {
@@ -217,11 +353,7 @@ function handleApiRoute(pathname, params, defaultConvId = '') {
       status: 200,
       contentType: art.mime,
       body: art.buffer,
-      headers: {
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'none'; sandbox",
-      },
+      headers: baseArtHeaders,
     };
   }
   return null;
@@ -304,6 +436,151 @@ function resolveSseWatchDirs(params = {}) {
   return Array.from(targets).slice(0, MAX_SSE_WATCHERS);
 }
 
+function broadcastSseUpdate(activeStreams, reason = 'change') {
+  if (!activeStreams) return;
+  for (const client of Array.from(activeStreams)) {
+    try {
+      client.notify?.(reason);
+    } catch {}
+  }
+}
+
+function handleArtifactStream(req, res, params, method) {
+  const sec = {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Accept-Ranges': 'bytes',
+  };
+  const meta = resolveSafeArtifactFile(params.runId || '', params.artifactId || '');
+  if (!meta) {
+    res.writeHead(404, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    });
+    res.end(method === 'HEAD' ? undefined : '{"error":"artifact_not_found"}');
+    return;
+  }
+
+  const totalSize = meta.size;
+  const rangeHeader = req.headers?.range;
+  let status = 200;
+  let start = 0;
+  let end = Math.max(0, totalSize - 1);
+  const headers = {
+    ...sec,
+    'Content-Type': meta.mime,
+  };
+
+  if (rangeHeader !== undefined) {
+    const parsed = parseByteRangeHeader(String(rangeHeader), totalSize);
+    if (!parsed.ok) {
+      res.writeHead(416, {
+        ...sec,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Range': `bytes */${totalSize}`,
+      });
+      res.end(method === 'HEAD' ? undefined : '{"error":"range_not_satisfiable"}');
+      return;
+    }
+    status = 206;
+    start = parsed.start;
+    end = parsed.end;
+    headers['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+    headers['Content-Length'] = end - start + 1;
+  } else {
+    headers['Content-Length'] = totalSize;
+  }
+
+  res.writeHead(status, headers);
+  if (method === 'HEAD' || totalSize === 0) {
+    res.end();
+    return;
+  }
+
+  if (meta.isVideo) {
+    try {
+      req.setTimeout?.(0);
+      res.setTimeout?.(0);
+    } catch {}
+  }
+
+  const stream = createReadStream(meta.realPath, { start, end });
+  const closeStream = () => {
+    try {
+      stream.destroy();
+    } catch {}
+  };
+  req.once('close', closeStream);
+  res.once('close', closeStream);
+  stream.on('error', () => {
+    closeStream();
+    try {
+      if (!res.headersSent) {
+        res.writeHead(500, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+        });
+      }
+      if (!res.writableEnded && !res.destroyed) res.end();
+    } catch {}
+  });
+  stream.pipe(res);
+}
+
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finishErr = (status, error) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise({ status, error });
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        try { req.pause(); } catch {}
+        finishErr(413, 'payload_too_large');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (total === 0) {
+        resolvePromise({});
+        return;
+      }
+      try {
+        const text = Buffer.concat(chunks, total).toString('utf8').trim();
+        if (!text) {
+          resolvePromise({});
+          return;
+        }
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          rejectPromise({ status: 400, error: 'invalid_json' });
+          return;
+        }
+        resolvePromise(parsed);
+      } catch {
+        rejectPromise({ status: 400, error: 'invalid_json' });
+      }
+    });
+    req.on('error', () => finishErr(400, 'request_aborted'));
+    req.on('aborted', () => finishErr(400, 'request_aborted'));
+  });
+}
+
 function handleSseStream(req, res, params, method, activeStreams) {
   const sec = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin' };
   const hdr = { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...sec };
@@ -319,10 +596,11 @@ function handleSseStream(req, res, params, method, activeStreams) {
 
   let closed = false, debounce = null, ping = null, pending = 'change';
   const watchers = [];
+  let clientHandle = null;
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    activeStreams.delete(cleanup);
+    if (clientHandle) activeStreams.delete(clientHandle);
     if (debounce) { clearTimeout(debounce); debounce = null; }
     if (ping) { clearInterval(ping); ping = null; }
     for (const w of watchers.splice(0)) { try { w.close(); } catch {} }
@@ -332,8 +610,13 @@ function handleSseStream(req, res, params, method, activeStreams) {
     if (closed || res.destroyed || res.writableEnded) return false;
     try { res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); return true; } catch { cleanup(); return false; }
   };
+  const notify = (reason = 'change') => {
+    if (closed) return;
+    send('update', { ts: Date.now(), reason });
+  };
+  clientHandle = { cleanup, notify };
 
-  activeStreams.add(cleanup);
+  activeStreams.add(clientHandle);
   req.once('close', cleanup);
   req.once('aborted', cleanup);
   res.once('close', cleanup);
@@ -379,9 +662,9 @@ async function runStandalone(port) {
     }
 
     const method = req.method || 'GET';
-    if (method !== 'GET' && method !== 'HEAD') {
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'POST' && method !== 'DELETE') {
       res.writeHead(405, {
-        Allow: 'GET, HEAD',
+        Allow: 'GET, HEAD, POST, DELETE',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
@@ -418,6 +701,41 @@ async function runStandalone(port) {
       return;
     }
 
+    const isJuryNoteEndpoint = url.pathname === '/api/jury-note';
+    const isJuryDeleteEndpoint = url.pathname === '/api/jury-note/delete';
+    if (isJuryNoteEndpoint) {
+      if (method !== 'POST' && method !== 'DELETE') {
+        res.writeHead(405, {
+          Allow: 'POST, DELETE',
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(method === 'HEAD' ? undefined : '{"error":"method_not_allowed"}');
+        return;
+      }
+    } else if (isJuryDeleteEndpoint) {
+      if (method !== 'POST') {
+        res.writeHead(405, {
+          Allow: 'POST',
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(method === 'HEAD' ? undefined : '{"error":"method_not_allowed"}');
+        return;
+      }
+    } else if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, {
+        Allow: 'GET, HEAD',
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end('{"error":"method_not_allowed"}');
+      return;
+    }
+
     if (staticMap.has(url.pathname)) {
       const asset = staticMap.get(url.pathname);
       const ifNoneMatch = req.headers?.['if-none-match'];
@@ -445,8 +763,15 @@ async function runStandalone(port) {
     }
 
     if (url.pathname.startsWith('/api/')) {
+      const isMutation = method === 'POST' || method === 'DELETE';
       const fetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
-      if (fetchSite === 'cross-site' || !isAllowedLocalOriginHeader(req.headers?.origin, boundPort)) {
+      const badFetchSite = fetchSite === 'cross-site' || (isMutation && fetchSite === 'same-site');
+      const badOrigin = !isAllowedLocalOriginHeader(req.headers?.origin, boundPort);
+      const badReferer =
+        isMutation &&
+        req.headers?.referer !== undefined &&
+        !isAllowedLocalOriginHeader(req.headers.referer, boundPort);
+      if (badFetchSite || badOrigin || badReferer) {
         res.writeHead(403, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -463,8 +788,69 @@ async function runStandalone(port) {
         handleSseStream(req, res, params, method, activeSseStreams);
         return;
       }
+      if (url.pathname === '/api/artifact') {
+        handleArtifactStream(req, res, params, method);
+        return;
+      }
+      if (isJuryNoteEndpoint || isJuryDeleteEndpoint) {
+        const ct = String(req.headers?.['content-type'] || '').trim().toLowerCase();
+        const hasBodyHint =
+          Number(req.headers?.['content-length'] || 0) > 0 ||
+          Boolean(req.headers?.['transfer-encoding']);
+        if (method === 'POST' ? !ct.startsWith('application/json') : hasBodyHint && !ct.startsWith('application/json')) {
+          res.writeHead(415, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+          });
+          res.end('{"error":"unsupported_media_type"}');
+          return;
+        }
+        const action = isJuryDeleteEndpoint || method === 'DELETE' ? 'delete' : 'create';
+        const maxBody = action === 'create' ? MAX_JURY_NOTE_BODY_BYTES : MAX_JURY_DELETE_BODY_BYTES;
+        if (action === 'create') {
+          try {
+            req.setTimeout?.(60000);
+          } catch {}
+        }
+        readJsonBody(req, maxBody)
+          .then((body) => {
+            const mergedPayload = { ...params, ...(body || {}) };
+            const out = handleJuryNoteApi(action, mergedPayload, activeSseStreams);
+            const payload = Buffer.from(String(out.body ?? ''), 'utf8');
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(out.status || 200, {
+              'Content-Type': out.contentType,
+              'Content-Length': payload.length,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Referrer-Policy': 'no-referrer',
+              'Cross-Origin-Resource-Policy': 'same-origin',
+              ...(out.headers || {}),
+            });
+            res.end(payload);
+          })
+          .catch((err) => {
+            if (res.writableEnded || res.destroyed) return;
+            const status = Number(err?.status) || 400;
+            const code = typeof err?.error === 'string' ? err.error : 'bad_request';
+            const payload = Buffer.from(JSON.stringify({ ok: false, error: code }), 'utf8');
+            res.writeHead(status, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Length': payload.length,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Referrer-Policy': 'no-referrer',
+              'Cross-Origin-Resource-Policy': 'same-origin',
+            });
+            res.end(payload);
+          });
+        return;
+      }
       try {
-        const out = handleApiRoute(url.pathname, params);
+        const out = handleApiRoute(url.pathname, params, '', req.headers);
         if (out) {
           const payload = Buffer.isBuffer(out.body) ? out.body : Buffer.from(String(out.body ?? ''), 'utf8');
           res.writeHead(out.status || 200, {
@@ -504,7 +890,7 @@ async function runStandalone(port) {
   server.keepAliveTimeout = 5000;
 
   const shutdown = () => {
-    for (const fn of Array.from(activeSseStreams)) { try { fn(); } catch {} }
+    for (const client of Array.from(activeSseStreams)) { try { client.cleanup?.(); } catch {} }
     closeSummariesDb();
     try {
       server.close(() => process.exit(0));
@@ -553,9 +939,9 @@ async function runAntigravitySidecar() {
   for (const route of ['/api/health', '/api/prefs', '/api/runs', '/api/run', '/api/chat', '/api/artifact']) {
     app.api(
       route,
-      (data) => {
+      (data, req) => {
         try {
-          const out = handleApiRoute(route, data || {}, app.config?.conversationId || '');
+          const out = handleApiRoute(route, data || {}, app.config?.conversationId || '', req?.headers || null);
           if (!out) {
             return new Response('{"error":"not_found"}', {
               contentType: 'application/json; charset=utf-8',
@@ -587,6 +973,40 @@ async function runAntigravitySidecar() {
         }
       },
       'GET'
+    );
+  }
+
+  for (const [route, httpMethod, action] of [
+    ['/api/jury-note', 'POST', 'create'],
+    ['/api/jury-note', 'DELETE', 'delete'],
+    ['/api/jury-note/delete', 'POST', 'delete'],
+  ]) {
+    app.api(
+      route,
+      (data) => {
+        try {
+          const out = handleJuryNoteApi(action, data || {});
+          return new Response(out.body, {
+            contentType: out.contentType,
+            status: out.status || 200,
+            headers: {
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              ...(out.headers || {}),
+            },
+          });
+        } catch {
+          return new Response('{"error":"internal_error"}', {
+            contentType: 'application/json; charset=utf-8',
+            status: 500,
+            headers: {
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            },
+          });
+        }
+      },
+      httpMethod
     );
   }
 

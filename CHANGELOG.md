@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Focused 1-Specialist + 2-Judge Jury Mode (`execution_mode="focused"`) & Systematic Jury Rule**: Added `resolve_execution_mode()` support for `execution_mode="focused"` (and automatic resolution when `execution_mode="auto"` receives 1 preplanned track), Focused Fast-Start (`>= 1` sharpened track with explicit `owned_scope`, `deliverable_contract`, and `verification_checks`), Stage 2 Group Synthesis + Lead Integrator bypass (persisting lossless `tracks/track_1.md` and `champion_r1.md` directly into Stage 3 preflight probes, `final_render_ready`, `>= 2` independent judges, and the Surgical Improver loop), and codified the Systematic Jury Rule in `skills/foxswarm/SKILL.md` (reserving solo Orchestrator strictly for verbal Q&A, explanations, and Git/PR ops).
+- **Visual-Only Final Render Viewer & HTTP 206 Range Streaming**: Added `final_render_ready` event emission and `final_render` snapshot state (`ready`, `kind`, `revision`, `primary`, capped `<= 3` `items`) rendered exclusively for visual deliverables in the Jury tab (`#juryFinalRender`, `#juryFinalVideo`, `#juryFinalImg`, `#renderLightbox`) while staying hidden on pure-code runs and solo turns; added RFC HTTP `206 Partial Content` Range streaming (`Accept-Ranges: bytes`, `Content-Range`, `416`) to Sidecar `/api/artifact` with path traversal, NTFS ADS, and SVG sandbox hardening, plus `stream_only` MCP artifact metadata.
+- **Scoped Live Jury Feedback Chat (Attachments & Video Timecodes)**: Added a visual-only Jury feedback composer (`#juryChatBox`, `#juryNotesList`, `#juryAttachBtn`, `#juryPinTimeBtn`) gated by `jury_chat_open` (open strictly during active visual Jury and Improver stages; closed pre-Jury, on pure-code runs, and once finished, cancelled, or failed), persisted to `<run_dir>/jury_notes.jsonl` and `<run_dir>/jury_attachments/` over CSRF-protected Sidecar `POST`/`DELETE /api/jury-note`, MCP tools (`foxswarm_send_jury_note`, `foxswarm_delete_jury_note`), `ArenaBridge` (`sendJuryNote`, `deleteJuryNote`), and Python orchestrator pickup (`load_jury_notes()`, `mark_jury_notes_status()`, `format_jury_notes_block()`).
+- **Native macOS Option C Dynamic Island Render-Ready Alert**: Added Priority #2 `Final render ready` state (`.is-render-ready`) in `buildFocusIslandPayload` ranked strictly below `Needs you` (#1) and above normal running agents (#3), with crisp `"Render ready"` compact copy (zero nested pill), expanded `"Final render ready"` + `"Jury stage"` footer + inline `"Open Jury"` link, and per-revision acknowledgment (`seenFinalRenderRev`) that re-triggers on newer Improver render revisions.
+
+### Fixed
+
+- **Solo-Turn Mascot Fidelity**: Fixed `update_steps` task mascot resolution in `shared/backend_core.mjs` so solo conversation turns (0 sub-agents, including solo follow-ups overlaid onto finished tournaments) and unmatched Orchestrator tasks stay pinned to `directeur` / `Orchestrator` regardless of specialist keywords, while preserving exact specialist mascots for spawned sub-agents and tournament tracks/judges.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

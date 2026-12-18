@@ -10,8 +10,9 @@
  * - ~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -23,6 +24,7 @@ import {
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -347,9 +349,12 @@ export function getConversationTitle(convId) {
 const RUN_ID_RE = /^[A-Za-z0-9_.-]{3,160}$/;
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif']);
-// Untrusted run artifacts strictly allow safe raster formats only (never active .svg)
-const SAFE_ARTIFACT_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+// Untrusted run artifacts strictly allow safe raster & video formats only (never active .svg)
+export const SAFE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+export const SAFE_VIDEO_EXTS = new Set(['.mp4', '.webm']);
+export const SAFE_ARTIFACT_EXTS = new Set([...SAFE_IMAGE_EXTS, ...SAFE_VIDEO_EXTS]);
 const MAX_SAFE_ARTIFACT_BYTES = 8 * 1024 * 1024;
+const MAX_SAFE_VIDEO_BYTES = 512 * 1024 * 1024;
 
 const MIME_BY_EXT = {
   '.png': 'image/png',
@@ -357,7 +362,39 @@ const MIME_BY_EXT = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
 };
+
+export const MAX_JURY_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_JURY_ATTACHMENTS_PER_NOTE = 5;
+const MAX_JURY_NOTE_TEXT_LEN = 4000;
+export const VALID_JURY_NOTE_STATUSES = Object.freeze(
+  new Set(['queued', 'seen_by_jury', 'applying', 'resolved'])
+);
+// Safe extension allowlist for Jury attachments (images, pdf, text, audio, video; NEVER .svg/.html/.js/executables)
+export const JURY_ATTACHMENT_EXT_MIME = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+});
 
 const _liveEventsCache = new LruCache(64);
 const _arenaStateCache = new LruCache(64);
@@ -2483,7 +2520,7 @@ export function inferMascotKey(role, stageId = '') {
   if (r.includes('sélecteur') || r.includes('selecteur') || r.includes('selector') || r.includes('a/b') || r.includes('visuel') || r.includes('visual') || r.includes('browser')) {
     return 'visuel_ab';
   }
-  if (r.includes('fusion') || r.includes('finale') || r.includes('champion') || r.includes('demi-finaliste') || r.includes('semifinal') || r.includes('synth')) {
+  if (r.includes('fusion') || r.includes('finale') || r.includes('champion') || r.includes('demi-finaliste') || r.includes('semifinal') || r.includes('synth') || r.includes('integrat') || st.includes('fusion') || st.includes('synth')) {
     return 'fusionneur';
   }
   if (r.includes('architect') || r.includes('code') || r.includes('backend') || r.includes('sqlite') || r.includes('engine') || r.includes('pipeline') || r.includes('debug') || r.includes('test') || r.includes('engineer')) {
@@ -4194,31 +4231,9 @@ export function buildLiveConversationSnapshot(convId) {
     queuedRequests,
   });
 
-  const inferTaskRoleAndMascot = (titleText, existingRole) => {
-    const low = String(titleText || '').toLowerCase();
-    const hasSpecificRole = existingRole && existingRole !== 'Orchestrator' && existingRole !== "Chef d'orchestre";
-    if (hasSpecificRole) {
-      return { role: existingRole, key: inferMascotKey(existingRole) };
-    }
-    if (/piste|track|champion|fusion|exécut|execut|tournoi|synth|merge/.test(low)) {
-      return { role: 'Lead Synthesizer', key: 'fusionneur' };
-    }
-    if (/avocat|diable|devil|advocate|faille|sécurité|securit/.test(low)) {
-      return { role: "Devil's Advocate", key: 'avocat_diable' };
-    }
-    if (/jury|juge|judge|vérif|verif|symétri|symetri|test|audit|bilan|contrôl|control|valid|playwright/.test(low)) {
-      return { role: 'Technical & Proof Judge', key: 'juge_tech' };
-    }
-    if (/visuel|visual|design|mascot|graphe|graph|onglet|tab|interface|thème|theme|ui\b|css|capture|screenshot/.test(low)) {
-      return { role: 'UI Designer', key: 'designer' };
-    }
-    if (/code|api|backend|script|bug|fix|corrig|compil|build|réinitialis|reinitialis/.test(low)) {
-      return { role: 'Code Engineer', key: 'codeur' };
-    }
-    if (/cherch|search|référen|referen|mobbin|doc|ancrage|ground|explor|inspect/.test(low)) {
-      return { role: 'Grounding & Research', key: 'ancrage' };
-    }
-    return { role: 'Orchestrator', key: 'directeur' };
+  const isOrchestratorRoleName = (r) => {
+    const low = String(r || '').trim().toLowerCase();
+    return !low || low === 'orchestrator' || low === "chef d'orchestre";
   };
 
   let tasks = [];
@@ -4228,27 +4243,45 @@ export function buildLiveConversationSnapshot(convId) {
       const tSummary = stripLongDashes(String(item?.summary || item?.detail || '').trim());
       const rawSt = normalizeTaskStatus(item?.status);
       const tStatus = isCancelled && rawSt === 'in_progress' ? 'pending' : rawSt;
-      let assignedRole = stripLongDashes(String(item?.agent_role || '').trim());
-      if (!assignedRole) {
-        if (tStatus === 'in_progress' && activeSubForGoal) {
-          assignedRole = activeSubForGoal.role;
-        } else {
-          const titleLow = tTitle.toLowerCase();
-          const matchedSub = recentSubs.find((s) => {
-            const words = String(s.role || '').toLowerCase().split(/\s+/).filter((w) => w.length >= 4);
-            return words.some((w) => titleLow.includes(w));
-          });
-          assignedRole = matchedSub ? matchedSub.role : 'Orchestrator';
+      let assignedRole = 'Orchestrator';
+      let matchedSub = null;
+      if (recentSubs.length > 0) {
+        const explicitRole = stripLongDashes(String(item?.agent_role || '').trim());
+        if (explicitRole && !isOrchestratorRoleName(explicitRole)) {
+          assignedRole = explicitRole;
+          const explicitLow = explicitRole.toLowerCase();
+          matchedSub =
+            recentSubs.find((s) => String(s.role || '').trim().toLowerCase() === explicitLow) || null;
+        } else if (!explicitRole) {
+          if (tStatus === 'in_progress' && activeSubForGoal) {
+            assignedRole = activeSubForGoal.role;
+            matchedSub = activeSubForGoal;
+          } else {
+            const titleLow = tTitle.toLowerCase();
+            matchedSub =
+              recentSubs.find((s) => {
+                const words = String(s.role || '')
+                  .toLowerCase()
+                  .split(/\s+/)
+                  .filter((w) => w.length >= 4);
+                return words.some((w) => titleLow.includes(w));
+              }) || null;
+            assignedRole = matchedSub ? matchedSub.role : 'Orchestrator';
+          }
         }
       }
-      const inferred = inferTaskRoleAndMascot(tTitle, assignedRole);
-      const mKey = sanitizeMascotKey(item?.mascot_key, inferred.key);
+      const isSoloOrOrch = recentSubs.length === 0 || isOrchestratorRoleName(assignedRole);
+      const finalRole = isSoloOrOrch ? 'Orchestrator' : assignedRole;
+      const defaultMascot = isSoloOrOrch
+        ? 'directeur'
+        : inferMascotKey(finalRole, matchedSub?.stage_id || '');
+      const mKey = sanitizeMascotKey(item?.mascot_key, defaultMascot);
       return {
         id: `step_${idx}`,
         title: tTitle,
         summary: tSummary,
         status: tStatus,
-        agent_role: assignedRole === 'Orchestrator' || assignedRole === "Chef d'orchestre" ? inferred.role : assignedRole,
+        agent_role: finalRole,
         mascot_key: mKey,
       };
     });
@@ -4350,6 +4383,9 @@ export function buildLiveConversationSnapshot(convId) {
     preflight: null,
     ab_decision: null,
     artifacts: [],
+    final_render: null,
+    jury_notes: [],
+    jury_chat_open: false,
     skills_used: [],
     mcp_servers_used: [],
     best_min_score: null,
@@ -5087,8 +5123,19 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
         const real = realpathSync(cand);
         const realExt = extname(real).toLowerCase();
         if (!SAFE_ARTIFACT_EXTS.has(realExt)) continue;
-        if (!statSync(real).isFile()) continue;
-        return { path: cand, real };
+        const st = statSync(real);
+        if (!st.isFile()) continue;
+        const sizeCap = SAFE_VIDEO_EXTS.has(realExt) ? MAX_SAFE_VIDEO_BYTES : MAX_SAFE_ARTIFACT_BYTES;
+        if (st.size > sizeCap) continue;
+        return {
+          path: cand,
+          real,
+          ext: realExt,
+          kind: SAFE_VIDEO_EXTS.has(realExt) ? 'video' : 'image',
+          mime: MIME_BY_EXT[realExt],
+          size: st.size,
+          mtimeMs: Math.round(st.mtimeMs),
+        };
       } catch {
         continue;
       }
@@ -5098,7 +5145,7 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
 
   const pushArt = (p, label, source) => {
     const resolved = resolveContainedArtifact(p);
-    if (!resolved) return;
+    if (!resolved || !resolved.mime) return;
     const dedupKey = normalizePathForCompare(resolved.real);
     if (seenRealPaths.has(dedupKey)) return;
     seenRealPaths.add(dedupKey);
@@ -5106,27 +5153,92 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
       id: `art_${candidates.length}`,
       label: stripLongDashes(label || basename(resolved.path)),
       filename: basename(resolved.path),
+      ext: resolved.ext,
+      kind: resolved.kind,
+      mime: resolved.mime,
+      size: resolved.size,
+      mtime_ms: resolved.mtimeMs,
       source,
       path: resolved.path,
     });
   };
 
+  const pushItemEntry = (entry, source) => {
+    if (typeof entry === 'string') {
+      pushArt(entry, basename(entry), source);
+      return;
+    }
+    if (entry && typeof entry === 'object') {
+      const p = entry.path || entry.artifact_path || entry.file || entry.primary_path || '';
+      if (typeof p === 'string' && p.trim()) {
+        pushArt(p, entry.label || entry.name || basename(p), source);
+      }
+    }
+  };
+
+  // 1. Prioritize explicit final_render_ready events (newest first)
+  const evList = Array.isArray(events) ? events : [];
+  for (let i = evList.length - 1; i >= 0; i--) {
+    const ev = evList[i];
+    if (ev?.type !== 'final_render_ready' || !ev.data) continue;
+    const d = ev.data;
+    if (d.primary) pushItemEntry(d.primary, 'Final Render');
+    if (typeof d.primary_path === 'string') pushArt(d.primary_path, basename(d.primary_path), 'Final Render');
+    if (typeof d.path === 'string') pushArt(d.path, d.label || basename(d.path), 'Final Render');
+    if (typeof d.file === 'string') pushArt(d.file, d.label || basename(d.file), 'Final Render');
+    for (const entry of d.items || []) pushItemEntry(entry, 'Final Render');
+    for (const entry of d.artifacts || []) pushItemEntry(entry, 'Final Render');
+    for (const entry of d.rendered_artifacts || []) pushItemEntry(entry, 'Final Render');
+  }
+
+  // 2. Final champion & explicit video/render deliverables from state
+  for (const entry of state?.final_render_artifacts || []) {
+    pushItemEntry(entry, 'Final Render');
+  }
+  for (const entry of state?.final_summary?.rendered_artifacts || []) {
+    pushItemEntry(entry, 'Final Champion');
+  }
+  if (typeof state?.best_champion?.final_video === 'string') {
+    pushArt(state.best_champion.final_video, basename(state.best_champion.final_video), 'Final Champion');
+  }
+  if (typeof state?.best_champion?.video_path === 'string') {
+    pushArt(state.best_champion.video_path, basename(state.best_champion.video_path), 'Final Champion');
+  }
   for (const p of state?.best_champion?.rendered_artifacts || []) {
-    pushArt(p, basename(String(p || '')), 'Final Champion');
+    pushItemEntry(p, 'Final Champion');
+  }
+  if (typeof state?.champion_v1?.video_path === 'string') {
+    pushArt(state.champion_v1.video_path, basename(state.champion_v1.video_path), 'Champion v1');
   }
   for (const p of state?.champion_v1?.rendered_artifacts || []) {
-    pushArt(p, basename(String(p || '')), 'Champion v1');
+    pushItemEntry(p, 'Champion v1');
   }
+
+  // 3. Round-judged renders & preflight verified visual proofs (newest rounds first)
+  for (let i = evList.length - 1; i >= 0; i--) {
+    const ev = evList[i];
+    if (ev?.type === 'round_judged' && Array.isArray(ev.data?.rendered_artifacts)) {
+      for (const p of ev.data.rendered_artifacts) {
+        const pStr = typeof p === 'string' ? p : p?.path || '';
+        if (pStr) pushArt(pStr, `Round ${ev.data.round}: ${basename(pStr)}`, `Round ${ev.data.round}`);
+      }
+    }
+    if (ev?.type === 'preflight_done' && Array.isArray(ev.data?.visual_artifacts?.verified)) {
+      for (const p of ev.data.visual_artifacts.verified) {
+        pushItemEntry(p, 'Visual QA');
+      }
+    }
+  }
+  for (const p of state?.preflight_final?.visual_artifacts?.verified || []) {
+    pushItemEntry(p, 'Visual QA');
+  }
+
+  // 4. Visual A/B variants (lower priority than final champion/renders)
   for (const ab of state?.best_champion?.ab_variants || state?.champion_v1?.ab_variants || []) {
     if (ab?.artifact_path) pushArt(ab.artifact_path, `Variant ${ab.label || ''}: ${ab.concept || ''}`, 'A/B Compare');
   }
-  for (const ev of events) {
-    if (ev.type === 'round_judged' && Array.isArray(ev.data?.rendered_artifacts)) {
-      for (const p of ev.data.rendered_artifacts) {
-        pushArt(p, `Round ${ev.data.round}: ${basename(String(p || ''))}`, `Round ${ev.data.round}`);
-      }
-    }
-    if (ev.type === 'ab_decision' && Array.isArray(ev.data?.variants)) {
+  for (const ev of evList) {
+    if (ev?.type === 'ab_decision' && Array.isArray(ev.data?.variants)) {
       for (const v of ev.data.variants) {
         if (v?.artifact_path) pushArt(v.artifact_path, `Variant ${v.label || ''}: ${v.concept || ''}`, 'A/B Compare');
       }
@@ -5145,6 +5257,563 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
   }
 
   return candidates;
+}
+
+function scoreFinalRenderArtifact(art, idx = 0) {
+  let score = 0;
+  const ext = String(art?.ext || extname(art?.filename || art?.path || '')).toLowerCase();
+  const isVideo = art?.kind === 'video' || SAFE_VIDEO_EXTS.has(ext);
+  if (isVideo) {
+    score += 1000;
+    if (ext === '.mp4') score += 20;
+  }
+
+  const src = String(art?.source || '');
+  if (src === 'Final Render') score += 500;
+  else if (src === 'Final Champion') score += 400;
+  else if (src === 'Champion v1') score += 300;
+  else if (src.startsWith('Round ')) {
+    const rm = src.match(/Round\s+(\d+)/i);
+    score += 250 + (rm ? Math.min(90, Number(rm[1]) * 10) : 0);
+  } else if (src === 'Visual QA') score += 200;
+  else if (src === 'A/B Compare') score += 120;
+  else if (src === 'Visual A/B') score += 80;
+
+  const text = `${art?.filename || ''} ${art?.label || ''}`.toLowerCase();
+  if (/\b(final|master|export|output|render|hero|preview|showcase|deliverable|champion|overview|demo)\b/.test(text)) {
+    score += 120;
+  }
+  if (/\b(1440|1920|1080|4k|hd|desktop|dark)\b/.test(text)) {
+    score += 25;
+  }
+  if (/\b(tmp|temp|debug|raw|intermediate|frame[_-]?\d+|thumb|thumbnail|diff|mask|wireframe|sketch|wip|draft|dump|probe|before|old)\b/.test(text)) {
+    score -= 180;
+  }
+  if (/\b(420|mobile|narrow|small)\b/.test(text)) {
+    score -= 10;
+  }
+  if (Number(art?.size || 0) >= 4096) {
+    score += 15;
+  }
+  // Stable minor tie-breaker preferring earlier authoritative entries
+  return score - idx * 0.01;
+}
+
+export function buildFinalRender(runId, artifacts, opts = {}) {
+  const safeList = (Array.isArray(artifacts) ? artifacts : []).filter((a) => {
+    if (!a || !a.id) return false;
+    const ext = String(a.ext || extname(a.filename || a.path || '')).toLowerCase();
+    return SAFE_ARTIFACT_EXTS.has(ext) && Boolean(MIME_BY_EXT[ext]);
+  });
+  if (safeList.length === 0) return null;
+
+  const ranked = safeList
+    .map((art, idx) => ({ art, score: scoreFinalRenderArtifact(art, idx), idx }))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const mtDiff = Number(b.art.mtime_ms || 0) - Number(a.art.mtime_ms || 0);
+      if (mtDiff !== 0) return mtDiff;
+      return a.idx - b.idx;
+    })
+    .slice(0, 3);
+
+  const items = ranked.map(({ art }) => {
+    const ext = String(art.ext || extname(art.filename || art.path || '')).toLowerCase();
+    const kind = SAFE_VIDEO_EXTS.has(ext) ? 'video' : 'image';
+    const mime = art.mime || MIME_BY_EXT[ext] || 'application/octet-stream';
+    const name = stripLongDashes(art.filename || basename(art.path || '') || art.id);
+    return {
+      id: art.id,
+      name,
+      kind,
+      ext,
+      url_hint: `/api/artifact?runId=${encodeURIComponent(String(runId || ''))}&artifactId=${encodeURIComponent(art.id)}`,
+      mime,
+    };
+  });
+
+  const primary = items[0];
+  if (!primary) return null;
+
+  const latestFinalRenderEv = opts?.latestFinalRenderEv || null;
+  const isDone = Boolean(opts?.isDone);
+  const inJuryReviewPhase = Boolean(opts?.inJuryReviewPhase);
+  const roundCount = Number(opts?.roundCount || 0);
+  const hasFinalDeliverableSource =
+    Boolean(latestFinalRenderEv) ||
+    ranked.some(({ art }) => art.source && art.source !== 'Visual A/B') ||
+    isDone ||
+    inJuryReviewPhase;
+
+  const revisionSig = ranked
+    .map(({ art }) => `${art.id}:${art.filename || ''}:${art.size || 0}:${art.mtime_ms || 0}:${art.source || ''}`)
+    .join('|');
+  const revision = createHash('sha256')
+    .update(
+      `${revisionSig}|${latestFinalRenderEv?.ts || ''}|${latestFinalRenderEv?.data?.revision || ''}|r${roundCount}`
+    )
+    .digest('hex')
+    .slice(0, 16);
+
+  return {
+    ready: Boolean(hasFinalDeliverableSource),
+    kind: primary.kind,
+    revision,
+    primary,
+    items,
+  };
+}
+
+function remapFinalRenderForContinuous(baseFinalRender, mergedArtifacts, continuousRunId, latestArtifacts) {
+  if (!baseFinalRender || !Array.isArray(baseFinalRender.items) || baseFinalRender.items.length === 0) {
+    return null;
+  }
+  const latestById = new Map((latestArtifacts || []).map((a) => [a.id, a]));
+  const mergedByPath = new Map(
+    (mergedArtifacts || []).map((a) => [String(a?.path || '').toLowerCase(), a])
+  );
+  const remappedItems = [];
+  for (const item of baseFinalRender.items.slice(0, 3)) {
+    const origArt = latestById.get(item.id);
+    const mergedMatch = origArt?.path ? mergedByPath.get(String(origArt.path).toLowerCase()) : null;
+    const nextId = mergedMatch?.id || item.id;
+    remappedItems.push({
+      ...item,
+      id: nextId,
+      url_hint: `/api/artifact?runId=${encodeURIComponent(continuousRunId)}&artifactId=${encodeURIComponent(nextId)}`,
+    });
+  }
+  if (remappedItems.length === 0) return null;
+  return {
+    ...baseFinalRender,
+    primary: remappedItems[0],
+    items: remappedItems,
+  };
+}
+
+function isInJuryReviewImproverPhase({
+  status,
+  isDone,
+  isFailed,
+  isCancelled,
+  latestPhaseEv,
+  latestFinalRenderEv,
+  state,
+  agents,
+  experimentLog,
+  livePartialVerdicts,
+  latestVerdicts,
+}) {
+  if (status !== 'running' || isDone || isFailed || isCancelled) return false;
+  if (latestFinalRenderEv) return true;
+
+  const phaseStr = `${latestPhaseEv?.stage_id || ''} ${latestPhaseEv?.stage_label || ''} ${latestPhaseEv?.phase || ''}`.toLowerCase();
+  if (
+    phaseStr.includes('s4_jury') ||
+    phaseStr.includes('v4_4_jury') ||
+    phaseStr.includes('v4_5_audit') ||
+    phaseStr.includes('stage_3') ||
+    phaseStr.includes('stage_4') ||
+    /\b(jury|judge|judging|review|improver|improve|refinement|preflight|audit)\b/.test(phaseStr)
+  ) {
+    return true;
+  }
+
+  for (const ag of agents || []) {
+    const bucket = phaseBucketOfAgent(ag);
+    if (bucket === 'jury' || bucket === 'improver') return true;
+  }
+
+  if (
+    (Array.isArray(experimentLog) && experimentLog.length > 0) ||
+    (Array.isArray(livePartialVerdicts) && livePartialVerdicts.length > 0) ||
+    (Array.isArray(latestVerdicts) && latestVerdicts.length > 0)
+  ) {
+    return true;
+  }
+
+  const pc = String(state?.phase_completed || '').toLowerCase().trim();
+  if (
+    pc &&
+    (pc.includes('jury') ||
+      pc.includes('judge') ||
+      pc.includes('improv') ||
+      pc.includes('review') ||
+      pc.includes('round') ||
+      pc === 'stage_2_synth' ||
+      pc === 'champion_v1' ||
+      pc === 'stage_2_visual_ab' ||
+      pc === 'stage_3')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function resolveWritableRunDir(runId) {
+  if (typeof runId !== 'string') return null;
+  const trimmed = runId.trim();
+  if (!trimmed || trimmed === 'demo_live_studio' || trimmed.startsWith('live_')) return null;
+
+  let targetRunId = trimmed;
+  if (trimmed.startsWith('chat_')) {
+    const convId = trimmed.slice(5);
+    if (!isValidConvId(convId)) return null;
+    const found = findArenaRunsForConversation(convId);
+    const runs = Array.isArray(found?.runs) ? found.runs : [];
+    if (runs.length === 0) return null;
+    const ordered = [...runs].sort((a, b) => {
+      const aMs = parseRunStartMs(a.run_id) || Date.parse(a.updated_at || '') || Number(a.mtimeMs || 0);
+      const bMs = parseRunStartMs(b.run_id) || Date.parse(b.updated_at || '') || Number(b.mtimeMs || 0);
+      return aMs !== bMs ? aMs - bMs : String(a.run_id).localeCompare(String(b.run_id));
+    });
+    targetRunId = String(ordered[ordered.length - 1]?.run_id || '').trim();
+  }
+
+  if (!isValidRunId(targetRunId)) return null;
+  const dir = findRunDir(targetRunId);
+  if (!dir || !existsSync(dir)) return null;
+  const containedInRuns = RUNS_DIRS.some((root) => existsSync(root) && isInsideDir(root, dir));
+  if (!containedInRuns) return null;
+  try {
+    const real = realpathSync(dir);
+    if (!statSync(real).isDirectory()) return null;
+    return { runId: targetRunId, runDir: real };
+  } catch {
+    return null;
+  }
+}
+
+function readJuryNotesRaw(runDir) {
+  if (!runDir || typeof runDir !== 'string') return [];
+  const notesPath = join(runDir, 'jury_notes.jsonl');
+  if (!existsSync(notesPath) || !isInsideDir(runDir, notesPath)) return [];
+  let raw = '';
+  try {
+    raw = readFileSync(notesPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const byId = new Map();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const obj = safeJsonParse(trimmed, null);
+    if (!obj || typeof obj !== 'object') continue;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!id) continue;
+    if (obj.deleted === true || obj.status === 'deleted') {
+      byId.delete(id);
+      continue;
+    }
+    const rawStatus = typeof obj.status === 'string' ? obj.status.trim() : '';
+    const validStatus = VALID_JURY_NOTE_STATUSES.has(rawStatus) ? rawStatus : null;
+    const existing = byId.get(id);
+    if (existing) {
+      if (validStatus) existing.status = validStatus;
+      if (typeof obj.text === 'string' && obj.type !== 'status_update') {
+        existing.text = stripLongDashes(obj.text);
+      }
+      if (obj.timecode !== undefined && obj.type !== 'status_update') {
+        existing.timecode = obj.timecode ? stripLongDashes(String(obj.timecode).trim()).slice(0, 32) : null;
+      }
+      if (Array.isArray(obj.attachments) && obj.type !== 'status_update') {
+        existing.attachments = obj.attachments;
+      }
+      continue;
+    }
+    if (obj.type === 'status_update') continue;
+    byId.set(id, {
+      id,
+      text: stripLongDashes(String(obj.text || '')).slice(0, MAX_JURY_NOTE_TEXT_LEN),
+      timecode: obj.timecode ? stripLongDashes(String(obj.timecode).trim()).slice(0, 32) : null,
+      attachments: Array.isArray(obj.attachments) ? obj.attachments : [],
+      status: validStatus || 'queued',
+      created_at:
+        typeof obj.created_at === 'string' && obj.created_at.trim()
+          ? obj.created_at.trim()
+          : new Date().toISOString(),
+    });
+  }
+  return Array.from(byId.values());
+}
+
+function toPublicJuryNote(note) {
+  const safeAtts = Array.isArray(note?.attachments)
+    ? note.attachments
+        .filter((a) => a && typeof a === 'object')
+        .map((a) => {
+          const ext = extname(String(a.filename || a.name || '')).toLowerCase();
+          const id = String(a.id || '').trim();
+          const fallbackArtId = id && SAFE_ARTIFACT_EXTS.has(ext) ? `jatt_${id}` : null;
+          return {
+            id,
+            name: stripLongDashes(String(a.name || a.filename || 'attachment')),
+            mime: String(a.mime || JURY_ATTACHMENT_EXT_MIME[ext] || 'application/octet-stream'),
+            artifact_id:
+              typeof a.artifact_id === 'string' && a.artifact_id.trim()
+                ? a.artifact_id.trim()
+                : fallbackArtId,
+          };
+        })
+    : [];
+  return {
+    id: String(note.id || ''),
+    text: stripLongDashes(String(note.text || '')),
+    timecode: note.timecode ? stripLongDashes(String(note.timecode)) : null,
+    attachments: safeAtts,
+    status: VALID_JURY_NOTE_STATUSES.has(note.status) ? note.status : 'queued',
+    created_at: String(note.created_at || ''),
+  };
+}
+
+export function readJuryNotes(runDir) {
+  return readJuryNotesRaw(runDir).map(toPublicJuryNote);
+}
+
+function juryNotesFingerprint(notes) {
+  if (!Array.isArray(notes) || notes.length === 0) return '0';
+  return notes
+    .map(
+      (n) =>
+        `${n.id}:${n.status}:${n.timecode || ''}:${Array.isArray(n.attachments) ? n.attachments.length : 0}:${String(n.text || '').length}`
+    )
+    .join(',');
+}
+
+function sanitizeAttachmentFilename(rawName) {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed.includes('\0') || hasWindowsAdsColon(trimmed)) return null;
+  const base = basename(trimmed.replace(/\\/g, '/'));
+  if (!base || base === '.' || base === '..' || base.includes(':')) return null;
+  const ext = extname(base).toLowerCase();
+  const mime = JURY_ATTACHMENT_EXT_MIME[ext];
+  if (!mime) return null;
+  const rawStem = base.slice(0, base.length - ext.length);
+  const safeStem =
+    rawStem
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^[._-]+|[._-]+$/g, '')
+      .slice(0, 64) || 'file';
+  return {
+    ext,
+    mime,
+    cleanName: `${safeStem}${ext}`,
+  };
+}
+
+function writeJuryNotesRawAtomic(runDir, records) {
+  const notesPath = join(runDir, 'jury_notes.jsonl');
+  const content = records.map((r) => JSON.stringify(r)).join('\n') + (records.length > 0 ? '\n' : '');
+  const tmpPath = `${notesPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, notesPath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {}
+    writeFileSync(notesPath, content, 'utf8');
+  }
+}
+
+export function addJuryNote(runId, payload = {}) {
+  const resolved = resolveWritableRunDir(runId);
+  if (!resolved) {
+    return { ok: false, status: 404, error: 'run_not_found', message: 'Target FoxSwarm run not found.' };
+  }
+  const { runId: targetRunId, runDir } = resolved;
+
+  const rawText = typeof payload?.text === 'string' ? payload.text : '';
+  const cleanText = stripLongDashes(rawText.replace(/\0/g, '').trim()).slice(0, MAX_JURY_NOTE_TEXT_LEN);
+  const rawTc = payload?.timecode;
+  const cleanTimecode =
+    typeof rawTc === 'string' && rawTc.trim()
+      ? stripLongDashes(rawTc.replace(/\0/g, '').trim()).slice(0, 32)
+      : null;
+
+  const rawAttachments = payload?.attachments === undefined ? [] : payload.attachments;
+  if (!Array.isArray(rawAttachments)) {
+    return { ok: false, status: 400, error: 'invalid_attachments', message: 'attachments must be an array.' };
+  }
+  if (rawAttachments.length > MAX_JURY_ATTACHMENTS_PER_NOTE) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'too_many_attachments',
+      message: `Maximum ${MAX_JURY_ATTACHMENTS_PER_NOTE} attachments per note.`,
+    };
+  }
+  if (!cleanText && rawAttachments.length === 0) {
+    return { ok: false, status: 400, error: 'empty_note', message: 'Note text or at least one attachment is required.' };
+  }
+
+  // Validate and decode ALL attachments before writing anything to disk
+  const preparedAttachments = [];
+  const maxB64Len = Math.ceil((MAX_JURY_ATTACHMENT_BYTES * 4) / 3) + 64;
+  for (const rawAtt of rawAttachments) {
+    if (!rawAtt || typeof rawAtt !== 'object') {
+      return { ok: false, status: 400, error: 'invalid_attachment', message: 'Invalid attachment object.' };
+    }
+    const sanitized = sanitizeAttachmentFilename(rawAtt.name);
+    if (!sanitized) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'unsupported_attachment_type',
+        message: 'Attachment extension is not in the safe allowlist.',
+      };
+    }
+    const rawB64 = String(rawAtt.dataBase64 || rawAtt.data_base64 || rawAtt.dataUri || '').trim();
+    if (!rawB64) {
+      return { ok: false, status: 400, error: 'empty_attachment', message: 'Attachment dataBase64 is required.' };
+    }
+    const strippedB64 = rawB64.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
+    if (!strippedB64 || strippedB64.length > maxB64Len) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'attachment_too_large',
+        message: 'Attachment exceeds 10 MiB limit.',
+      };
+    }
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(strippedB64)) {
+      return { ok: false, status: 400, error: 'invalid_base64', message: 'Attachment base64 payload is malformed.' };
+    }
+    const buf = Buffer.from(strippedB64, 'base64');
+    if (buf.length === 0) {
+      return { ok: false, status: 400, error: 'empty_attachment', message: 'Attachment decoded to 0 bytes.' };
+    }
+    if (buf.length > MAX_JURY_ATTACHMENT_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'attachment_too_large',
+        message: 'Attachment exceeds 10 MiB limit.',
+      };
+    }
+    const safeAttId = `att_${randomBytes(6).toString('hex')}`;
+    const diskFilename = `${safeAttId}_${sanitized.cleanName}`;
+    preparedAttachments.push({
+      id: safeAttId,
+      name: sanitized.cleanName,
+      ext: sanitized.ext,
+      mime: sanitized.mime,
+      diskFilename,
+      buf,
+    });
+  }
+
+  const savedAttachments = [];
+  if (preparedAttachments.length > 0) {
+    const attDir = join(runDir, 'jury_attachments');
+    mkdirSync(attDir, { recursive: true });
+    if (!isInsideDir(runDir, attDir)) {
+      return { ok: false, status: 500, error: 'invalid_attachment_dir', message: 'Attachment directory containment failed.' };
+    }
+    for (const item of preparedAttachments) {
+      const targetPath = join(attDir, item.diskFilename);
+      writeFileSync(targetPath, item.buf);
+      if (!isInsideDir(attDir, targetPath)) {
+        try { unlinkSync(targetPath); } catch {}
+        return { ok: false, status: 500, error: 'attachment_containment_error', message: 'Attachment path containment failed.' };
+      }
+      savedAttachments.push({
+        id: item.id,
+        name: item.name,
+        mime: item.mime,
+        artifact_id: SAFE_ARTIFACT_EXTS.has(item.ext) ? `jatt_${item.id}` : null,
+        filename: item.diskFilename,
+        rel_path: `jury_attachments/${item.diskFilename}`,
+        path: realpathSync(targetPath),
+        size: item.buf.length,
+      });
+    }
+  }
+
+  const noteRecord = {
+    id: `note_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+    text: cleanText,
+    timecode: cleanTimecode,
+    attachments: savedAttachments,
+    status: 'queued',
+    created_at: new Date().toISOString(),
+  };
+
+  const notesPath = join(runDir, 'jury_notes.jsonl');
+  appendFileSync(notesPath, `${JSON.stringify(noteRecord)}\n`, 'utf8');
+
+  _snapshotCache.delete(targetRunId);
+  _continuousChatCache.clear();
+
+  const publicNote = toPublicJuryNote(noteRecord);
+  const publicNotes = readJuryNotes(runDir);
+  return {
+    ok: true,
+    status: 200,
+    run_id: targetRunId,
+    note: publicNote,
+    jury_notes: publicNotes,
+  };
+}
+
+export function deleteJuryNote(runId, noteId) {
+  const resolved = resolveWritableRunDir(runId);
+  if (!resolved) {
+    return { ok: false, status: 404, error: 'run_not_found', message: 'Target FoxSwarm run not found.' };
+  }
+  const { runId: targetRunId, runDir } = resolved;
+  const cleanNoteId = typeof noteId === 'string' ? noteId.trim() : '';
+  if (!cleanNoteId || cleanNoteId.includes('\0') || cleanNoteId.length > 128) {
+    return { ok: false, status: 400, error: 'invalid_note_id', message: 'Valid noteId is required.' };
+  }
+
+  const allNotes = readJuryNotesRaw(runDir);
+  const idx = allNotes.findIndex((n) => n.id === cleanNoteId);
+  if (idx === -1) {
+    return { ok: false, status: 404, error: 'note_not_found', message: 'Jury note not found.' };
+  }
+  const target = allNotes[idx];
+  if (target.status !== 'queued') {
+    return {
+      ok: false,
+      status: 409,
+      error: 'note_not_deletable',
+      note_status: target.status,
+      message: `Cannot delete note once status is ${target.status}.`,
+    };
+  }
+
+  const remaining = allNotes.filter((n) => n.id !== cleanNoteId);
+  writeJuryNotesRawAtomic(runDir, remaining);
+
+  // Best-effort cleanup of attachment files belonging strictly to the deleted note
+  const attDir = join(runDir, 'jury_attachments');
+  if (existsSync(attDir) && isInsideDir(runDir, attDir)) {
+    for (const att of target.attachments || []) {
+      const fname = typeof att?.filename === 'string' ? basename(att.filename) : '';
+      if (!fname) continue;
+      const cand = join(attDir, fname);
+      if (existsSync(cand) && isInsideDir(attDir, cand)) {
+        try { unlinkSync(cand); } catch {}
+      }
+    }
+  }
+
+  _snapshotCache.delete(targetRunId);
+  _continuousChatCache.clear();
+
+  return {
+    ok: true,
+    status: 200,
+    deleted: true,
+    id: cleanNoteId,
+    run_id: targetRunId,
+    jury_notes: remaining.map(toPublicJuryNote),
+  };
 }
 
 function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv, finishEv, rawTask) {
@@ -5459,6 +6128,7 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
     status: 'cancelled',
     current_run_jury_done: false,
     hide_overview_score: true,
+    jury_chat_open: false,
     goal_card: nextGoalCard,
     agents: cleanedAgents,
     needs_user_count: 0,
@@ -5486,7 +6156,8 @@ function buildRawRunSnapshot(runId) {
 
   const evK = statKey(join(runDir, 'live_events.jsonl'));
   const stK = statKey(join(runDir, 'arena_state.json'));
-  const evStKey = `${evK}|${stK}`;
+  const jnK = statKey(join(runDir, 'jury_notes.jsonl'));
+  const evStKey = `${evK}|${stK}|${jnK}`;
 
   const cached = _snapshotCache.get(runId);
   if (cached && cached.evStKey === evStKey && cached.snap.status !== 'running' && !cached.snap.needs_user_count) {
@@ -5522,6 +6193,7 @@ function buildRawRunSnapshot(runId) {
   const latestPhaseEv = findLast(events, (e) => e.type === 'phase_started')?.data || null;
   const latestWaveEv = findLast(events, (e) => e.type === 'wave_progress')?.data || null;
   const latestGoalEv = findLast(events, (e) => e.type === 'goal_updated')?.data || null;
+  const latestFinalRenderEv = findLast(events, (e) => e.type === 'final_render_ready') || null;
   const latestPreflight = findLast(events, (e) => e.type === 'preflight_done')?.data || state.preflight_final || null;
   const abDecision = findLast(events, (e) => e.type === 'ab_decision')?.data || state.ab_visual_decision || null;
 
@@ -6005,6 +6677,34 @@ function buildRawRunSnapshot(runId) {
     0;
 
   const artifacts = collectRunArtifacts(runId, state, events, runDir);
+  const juryNotes = readJuryNotes(runDir);
+  const inJuryReviewPhase = isInJuryReviewImproverPhase({
+    status,
+    isDone,
+    isFailed,
+    isCancelled,
+    latestPhaseEv,
+    latestFinalRenderEv,
+    state,
+    agents,
+    experimentLog,
+    livePartialVerdicts,
+    latestVerdicts,
+  });
+  const finalRender = buildFinalRender(runId, artifacts, {
+    latestFinalRenderEv,
+    isDone,
+    inJuryReviewPhase,
+    roundCount: experimentLog.length,
+  });
+  const juryChatOpen = Boolean(
+    status === 'running' &&
+      !isDone &&
+      !isFailed &&
+      !isCancelled &&
+      finalRender?.ready === true &&
+      inJuryReviewPhase
+  );
   const activeStudios = startEv.active_studios || state.active_studios || [];
 
   const skillsUsed =
@@ -6117,6 +6817,9 @@ function buildRawRunSnapshot(runId) {
     preflight: latestPreflight,
     ab_decision: abDecision,
     artifacts,
+    final_render: finalRender,
+    jury_notes: juryNotes,
+    jury_chat_open: juryChatOpen,
     skills_used: skillsUsed,
     mcp_servers_used: mcpUsed,
     best_min_score: bestMinScore,
@@ -6154,6 +6857,10 @@ function buildRawRunSnapshot(runId) {
         hideOverviewScore ? 1 : 0,
         previousJuryRunsFingerprint(previousJuryRuns),
         boardPostsFingerprint(board_posts),
+        finalRender?.revision || '',
+        finalRender?.ready ? 1 : 0,
+        juryChatOpen ? 1 : 0,
+        juryNotesFingerprint(juryNotes),
       ])
     )
     .digest('hex')
@@ -6362,6 +7069,18 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
   const hideOverviewScore = !currentRunJuryDone;
 
   const combinedNeedsUserCount = countNeedsUserAgents(mergedAgents);
+  const combinedFinalRender = remapFinalRenderForContinuous(
+    latestSnap.final_render || null,
+    mergedArtifacts,
+    `chat_${rootConvId}`,
+    latestSnap.artifacts || []
+  );
+  const combinedJuryNotes = Array.isArray(latestSnap.jury_notes) ? latestSnap.jury_notes : [];
+  const combinedJuryChatOpen = Boolean(
+    nextStatus === 'running' &&
+      combinedFinalRender?.ready === true &&
+      latestSnap.jury_chat_open === true
+  );
   const combined = {
     ...latestSnap,
     run_id: `chat_${rootConvId}`,
@@ -6388,6 +7107,9 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
     preflight,
     ab_decision,
     artifacts: mergedArtifacts,
+    final_render: combinedFinalRender,
+    jury_notes: combinedJuryNotes,
+    jury_chat_open: combinedJuryChatOpen,
     best_min_score: bestMinScore,
     best_avg_score: bestAvgScore,
     live_bar: {
@@ -6413,6 +7135,10 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
         previousJuryRunsFingerprint(previousJuryRuns),
         displayedPhaseTimings.map((p) => `${p.id}:${p.duration_s}`),
         boardPostsFingerprint(mergedBoardPosts),
+        combinedFinalRender?.revision || '',
+        combinedFinalRender?.ready ? 1 : 0,
+        combinedJuryChatOpen ? 1 : 0,
+        juryNotesFingerprint(combinedJuryNotes),
         chatTitle,
       ])
     )
@@ -6747,6 +7473,31 @@ function overlayLiveParentChat(baseSnap) {
   );
   const hideOverviewScore = !currentRunJuryDone;
 
+  const activeFollowUpRoles = new Set(
+    taggedFollowUpSubs.map((a) => String(a.role || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const nextTasks =
+    parentActive || isNewRequestEpoch
+      ? (parentLive.tasks || []).map((t) => {
+          if (!t) return t;
+          const rLow = String(t.agent_role || '').trim().toLowerCase();
+          const isOrchOrUnmatched =
+            isSoloDirectTurn ||
+            !rLow ||
+            rLow === 'orchestrator' ||
+            rLow === "chef d'orchestre" ||
+            (activeFollowUpRoles.size === 0 ? true : !activeFollowUpRoles.has(rLow));
+          if (isOrchOrUnmatched) {
+            return { ...t, agent_role: 'Orchestrator', mascot_key: 'directeur' };
+          }
+          return t;
+        })
+      : baseSnap.tasks;
+
+  const nextFinalRender = isNewRequestEpoch ? null : (baseSnap.final_render ?? null);
+  const nextJuryNotes = isNewRequestEpoch ? [] : (Array.isArray(baseSnap.jury_notes) ? baseSnap.jury_notes : []);
+  const nextJuryChatOpen = false;
+
   const mergedNeedsUserCount = countNeedsUserAgents(mergedAgents);
   const merged = {
     ...baseSnap,
@@ -6770,8 +7521,11 @@ function overlayLiveParentChat(baseSnap) {
         ? Math.round(Number(prevScoreBeforeFollowup))
         : null,
     previous_jury_runs: nextPreviousJuryRuns,
+    final_render: nextFinalRender,
+    jury_notes: nextJuryNotes,
+    jury_chat_open: nextJuryChatOpen,
     goal_card: (parentActive || isNewRequestEpoch) && parentLive.goal_card ? parentLive.goal_card : baseSnap.goal_card,
-    tasks: parentActive || isNewRequestEpoch ? parentLive.tasks || [] : baseSnap.tasks,
+    tasks: nextTasks,
     board_posts: mergedBoardPosts,
     agents: mergedAgents,
     needs_user_count: mergedNeedsUserCount,
@@ -6788,9 +7542,10 @@ function overlayLiveParentChat(baseSnap) {
   const promotedSig = taggedFollowUpSubs
     .map((a) => `${a.id}:${a.status}:${a.is_historical ? 1 : 0}:${a.needs_user ? 1 : 0}`)
     .join(',');
+  const nextTasksSig = (nextTasks || []).map((t) => `${t?.title || ''}:${t?.status || ''}:${t?.mascot_key || ''}`).join(',');
   merged.etag = createHash('sha256')
     .update(
-      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${mergedNeedsUserCount}|${needsUserFingerprint(mergedAgents)}|${boardPostsFingerprint(mergedBoardPosts)}`
+      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${mergedNeedsUserCount}|${needsUserFingerprint(mergedAgents)}|${boardPostsFingerprint(mergedBoardPosts)}|${nextTasksSig}|${nextFinalRender?.revision || ''}|${nextJuryChatOpen ? 1 : 0}|${juryNotesFingerprint(nextJuryNotes)}`
     )
     .digest('hex')
     .slice(0, 20);
@@ -7459,6 +8214,9 @@ export function buildDemoRunSnapshot(stepOverride = null) {
           }
         : null,
     artifacts: demoArtifacts,
+    final_render: null,
+    jury_notes: [],
+    jury_chat_open: false,
     skills_used: ['apple-design', 'better-ui', 'better-accessibility', 'hallmark', 'verification-before-completion'],
     mcp_servers_used: ['mobbin', 'library', 'playwright', 'context7'],
     best_min_score: phaseIdx === 4 ? 94 : 75,
@@ -7544,10 +8302,71 @@ function resolveAllowedArtifactDirsForSnapshot(runId, snap) {
   return dirs;
 }
 
-export function readSafeArtifact(runId, artifactId, opts = {}) {
+export function resolveSafeArtifactFile(runId, artifactId) {
+  if (!artifactId || typeof artifactId !== 'string') return null;
+  const cleanArtId = artifactId.trim();
+  if (!cleanArtId || cleanArtId.includes('\0')) return null;
+
+  // Path A: Jury note visual attachment preview (`jatt_<att_id>`) strictly contained in <run_dir>/jury_attachments/
+  if (cleanArtId.startsWith('jatt_')) {
+    const resolvedRun = resolveWritableRunDir(runId);
+    if (!resolvedRun) return null;
+    const attDir = join(resolvedRun.runDir, 'jury_attachments');
+    if (!existsSync(attDir) || !isInsideDir(resolvedRun.runDir, attDir)) return null;
+    const rawNotes = readJuryNotesRaw(resolvedRun.runDir);
+    let matchedAtt = null;
+    for (const note of rawNotes) {
+      for (const att of note.attachments || []) {
+        const aid = typeof att?.artifact_id === 'string' && att.artifact_id.trim()
+          ? att.artifact_id.trim()
+          : att?.id
+            ? `jatt_${att.id}`
+            : '';
+        if (aid === cleanArtId) {
+          matchedAtt = att;
+          break;
+        }
+      }
+      if (matchedAtt) break;
+    }
+    if (!matchedAtt) return null;
+    const diskFname = typeof matchedAtt.filename === 'string' ? basename(matchedAtt.filename) : '';
+    if (!diskFname || diskFname.includes('\0') || hasWindowsAdsColon(diskFname)) return null;
+    const candPath = join(attDir, diskFname);
+    if (!existsSync(candPath) || !isInsideDir(attDir, candPath)) return null;
+    try {
+      const realTarget = realpathSync(candPath);
+      if (hasWindowsAdsColon(realTarget) || !isInsideDir(attDir, realTarget)) return null;
+      const realExt = extname(realTarget).toLowerCase();
+      if (!SAFE_ARTIFACT_EXTS.has(realExt)) return null;
+      const mime = MIME_BY_EXT[realExt];
+      if (!mime) return null;
+      const st = statSync(realTarget);
+      if (!st.isFile()) return null;
+      const isVideo = SAFE_VIDEO_EXTS.has(realExt);
+      const sizeCap = isVideo ? MAX_SAFE_VIDEO_BYTES : MAX_SAFE_ARTIFACT_BYTES;
+      if (st.size > sizeCap) return null;
+      return {
+        id: cleanArtId,
+        label: stripLongDashes(matchedAtt.name || diskFname),
+        filename: stripLongDashes(matchedAtt.name || diskFname),
+        ext: realExt,
+        kind: isVideo ? 'video' : 'image',
+        isVideo,
+        mime,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        realPath: realTarget,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Path B: Run deliverable visual artifacts (images & .mp4/.webm videos, zero SVG execution)
   const snap = getRunSnapshot(runId);
   if (!snap) return null;
-  const art = (snap.artifacts || []).find((a) => a.id === artifactId);
+  const art = (snap.artifacts || []).find((a) => a.id === cleanArtId);
   if (
     !art ||
     !art.path ||
@@ -7566,6 +8385,71 @@ export function readSafeArtifact(runId, artifactId, opts = {}) {
   const allowedDirs = resolveAllowedArtifactDirsForSnapshot(runId, snap);
   if (allowedDirs.length === 0) return null;
 
+  try {
+    const realTarget = realpathSync(art.path);
+    if (hasWindowsAdsColon(realTarget) || !allowedDirs.some((baseDir) => isInsideDir(baseDir, realTarget))) {
+      return null;
+    }
+    const realExt = extname(realTarget).toLowerCase();
+    if (!SAFE_ARTIFACT_EXTS.has(realExt)) return null;
+    const mime = MIME_BY_EXT[realExt];
+    if (!mime) return null;
+    const st = statSync(realTarget);
+    if (!st.isFile()) return null;
+    const isVideo = SAFE_VIDEO_EXTS.has(realExt);
+    const sizeCap = isVideo ? MAX_SAFE_VIDEO_BYTES : MAX_SAFE_ARTIFACT_BYTES;
+    if (st.size > sizeCap) return null;
+    return {
+      id: art.id,
+      label: art.label || basename(realTarget),
+      filename: art.filename || basename(realTarget),
+      ext: realExt,
+      kind: isVideo ? 'video' : 'image',
+      isVideo,
+      mime,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      realPath: realTarget,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function readArtifactByteRange(realPath, start, end) {
+  if (!realPath || typeof realPath !== 'string') return null;
+  const safeStart = Math.max(0, Math.floor(Number(start) || 0));
+  const safeEnd = Math.floor(Number(end));
+  if (!Number.isFinite(safeEnd) || safeEnd < safeStart) return null;
+  const length = safeEnd - safeStart + 1;
+  if (length <= 0 || length > MAX_SAFE_ARTIFACT_BYTES) return null;
+  let fd = -1;
+  try {
+    fd = openSync(realPath, 'r');
+    const st = fstatSync(fd);
+    if (!st.isFile() || safeStart >= st.size) return null;
+    const actualLen = Math.min(length, st.size - safeStart);
+    const buf = Buffer.allocUnsafe(actualLen);
+    let offset = 0;
+    while (offset < actualLen) {
+      const n = readSync(fd, buf, offset, actualLen - offset, safeStart + offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return offset === buf.length ? buf : buf.subarray(0, offset);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function readSafeArtifact(runId, artifactId, opts = {}) {
+  const meta = resolveSafeArtifactFile(runId, artifactId);
+  if (!meta) return null;
+
   const rawCap = Number(opts?.maxBytes);
   const maxBytes =
     Number.isFinite(rawCap) && rawCap > 0
@@ -7576,22 +8460,31 @@ export function readSafeArtifact(runId, artifactId, opts = {}) {
 
   let fd = -1;
   try {
-    const realTarget = realpathSync(art.path);
-    if (hasWindowsAdsColon(realTarget) || !allowedDirs.some((baseDir) => isInsideDir(baseDir, realTarget))) {
-      return null;
-    }
-    const realExt = extname(realTarget).toLowerCase();
-    if (!SAFE_ARTIFACT_EXTS.has(realExt)) return null;
-    const mime = MIME_BY_EXT[realExt];
-    if (!mime) return null;
-
-    fd = openSync(realTarget, 'r');
+    fd = openSync(meta.realPath, 'r');
     const st = fstatSync(fd);
     if (!st.isFile()) return null;
     if (st.size > maxBytes) {
-      return returnTooLarge
-        ? { error: 'artifact_too_large', id: art.id, filename: art.filename, size: st.size, maxBytes }
-        : null;
+      if (!returnTooLarge) return null;
+      if (meta.isVideo) {
+        return {
+          stream_only: true,
+          id: meta.id,
+          name: meta.filename,
+          filename: meta.filename,
+          mime: meta.mime,
+          size: st.size,
+          maxBytes,
+        };
+      }
+      return {
+        error: 'artifact_too_large',
+        id: meta.id,
+        name: meta.filename,
+        filename: meta.filename,
+        mime: meta.mime,
+        size: st.size,
+        maxBytes,
+      };
     }
 
     const readCap = Math.min(st.size + 1, maxBytes + 1);
@@ -7603,20 +8496,40 @@ export function readSafeArtifact(runId, artifactId, opts = {}) {
       totalRead += n;
     }
     if (totalRead > maxBytes) {
-      return returnTooLarge
-        ? { error: 'artifact_too_large', id: art.id, filename: art.filename, size: totalRead, maxBytes }
-        : null;
+      if (!returnTooLarge) return null;
+      if (meta.isVideo) {
+        return {
+          stream_only: true,
+          id: meta.id,
+          name: meta.filename,
+          filename: meta.filename,
+          mime: meta.mime,
+          size: totalRead,
+          maxBytes,
+        };
+      }
+      return {
+        error: 'artifact_too_large',
+        id: meta.id,
+        name: meta.filename,
+        filename: meta.filename,
+        mime: meta.mime,
+        size: totalRead,
+        maxBytes,
+      };
     }
     const buf = totalRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, totalRead);
     const result = {
-      id: art.id,
-      label: art.label,
-      filename: art.filename,
-      mime,
+      id: meta.id,
+      label: meta.label,
+      name: meta.filename,
+      filename: meta.filename,
+      mime: meta.mime,
+      kind: meta.kind,
       buffer: buf,
     };
     if (includeDataUri) {
-      result.dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+      result.dataUri = `data:${meta.mime};base64,${buf.toString('base64')}`;
     }
     return result;
   } catch {

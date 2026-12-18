@@ -1898,13 +1898,25 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     return {"studio_id": "code_strategy", "grounding_verified": True, "verified_references": ["Ref 1"], "extracted_specs": ["Spec 1"], "banned_cliches": []}
                 if key.startswith(("stage_2_compete", "stage_2_semi")):
                     sol = ov.get("solution", "Patch")
-                    return {"angle_name": self.role, "summary": f"Completed {self.role} cleanly.", "key_decisions": ["D1 clean interface", "D2 zero truncation"], "solution": sol, "strengths": ["Clean"]}
+                    rep = {"angle_name": self.role, "summary": f"Completed {self.role} cleanly.", "key_decisions": ["D1 clean interface", "D2 zero truncation"], "solution": sol, "strengths": ["Clean"]}
+                    if "files_touched" in ((self.schema or {}).get("properties") or {}):
+                        rep.update({"files_touched": [], "rendered_artifacts": [], "ab_variants": [], "self_checks_run": ["ok"]})
+                        on_rep = ov.get("on_reply")
+                        if callable(on_rep):
+                            on_rep(key, self.role, rep)
+                        on_stage_rep = ov.get("on_stage_reply")
+                        if callable(on_stage_rep):
+                            on_stage_rep(key, self.role, rid, rep)
+                    return rep
                 if key.startswith(("stage_2_synth", "stage_3_r")) and ("improve" in key or key.startswith("stage_2_synth")):
                     deliv = ov.get("deliverable", "Final")
                     rep = {"summary": "Champion v1", "merged_from": ["A"], "deliverable": deliv, "files_touched": [], "rendered_artifacts": [], "ab_variants": [], "self_checks_run": ["ok"]}
                     on_rep = ov.get("on_reply")
                     if callable(on_rep):
                         on_rep(key, self.role, rep)
+                    on_stage_rep = ov.get("on_stage_reply")
+                    if callable(on_stage_rep):
+                        on_stage_rep(key, self.role, rid, rep)
                     return rep
                 scores_seq = ov.get("judge_scores")
                 if scores_seq:
@@ -1915,7 +1927,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     sc = 96
                 is_pass = sc >= 90
                 forced_blockers = list(ov.get("judge_blockers") or [])
-                return {
+                judge_rep = {
                     "judge": self.role,
                     "score": sc,
                     "score_engineering": sc,
@@ -1932,6 +1944,10 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     "verdict_summary": "Approved." if is_pass else "Needs one round of polish.",
                     "verdict": "APPROVE" if is_pass else "REVISE",
                 }
+                on_judge = ov.get("on_judge")
+                if callable(on_judge):
+                    on_judge(key, self.role, rid, judge_rep)
+                return judge_rep
 
             def __await__(self):
                 async def _go():
@@ -2024,10 +2040,14 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertEqual(goal_evs, [{"goal_title": "Director Goal - Clean", "goal_subtitle": "Scoped in Stage 1"}])
             self.assertEqual(rd["state"]["director_pack"]["goal_title"], "Director Goal - Clean")
 
-            # E. < 2 valid tracks falls back to Legacy Stage 1
-            re_run = self._run_workflow_harness({**base, "enable_grounding": False, "tracks": [{"name": "Solo", "strategy": "Valid"}, {"name": "Bad", "strategy": ""}]})
+            # E. 0 valid tracks falls back to Legacy Stage 1; 1 unsharpened track triggers sharpen fallback
+            re_run = self._run_workflow_harness({**base, "enable_grounding": False, "tracks": [{"name": "Bad", "strategy": ""}, {"name": "", "strategy": "Missing"}]})
             self.assertTrue(any(c["key"].startswith("stage_1_director") for c in re_run["calls"]))
             self.assertFalse(re_run["result"]["fast_start"])
+            re_one = self._run_workflow_harness({**base, "enable_grounding": False, "tracks": [{"name": "Solo", "strategy": "Valid"}, {"name": "Bad", "strategy": ""}]})
+            self.assertTrue(any(c["key"].startswith("stage_1_director") for c in re_one["calls"]))
+            self.assertTrue(re_one["result"]["fast_start"])
+            self.assertTrue(re_one["result"]["fast_start_sharpen_fallback"])
 
             with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
                 skill_txt = f.read()
@@ -3445,6 +3465,534 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.rmtree(tmp_brain, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_49_jury_notes_helpers_and_final_render_selection(self):
+        # 1. select_final_render_artifacts: pure-code returns [], visual prioritizes video & hero over proof dumps, cap <= 3
+        self.assertEqual(arena_core.select_final_render_artifacts([]), [])
+        self.assertEqual(
+            arena_core.select_final_render_artifacts(["app.py", "ui/app.js", "README.md", "icon.svg", "brief.pdf"]),
+            [],
+        )
+        picked_vid = arena_core.select_final_render_artifacts([
+            "out/proof_dump_01.png",
+            "out/contact_sheet.png",
+            "out/frame_001.png",
+            "out/hero_cover.png",
+            "out/launch_final.mp4",
+            "out\\launch_final.mp4",
+            "out/preview_lowres.mp4",
+        ])
+        self.assertEqual(len(picked_vid), 3)
+        self.assertEqual(picked_vid[0], "out/launch_final.mp4")
+        self.assertEqual(picked_vid[1], "out/hero_cover.png")
+
+        picked_img = arena_core.select_final_render_artifacts([
+            "tmp/proof_dump_01.png",
+            "visual_ab/variant_a.png",
+            "shots/hero_final.png",
+            "shots/mobile_final.png",
+            "debug/raw_02.png",
+            "shots/screen_extra.webp",
+        ])
+        self.assertEqual(len(picked_img), 3)
+        self.assertEqual(picked_img[:2], ["shots/hero_final.png", "shots/mobile_final.png"])
+
+        picked_webm = arena_core.select_final_render_artifacts(["shots/screen.png", "exports/demo.webm"])
+        self.assertEqual(picked_webm[0], "exports/demo.webm")
+
+        # 2. load_jury_notes, mark_jury_notes_status, and format_jury_notes_block
+        tmp_run = tempfile.mkdtemp(prefix="foxswarm_jn_core_")
+        tmp_outside = tempfile.mkdtemp(prefix="foxswarm_jn_out_")
+        try:
+            self.assertEqual(arena_core.load_jury_notes(tmp_run), [])
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, ["n1"], "seen_by_jury"), 0)
+            self.assertEqual(arena_core.format_jury_notes_block([]), "")
+
+            att_dir = os.path.join(tmp_run, "jury_attachments")
+            os.makedirs(att_dir, exist_ok=True)
+            att1_file = os.path.join(att_dir, "att1_frame_0014.png")
+            with open(att1_file, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x01" * 24)
+            outside_secret = os.path.join(tmp_outside, "secret.txt")
+            with open(outside_secret, "w", encoding="utf-8") as f:
+                f.write("SECRET_OUTSIDE\n")
+
+            notes_file = os.path.join(tmp_run, "jury_notes.jsonl")
+            raw_lines = [
+                "\ufeff" + json.dumps({
+                    "id": "note_1",
+                    "text": "## Make **CTA** brighter \u2014 more contrast",
+                    "timecode": "00:14",
+                    "attachments": [
+                        {"id": "att1", "name": "frame 0014.png", "mime": "image/png", "artifact_id": "a1"},
+                        {"id": "att_bad", "name": "escape.txt", "path": outside_secret},
+                    ],
+                    "status": "queued",
+                    "created_at": "2026-12-18T12:00:00Z",
+                    "custom_sidecar_field": "preserve_me",
+                }),
+                "{corrupt partial line",
+                json.dumps({
+                    "id": "note_2",
+                    "text": "Already fixed item",
+                    "timecode": "",
+                    "attachments": [],
+                    "status": "resolved",
+                    "created_at": "2026-12-18T11:55:00Z",
+                }),
+            ]
+            with open(notes_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(raw_lines) + "\n")
+
+            loaded = arena_core.load_jury_notes(tmp_run)
+            self.assertEqual([n["id"] for n in loaded], ["note_1", "note_2"])
+            self.assertEqual(loaded[0]["status"], "queued")
+            self.assertEqual(loaded[0]["timecode"], "00:14")
+            self.assertFalse(arena_core.detect_long_dashes(loaded[0]["text"])["found"])
+            self.assertEqual(os.path.realpath(loaded[0]["attachments"][0]["path"]), os.path.realpath(att1_file))
+            self.assertTrue(loaded[0]["attachments"][0]["exists"])
+            self.assertEqual(loaded[0]["attachments"][1]["path"], "", "Outside-dir traversal path must be blocked")
+            self.assertFalse(loaded[0]["attachments"][1]["exists"])
+
+            # format_jury_notes_block omits resolved notes by default, strips ##/** /dashes, includes read_file + attachment path
+            block = arena_core.format_jury_notes_block(loaded)
+            self.assertIn("Live Jury Notes from User", block)
+            self.assertIn("note_1", block)
+            self.assertIn("@ 00:14", block)
+            self.assertIn("read_file", block)
+            self.assertIn(os.path.realpath(att1_file), block)
+            self.assertNotIn("note_2", block)
+            self.assertNotIn(outside_secret, block)
+            self.assertNotIn("## ", block)
+            self.assertNotIn("**", block)
+            self.assertFalse(arena_core.detect_long_dashes(block)["found"])
+            self.assertEqual(arena_core.format_jury_notes_block([loaded[1]]), "")
+
+            # mark_jury_notes_status: atomic UTF-8 no-BOM update, preserves sidecar fields, no-op returns 0
+            with self.assertRaises(ValueError):
+                arena_core.mark_jury_notes_status(tmp_run, ["note_1"], "invalid_state")
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, ["note_1"], "seen_by_jury"), 1)
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, "note_1", "seen_by_jury"), 0)
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, ["note_1"], "applying"), 1)
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, ["note_1"], "resolved"), 1)
+
+            with open(notes_file, "rb") as f:
+                raw_b = f.read()
+            self.assertFalse(raw_b.startswith(b"\xef\xbb\xbf"), "jury_notes.jsonl rewrite must have no BOM")
+            parsed_after = [json.loads(ln) for ln in raw_b.decode("utf-8").splitlines() if ln.strip()]
+            n1_after = next(r for r in parsed_after if r["id"] == "note_1")
+            self.assertEqual(n1_after["status"], "resolved")
+            self.assertEqual(n1_after["custom_sidecar_field"], "preserve_me")
+        finally:
+            shutil.rmtree(tmp_run, ignore_errors=True)
+            shutil.rmtree(tmp_outside, ignore_errors=True)
+
+    def test_50_workflow_final_render_ready_jury_notes_and_mid_fix_pickup(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_jn_wf_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_jn_wf_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            # A. Pure-code run must NEVER emit final_render_ready and must include pre-render jury_notes.jsonl check
+            os.chdir(tmp_ws)
+            r_code = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Refactor Python backend parser cleanly",
+                    "goal_title": "Backend Parser Refactor",
+                    "goal_subtitle": "Pure code run with zero visual deliverables",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "Parser", "strategy": "Clean parser", "owned_scope": "parser.py", "deliverable_contract": "Ship parser."},
+                        {"name": "Tests", "strategy": "Unit tests", "owned_scope": "test_parser.py", "deliverable_contract": "Ship tests."},
+                    ],
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            self.assertEqual([e for e in r_code["events"] if e["type"] == "final_render_ready"], [])
+            self.assertEqual(r_code["result"]["final_render_artifacts"], [])
+            lead_code = next(c for c in r_code["calls"] if c["key"].startswith("stage_2_synth"))
+            self.assertIn("jury_notes.jsonl", lead_code["prompt"])
+            self.assertIn("read_file", lead_code["prompt"])
+
+            # B. Visual run (strict_world_benchmark=True): Champion emits final_render_ready (hero prioritized, <= 3),
+            #    pre-R1 note marked seen_by_jury, mid-R1 queued note holds approval past max_rounds=1,
+            #    Improver marks applying + refreshes render, R2 verifies (KEEP on 96 == 96 tie) & marks resolved.
+            out_dir = os.path.join(tmp_ws, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            hero_path = os.path.join(out_dir, "hero_final.png")
+            mobile_path = os.path.join(out_dir, "mobile_final.png")
+            proof1_path = os.path.join(out_dir, "proof_dump_01.png")
+            proof2_path = os.path.join(out_dir, "proof_dump_02.png")
+            frame1_path = os.path.join(out_dir, "frame_001.png")
+            for p, payload in (
+                (hero_path, b"\x89PNG\r\n\x1a\n" + b"\x01" * 48),
+                (mobile_path, b"\x89PNG\r\n\x1a\n" + b"\x05" * 48),
+                (proof1_path, b"\x89PNG\r\n\x1a\n" + b"\x02" * 48),
+                (proof2_path, b"\x89PNG\r\n\x1a\n" + b"\x03" * 48),
+                (frame1_path, b"\x89PNG\r\n\x1a\n" + b"\x04" * 48),
+            ):
+                with open(p, "wb") as f:
+                    f.write(payload)
+
+            observed = {"r1_pre_status": None, "r2_statuses": None, "mid_injected": False, "att1": "", "att2": ""}
+
+            def _on_stage_reply(key, _role, rid, rep):
+                rdir = os.path.join(tmp_runs, rid)
+                att_dir = os.path.join(rdir, "jury_attachments")
+                os.makedirs(att_dir, exist_ok=True)
+                if key.startswith("stage_2_synth"):
+                    rep["rendered_artifacts"] = [proof1_path, frame1_path, mobile_path, hero_path, proof2_path]
+                    att1 = os.path.join(att_dir, "att1_frame_0014.png")
+                    with open(att1, "wb") as f:
+                        f.write(b"\x89PNG\r\n\x1a\n" + b"\x10" * 32)
+                    observed["att1"] = os.path.realpath(att1)
+                    with open(os.path.join(rdir, "jury_notes.jsonl"), "w", encoding="utf-8") as f:
+                        f.write(json.dumps({
+                            "id": "note_pre",
+                            "text": "Tighten headline kerning on hero intro",
+                            "timecode": "00:14",
+                            "attachments": [{"id": "att1", "name": "frame_0014.png", "mime": "image/png", "artifact_id": "a1"}],
+                            "status": "queued",
+                            "created_at": "2026-12-18T12:01:00Z",
+                        }) + "\n")
+                elif key.startswith("stage_3_r1_improve"):
+                    with open(hero_path, "wb") as f:
+                        f.write(b"\x89PNG\r\n\x1a\n" + b"\xfe" * 96)
+                    rep["rendered_artifacts"] = [hero_path, mobile_path]
+
+            def _on_judge(key, _role, rid, _judge_rep):
+                rdir = os.path.join(tmp_runs, rid)
+                notes_now = {n["id"]: n["status"] for n in arena_core.load_jury_notes(rdir)}
+                if key.startswith("stage_3_r1_judge"):
+                    observed["r1_pre_status"] = notes_now.get("note_pre")
+                    if not observed["mid_injected"]:
+                        observed["mid_injected"] = True
+                        att2 = os.path.join(rdir, "jury_attachments", "att2_ref.png")
+                        with open(att2, "wb") as f:
+                            f.write(b"\x89PNG\r\n\x1a\n" + b"\x20" * 32)
+                        observed["att2"] = os.path.realpath(att2)
+                        with open(os.path.join(rdir, "jury_notes.jsonl"), "a", encoding="utf-8") as f:
+                            f.write(json.dumps({
+                                "id": "note_mid",
+                                "text": "Boost CTA contrast in dark footer",
+                                "timecode": "00:28",
+                                "attachments": [{"id": "att2", "name": "ref.png", "mime": "image/png", "artifact_id": "a2"}],
+                                "status": "queued",
+                                "created_at": "2026-12-18T12:02:00Z",
+                            }) + "\n")
+                elif key.startswith("stage_3_r2_judge"):
+                    observed["r2_statuses"] = dict(notes_now)
+
+            r_vis = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Produce hero UI screens and responsive footer preview",
+                    "goal_title": "Hero UI & Responsive Preview",
+                    "goal_subtitle": "Verify final_render_ready and mid-round jury note pickup",
+                    "studios": "apps_web_ui",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 2,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "Hero", "strategy": "Build hero view", "owned_scope": "ui/hero.tsx", "deliverable_contract": "Build hero."},
+                        {"name": "Footer", "strategy": "Build CTA footer", "owned_scope": "ui/footer.tsx", "deliverable_contract": "Build footer."},
+                    ],
+                },
+                stub_overrides={
+                    "judge_scores": [96, 96],
+                    "on_stage_reply": _on_stage_reply,
+                    "on_judge": _on_judge,
+                },
+            )
+
+            # 1. final_render_ready emitted twice with bumped revision & prioritized <= 3 deliverables
+            fr_evs = [e["data"] for e in r_vis["events"] if e["type"] == "final_render_ready"]
+            self.assertEqual(len(fr_evs), 2, f"Expected 2 final_render_ready events (Champion + Improver), got {fr_evs}")
+            self.assertEqual(fr_evs[0]["kind"], "image")
+            self.assertEqual(len(fr_evs[0]["artifacts"]), 3)
+            self.assertEqual(os.path.realpath(fr_evs[0]["artifacts"][0]), os.path.realpath(hero_path))
+            self.assertEqual(os.path.realpath(fr_evs[0]["artifacts"][1]), os.path.realpath(mobile_path))
+            self.assertNotEqual(fr_evs[0]["revision"], fr_evs[1]["revision"])
+            self.assertEqual(fr_evs[1]["stage_id"], "stage_3_r1_improve")
+
+            # 2. Pre-R1 note transitioned queued -> seen_by_jury and injected into BOTH R1 judges with read_file + attachment path
+            self.assertEqual(observed["r1_pre_status"], "seen_by_jury")
+            r1_judges = [c for c in r_vis["calls"] if c["key"].startswith("stage_3_r1_judge")]
+            self.assertEqual(len(r1_judges), 2)
+            for jc in r1_judges:
+                self.assertIn("Tighten headline kerning on hero intro", jc["prompt"])
+                self.assertIn("@ 00:14", jc["prompt"])
+                self.assertIn(observed["att1"], jc["prompt"])
+                self.assertIn("read_file", jc["prompt"])
+                self.assertNotIn("## ", jc["prompt"])
+                self.assertFalse(arena_core.detect_long_dashes(jc["prompt"])["found"])
+
+            # 3. Mid-R1 queued note prevented premature approval & ran targeted fix pass
+            hold_evs = [e["data"] for e in r_vis["events"] if e["type"] == "jury_notes_hold_approval"]
+            self.assertEqual(len(hold_evs), 1)
+            self.assertEqual(hold_evs[0]["note_ids"], ["note_mid"])
+            self.assertEqual(r_vis["result"]["rounds_run"], 2)
+
+            # 4. Improver received BOTH notes + attachment paths + mandatory read_file + pre-render jury_notes.jsonl check
+            imp_call = next(c for c in r_vis["calls"] if c["key"].startswith("stage_3_r1_improve"))
+            self.assertIn("TARGETED_JURY_FIX", imp_call["prompt"])
+            self.assertIn("Tighten headline kerning on hero intro", imp_call["prompt"])
+            self.assertIn("Boost CTA contrast in dark footer", imp_call["prompt"])
+            self.assertIn("@ 00:28", imp_call["prompt"])
+            self.assertIn(observed["att1"], imp_call["prompt"])
+            self.assertIn(observed["att2"], imp_call["prompt"])
+            self.assertIn("jury_notes.jsonl", imp_call["prompt"])
+            self.assertIn("read_file", imp_call["prompt"])
+            self.assertNotIn("## ", imp_call["prompt"])
+            self.assertFalse(arena_core.detect_long_dashes(imp_call["prompt"])["found"])
+
+            # 5. Round 2 saw both notes as 'applying', KEPT the 96 == 96 tie, approved, and marked both notes 'resolved'
+            self.assertEqual(observed["r2_statuses"], {"note_pre": "applying", "note_mid": "applying"})
+            self.assertEqual(r_vis["result"]["experiment_log"][1]["decision"], "KEEP")
+            self.assertTrue(r_vis["result"]["blind_audit"]["approved"])
+            final_notes = {n["id"]: n["status"] for n in arena_core.load_jury_notes(r_vis["run_dir"])}
+            self.assertEqual(final_notes, {"note_pre": "resolved", "note_mid": "resolved"})
+            res_evs = [e["data"] for e in r_vis["events"] if e["type"] == "jury_notes_resolved"]
+            self.assertEqual(len(res_evs), 1)
+            self.assertEqual(set(res_evs[0]["note_ids"]), {"note_pre", "note_mid"})
+
+            # C. Video deliverable emits final_render_ready with kind='video' and .mp4 prioritized over PNGs
+            mp4_path = os.path.join(out_dir, "launch_final.mp4")
+            with open(mp4_path, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+            r_vid = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Produce 60fps product launch video",
+                    "goal_title": "Launch Video Deliverable",
+                    "goal_subtitle": "Emit video kind in final_render_ready",
+                    "studios": "video_motion",
+                    "apply_to_workspace": False,
+                    "strict_world_benchmark": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "Hook", "strategy": "Hero intro", "owned_scope": "scenes/hook.tsx", "deliverable_contract": "Build hook."},
+                        {"name": "Outro", "strategy": "CTA outro", "owned_scope": "scenes/outro.tsx", "deliverable_contract": "Build outro."},
+                    ],
+                },
+                stub_overrides={
+                    "judge_scores": [96],
+                    "on_stage_reply": lambda k, _r, _rid, rep: rep.update({"rendered_artifacts": [proof1_path, hero_path, mp4_path]}) if k.startswith("stage_2_synth") else None,
+                },
+            )
+            vid_fr = [e["data"] for e in r_vid["events"] if e["type"] == "final_render_ready"]
+            self.assertEqual(len(vid_fr), 1)
+            self.assertEqual(vid_fr[0]["kind"], "video")
+            self.assertEqual(os.path.realpath(vid_fr[0]["primary_path"]), os.path.realpath(mp4_path))
+            self.assertEqual(os.path.realpath(vid_fr[0]["artifacts"][0]), os.path.realpath(mp4_path))
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_51_focused_single_specialist_mode_and_bypass(self):
+        blend = arena_core.detect_and_blend_studios("Fix auth cache TTL", ARENA_ROOT, self.profiles, explicit_studios="code_strategy")
+
+        # 1. resolve_execution_mode: explicit focused + auto 1-track, preserving >= 2 tracks unchanged
+        for apply_ws in (True, False):
+            r_exp = arena_core.resolve_execution_mode("Fix bug", blend, apply_ws, 3, git_enabled=True, requested_mode="focused")
+            self.assertEqual((r_exp["mode"], r_exp["effective_workspace"], r_exp["reason"]), ("focused", "inherit", "explicit_focused"))
+            r_one = arena_core.resolve_execution_mode("Fix bug", blend, apply_ws, 1, git_enabled=True, requested_mode="auto")
+            self.assertEqual((r_one["mode"], r_one["effective_workspace"], r_one["reason"]), ("focused", "inherit", "auto_single_track_focused"))
+        self.assertEqual(arena_core.resolve_execution_mode("Fix bug", blend, True, 2, git_enabled=True)["mode"], "compete")
+        self.assertEqual(arena_core.resolve_execution_mode("Build 8 mods", blend, True, 8, git_enabled=True)["mode"], "parallel_builders")
+        self.assertEqual(arena_core.resolve_execution_mode("Fix bug", blend, True, None, git_enabled=True)["mode"], "compete")
+        self.assertEqual(arena_core.resolve_execution_mode("Fix bug", blend, True, 1, requested_mode="compete")["mode"], "compete")
+
+        # 2. plan_adaptive_swarm(explicit_agents=1) + build_fast_start_director_pack 1-track focused
+        p1 = arena_core.plan_adaptive_swarm("Fix parser edge case", blend, explicit_agents=1)
+        self.assertEqual((p1["competitors"], p1["judges_count"], p1["allow_director_scaling"]), (1, 2, False))
+        one_track = [{
+            "name": "Cache TTL Fix",
+            "strategy": "Enforce monotonic TTL eviction inside CacheStore.get()",
+            "owned_scope": "src/cache.py, tests/test_cache.py",
+            "do_not_touch": "src/api.py",
+            "deliverable_contract": "Patch CacheStore.get() in src/cache.py and add expiry unit tests in tests/test_cache.py.",
+        }]
+        pack_auto = arena_core.build_fast_start_director_pack("Fix TTL in src/cache.py", "Cache TTL Fix", "Single focused fix", one_track, studio_blend=blend, execution_mode="auto")
+        self.assertEqual((pack_auto["execution_mode"], len(pack_auto["angles"])), ("focused", 1))
+        self.assertFalse(arena_core.detect_long_dashes(json.dumps(pack_auto))["found"])
+        pack_exp = arena_core.build_fast_start_director_pack("Fix TTL", tracks=one_track, studio_blend=blend, execution_mode="focused")
+        self.assertEqual(pack_exp["execution_mode"], "focused")
+
+        # 3. Sharpening guard (canonical + alias): accepts crisp 1-track, rejects vague 1-track
+        self.assertIs(arena_core.is_brief_already_sharpened, arena_core.is_request_already_sharpened)
+        crisp_full = arena_core.is_request_already_sharpened(
+            "Fix cache TTL",
+            sharpened_task="Enforce monotonic TTL expiration in src/cache.py CacheStore.get() and cover boundary cases in tests/test_cache.py.",
+            must_haves=["Evict entries older than ttl_s in CacheStore.get()"],
+            verification_checks=["python -m unittest tests/test_cache.py exits 0"],
+            tracks=one_track,
+            execution_mode="focused",
+        )
+        self.assertTrue(crisp_full["sharpened"])
+        crisp_direct = arena_core.is_request_already_sharpened(
+            "Patch TTL expiration in src/cache.py CacheStore.get()",
+            verification_checks=["python -m unittest tests/test_cache.py exits 0"],
+            tracks=one_track,
+            execution_mode="auto",
+        )
+        self.assertTrue(crisp_direct["sharpened"])
+        for bad_kwargs in (
+            {"raw_task": "Please make the UI nicer", "tracks": one_track, "verification_checks": ["python -m unittest exits 0"]},
+            {"raw_task": "Fix cache bug", "tracks": [{"name": "Fix", "strategy": "Make it better", "owned_scope": "src/cache.py", "deliverable_contract": "Make it nicer and cleaner overall"}], "verification_checks": ["python -m unittest exits 0"]},
+            {"raw_task": "Fix cache bug", "tracks": [{"name": "Fix", "strategy": "Fix TTL check in src/cache.py", "owned_scope": "*", "deliverable_contract": "Patch CacheStore.get() in src/cache.py with tests."}], "verification_checks": ["python -m unittest exits 0"]},
+            {"raw_task": "Fix cache bug", "tracks": one_track, "verification_checks": ["verify everything works"]},
+            {"raw_task": "Fix cache bug", "tracks": [{"name": "Fix", "strategy": "Fix cache", "owned_scope": "", "deliverable_contract": ""}], "verification_checks": ["python -m unittest exits 0"]},
+        ):
+            self.assertFalse(arena_core.is_request_already_sharpened(**bad_kwargs)["sharpened"], f"Expected rejection for {bad_kwargs}")
+
+        # 4. E2E Workflow Focused Bypass: direct disk write, tracks/track_1.md + champion_r1.md,
+        #    skips stage_2_semi & stage_2_synth, emits final_render_ready, default 2 judges, Stage 4 Improver
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_focus_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_focus_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            target_py = os.path.join(tmp_ws, "target.py")
+            preview_png = os.path.join(tmp_ws, "preview_final.png")
+            with open(target_py, "w", encoding="utf-8") as f:
+                f.write("VAL = 1\n")
+            with open(preview_png, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x07" * 48)
+
+            def _on_focused_reply(key, _role, _rid, rep):
+                if key.startswith("stage_2_compete"):
+                    with open(target_py, "w", encoding="utf-8") as f:
+                        f.write("VAL = 2\n")
+                    rep["files_touched"] = ["target.py"]
+                    rep["rendered_artifacts"] = [preview_png]
+                    rep["self_checks_run"] = ["python -m py_compile target.py exited 0"]
+                elif "improve" in key:
+                    with open(target_py, "w", encoding="utf-8") as f:
+                        f.write("VAL = 3\n")
+                    rep["files_touched"] = ["target.py"]
+                    rep["rendered_artifacts"] = [preview_png]
+                    rep["self_checks_run"] = ["python -m py_compile target.py exited 0"]
+
+            os.chdir(tmp_ws)
+            focused_tracks = [{
+                "name": "Target Fix",
+                "strategy": "Update VAL constant in target.py and render visual preview_final.png",
+                "owned_scope": "target.py",
+                "do_not_touch": "README.md",
+                "deliverable_contract": "Update target.py cleanly, verify syntax with py_compile, and attach preview_final.png.",
+            }]
+            r_foc = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Update target.py cleanly in focused mode",
+                    "goal_title": "Focused Specialist Mode",
+                    "goal_subtitle": "Single specialist plus independent 2-judge Jury",
+                    "studios": "apps_web_ui",
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": True,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                    "tracks": focused_tracks,
+                },
+                stub_overrides={
+                    "solution": "FOCUSED_LOSSLESS_SENTINEL: updated target.py directly on disk.",
+                    "judge_scores": [84, 96],
+                    "on_stage_reply": _on_focused_reply,
+                },
+            )
+            keys_f = [c["key"] for c in r_foc["calls"]]
+            self.assertEqual(r_foc["result"]["execution_mode"], "focused")
+            self.assertTrue(r_foc["result"]["fast_start"])
+            self.assertEqual(r_foc["result"]["competitors_requested"], 1)
+            self.assertEqual(r_foc["result"]["judges_panel_size"], 2)
+            self.assertEqual(r_foc["result"]["effective_workspace"], "inherit")
+            self.assertFalse(any(k.startswith("stage_1_director") for k in keys_f))
+            self.assertEqual(sum(1 for k in keys_f if k.startswith("stage_2_compete")), 1)
+            self.assertFalse(any(k.startswith("stage_2_semi") for k in keys_f))
+            self.assertFalse(any(k.startswith("stage_2_synth") for k in keys_f))
+            self.assertFalse(any(e["type"] == "phase_started" and e["data"].get("stage_id") == "stage_2_synth" for e in r_foc["events"]))
+            self.assertEqual(sum(1 for k in keys_f if k.startswith("stage_3_r1_judge")), 2)
+            self.assertEqual(sum(1 for k in keys_f if k.startswith("stage_3_r1_improve")), 1)
+            self.assertEqual(r_foc["result"]["rounds_run"], 2)
+            self.assertTrue(r_foc["result"]["blind_audit"]["approved"])
+            spec_call = next(c for c in r_foc["calls"] if c["key"].startswith("stage_2_compete"))
+            self.assertIn("FOCUSED DIRECT DISK WRITE MODE", spec_call["prompt"])
+            self.assertNotIn("do NOT edit shared workspace files concurrently", spec_call["prompt"])
+            track1_p = os.path.join(r_foc["run_dir"], "tracks", "track_1.md")
+            champ1_p = os.path.join(r_foc["run_dir"], "tracks", "champion_r1.md")
+            self.assertTrue(os.path.isfile(track1_p))
+            self.assertTrue(os.path.isfile(champ1_p))
+            for p in (track1_p, champ1_p):
+                with open(p, encoding="utf-8") as f:
+                    self.assertIn("FOCUSED_LOSSLESS_SENTINEL", f.read())
+            self.assertTrue(any(fn == "target.py" for _r, _d, fns in os.walk(os.path.join(r_foc["run_dir"], "backups")) for fn in fns))
+            fr_evs = [e["data"] for e in r_foc["events"] if e["type"] == "final_render_ready"]
+            self.assertGreaterEqual(len(fr_evs), 1)
+            self.assertEqual(os.path.realpath(fr_evs[0]["primary_path"]), os.path.realpath(preview_png))
+
+            # 5. Caller explicit judges_count=1 override + explicit execution_mode='focused' without tracks
+            r_ovr = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Single focused check with 1 judge override",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "execution_mode": "focused",
+                    "runs_dir": tmp_runs,
+                    "tracks": focused_tracks,
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            self.assertEqual((r_ovr["result"]["execution_mode"], r_ovr["result"]["judges_panel_size"]), ("focused", 1))
+            self.assertFalse(any(c["key"].startswith("stage_2_synth") for c in r_ovr["calls"]))
+
+            r_notrk = self._run_workflow_harness(
+                {
+                    "task": "Fix edge case in parser cleanly",
+                    "studios": "code_strategy",
+                    "execution_mode": "focused",
+                    "enable_grounding": False,
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            self.assertEqual((r_notrk["result"]["execution_mode"], r_notrk["result"]["competitors_requested"], r_notrk["result"]["judges_panel_size"]), ("focused", 1, 2))
+            self.assertTrue(any(c["key"].startswith("stage_1_director") for c in r_notrk["calls"]))
+            self.assertFalse(any(c["key"].startswith("stage_2_synth") for c in r_notrk["calls"]))
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
             shutil.rmtree(tmp_runs, ignore_errors=True)
 
 

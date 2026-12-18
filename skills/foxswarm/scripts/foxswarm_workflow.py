@@ -155,19 +155,28 @@ downstream_raw_task = arena_core.compact_raw_request_for_downstream(raw_task, ma
 # Instant Goal & Fast-Start preplanned tracks parsing
 arg_goal_title = arena_core.sanitize_goal_field(args.get("goal_title"), max_chars=96)
 arg_goal_subtitle = arena_core.sanitize_goal_field(args.get("goal_subtitle"), max_chars=140)
+requested_execution_mode = str(args.get("execution_mode", "auto") or "auto").strip().lower()
+if requested_execution_mode not in ("auto", "compete", "parallel_builders", "focused"):
+    requested_execution_mode = "auto"
+is_explicit_focused = requested_execution_mode == "focused"
 preplanned_tracks = arena_core.normalize_preplanned_tracks(args.get("tracks"))
-fast_start_enabled = len(preplanned_tracks) >= 2
+fast_start_enabled = len(preplanned_tracks) >= 1
 auto_sharpen = bool(args.get("auto_sharpen", True))
 sharpen_check = arena_core.is_request_already_sharpened(
     raw_task, sharpened_task=args.get("sharpened_task", ""), must_haves=args.get("must_haves"),
     verification_checks=args.get("verification_checks"), tracks=preplanned_tracks,
+    execution_mode=requested_execution_mode,
 ) if fast_start_enabled else {"sharpened": False, "reason": "no_fast_start"}
 fast_start_needs_sharpen = bool(fast_start_enabled and auto_sharpen and not (sharpen_check or {}).get("sharpened"))
 run_stage1_director = (not fast_start_enabled) or fast_start_needs_sharpen
 
 # Zero-tier Adaptive FoxSwarm planner (accepts explicit `agents`/`competitors` with NO hard upper cap)
 explicit_agents_arg = args.get("agents", args.get("competitors"))
-effective_explicit_agents = len(preplanned_tracks) if fast_start_enabled else explicit_agents_arg
+effective_explicit_agents = (
+    len(preplanned_tracks)
+    if fast_start_enabled
+    else (1 if (is_explicit_focused and explicit_agents_arg is None) else explicit_agents_arg)
+)
 if requested_profile in ("fast", "studio", "marathon") and effective_explicit_agents is None:
     preset = arena_core.resolve_speed_profile(raw_task, studio_blend, requested_profile)
     preset.setdefault("explicit_agent_count", None)
@@ -177,18 +186,27 @@ else:
     preset = arena_core.plan_adaptive_swarm(raw_task, studio_blend, explicit_agents=effective_explicit_agents)
 
 profile_name = preset["profile"]
-allow_director_scaling = bool(preset.get("allow_director_scaling", True)) and effective_explicit_agents is None
+allow_director_scaling = bool(preset.get("allow_director_scaling", True)) and effective_explicit_agents is None and not is_explicit_focused
 run_t0 = time.monotonic()
 
 default_competitors = int(preset["competitors"])
 competitors_count = (
     len(preplanned_tracks)
     if fast_start_enabled
-    else (max(2, int(explicit_agents_arg)) if explicit_agents_arg is not None else max(2, default_competitors))
+    else (
+        1
+        if (is_explicit_focused and explicit_agents_arg is None)
+        else (
+            max(1 if is_explicit_focused else 2, int(explicit_agents_arg))
+            if explicit_agents_arg is not None
+            else max(2, default_competitors)
+        )
+    )
 )
 max_rounds = max(1, int(preset["max_rounds"] if args.get("max_rounds") is None else args["max_rounds"]))
 target_score = int(args.get("target_score", preset["target_score"]))
-judges_count = max(1, int(preset["judges_count"] if args.get("judges_count") is None else args["judges_count"]))
+explicit_judges_arg = args.get("judges_count")
+judges_count = max(1, int(preset["judges_count"] if explicit_judges_arg is None else explicit_judges_arg))
 enable_grounding = arena_core.resolve_grounding_enabled(
     preset["enable_grounding"],
     explicit_enable_grounding=args.get("enable_grounding"),
@@ -292,6 +310,60 @@ _agent_seq = 0
 
 def emit_live(event_type, payload=None):
     arena_core.append_live_event(run_id, event_type, payload=payload, runs_dir=runs_dir)
+
+
+run_dir = os.path.dirname(arena_core.get_checkpoint_path(run_id, runs_dir=runs_dir))
+jury_notes_path = os.path.join(run_dir, "jury_notes.jsonl")
+_final_render_seq = 0
+_last_final_render_sig = None
+
+
+def maybe_emit_final_render_ready(candidate, stage_id, round_num):
+    global _final_render_seq, _last_final_render_sig
+    raw_arts = (candidate.get("rendered_artifacts") or []) if isinstance(candidate, dict) else []
+    if not raw_arts:
+        return None
+    verified = []
+    seen = set()
+    for raw_a in arena_core._dedupe_str_list(raw_arts):
+        abs_a = arena_core._resolve_workspace_file(raw_a, cwd)
+        if not abs_a or not os.path.isfile(abs_a):
+            continue
+        try:
+            st = os.stat(abs_a)
+            if st.st_size <= 0:
+                continue
+        except OSError:
+            continue
+        canon = os.path.normcase(os.path.realpath(abs_a))
+        if canon not in seen:
+            seen.add(canon)
+            verified.append((abs_a, int(st.st_mtime_ns), int(st.st_size)))
+    selected = arena_core.select_final_render_artifacts([x[0] for x in verified])
+    if not selected:
+        return None
+    meta_by_path = {x[0]: (x[1], x[2]) for x in verified}
+    sig = tuple((os.path.normcase(os.path.realpath(p)), meta_by_path.get(p, (0, 0))) for p in selected)
+    if sig == _last_final_render_sig:
+        return None
+    _last_final_render_sig = sig
+    _final_render_seq += 1
+    primary_path = selected[0]
+    primary_ext = os.path.splitext(primary_path)[1].lower()
+    kind = "video" if primary_ext in arena_core.FINAL_RENDER_VIDEO_EXTS else "image"
+    revision = f"r{int(round_num)}_v{_final_render_seq}"
+    payload = {
+        "stage_id": str(stage_id),
+        "round": int(round_num),
+        "revision": revision,
+        "kind": kind,
+        "primary_path": primary_path,
+        "artifacts": selected,
+        "rendered_artifacts": selected,
+        "count": len(selected),
+    }
+    emit_live("final_render_ready", payload)
+    return payload
 
 
 def next_agent_key(stage_id):
@@ -949,9 +1021,6 @@ def _deliverable_text(candidate):
 
 
 git_enabled = apply_to_workspace and git_safety and arena_core.is_git_repo(cwd)
-requested_execution_mode = str(args.get("execution_mode", "auto") or "auto").strip().lower()
-if requested_execution_mode not in ("auto", "compete", "parallel_builders"):
-    requested_execution_mode = "auto"
 fast_start_pack = (
     arena_core.build_fast_start_director_pack(
         raw_task=raw_task,
@@ -979,6 +1048,8 @@ exec_plan = arena_core.resolve_execution_mode(
     director_mode=fast_start_pack.get("execution_mode") if fast_start_pack else None,
 )
 execution_mode = exec_plan["mode"]
+if execution_mode == "focused" and competitors_count == 1 and explicit_judges_arg is None and judges_count < 2:
+    judges_count = 2
 git_root = arena_core.get_git_root(cwd) if git_enabled else None
 temp_git_dir = tempfile.mkdtemp(prefix="arena_git_") if git_enabled else None
 temp_git_index = os.path.join(temp_git_dir, "index") if temp_git_dir else None
@@ -1095,7 +1166,7 @@ try:
             "selected_mcp_servers": {"type": "array", "items": {"type": "string"}},
             "must_haves": {"type": "array", "items": {"type": "string"}},
             "verification_checks": {"type": "array", "items": {"type": "string"}},
-            "execution_mode": {"type": "string", "enum": ["compete", "parallel_builders"]},
+            "execution_mode": {"type": "string", "enum": ["compete", "parallel_builders", "focused"]},
             "shared_contracts": {"type": "array", "items": {"type": "string"}},
             "angles": {
                 "type": "array",
@@ -1166,7 +1237,11 @@ try:
             f"(no artificial ceiling: use 2-3 for a focused fix, 4-6 for a feature/UI, or 8-20+ when a "
             f"multi-module project genuinely benefits from dedicated parallel specialists; baseline hint: {competitors_count}){angles_hint}."
             if allow_director_scaling
-            else f"4. Design exactly {competitors_count} radically distinct competing tracks/specialists in `angles`{angles_hint}."
+            else (
+                f"4. Design exactly 1 deeply specified focused specialist track in `angles` with explicit owned_scope, do_not_touch, and deliverable_contract{angles_hint}."
+                if competitors_count == 1
+                else f"4. Design exactly {competitors_count} radically distinct competing tracks/specialists in `angles`{angles_hint}."
+            )
         )
         preplanned_hint_block = ""
         if fast_start_needs_sharpen and preplanned_tracks:
@@ -1223,7 +1298,7 @@ Scoping Instructions
 2. Synthesize a dense look_dev_and_anti_slop (palette/tone/craft/audience + banned cliches): RAW USER REQUEST always takes absolute precedence; when the user does not lock a specific aesthetic, anchor Look-Dev in current flagship studio aesthetics (Apple, Google, Linear, Pixar, Awwwards SOTD) rather than dated templates. Also synthesize skills_playbook (max 15 crisp actionable rules).
 3. Define verifiable must_haves (max 8) and concrete objective verification_checks (max 6, including mandatory visual PNG/capture inspection whenever producing visual UI, video, 3D, game, or brand assets).
 {scaling_rule} For every track in angles, populate concise disjoint owned_scope, do_not_touch, and deliverable_contract fields so concurrent specialists never collide or duplicate work.
-5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys so isolated builders never drift; otherwise set "compete" and shared_contracts: [].
+5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys so isolated builders never drift; set "focused" when designing 1 single-specialist track; otherwise set "compete" and shared_contracts: [].
 6. Populate concise goal_title (4 to 8 words reformulating the core goal cleanly, never echoing file paths or prefixes) and goal_subtitle (1 crisp line <= 14 words summarizing scope/outcome).
 7. Strictly ZERO em-dashes or en-dashes. Write concise, crystal-clear English (preserving any target language explicitly requested in User Request). Do NOT use raw Markdown hashes (#, ##) or ** bold wrappers in fields.
 """
@@ -1305,7 +1380,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                     for i, p in enumerate(preplanned_tracks)
                     for da in [da_map.get(arena_core.normalize_text(p.get("name") or "")) or (da_list[i] if i < len(da_list) else {})]
                 ]
-                director_pack["angles"] = merged if len(merged) >= 2 else list(fast_start_pack.get("angles") or [])
+                director_pack["angles"] = merged if len(merged) >= 1 else list(fast_start_pack.get("angles") or [])
                 director_pack.setdefault("execution_mode", fast_start_pack.get("execution_mode") or execution_mode)
         elif fast_start_pack:
             director_pack = fast_start_pack
@@ -1366,6 +1441,9 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     if (fast_start_enabled or allow_director_scaling) and len(raw_angles) >= 2:
         angles = raw_angles
         competitors_count = len(angles)
+    elif (fast_start_enabled or is_explicit_focused) and len(raw_angles) == 1:
+        angles = raw_angles
+        competitors_count = 1
     else:
         angles = raw_angles[:competitors_count]
         while len(angles) < competitors_count:
@@ -1385,9 +1463,14 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     execution_mode = exec_plan["mode"]
     is_parallel_builders = execution_mode == "parallel_builders"
+    is_focused_single = execution_mode == "focused" and len(angles) == 1
+    if is_focused_single and explicit_judges_arg is None and judges_count < 2:
+        judges_count = 2
     _can_disjoint = is_parallel_builders and apply_to_workspace and workspace_mode == "inherit"
     disjoint_check = arena_core.are_track_scopes_disjoint(angles, cwd) if _can_disjoint else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
     direct_disjoint_write = bool(_can_disjoint and (disjoint_check or {}).get("disjoint"))
+    focused_scope_check = arena_core.are_track_scopes_disjoint(angles, cwd) if (is_focused_single and apply_to_workspace) else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
+    focused_resolved_paths = list(focused_scope_check.get("resolved_paths") or []) if focused_scope_check.get("disjoint") else []
     if direct_disjoint_write:
         exec_plan = arena_core.resolve_execution_mode(
             raw_task,
@@ -1401,7 +1484,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         )
     comp_workspace = (
         exec_plan["effective_workspace"]
-        if is_parallel_builders
+        if (is_parallel_builders or is_focused_single)
         else (workspace_mode if apply_to_workspace else "inherit")
     )
     heavy_local = apply_to_workspace and comp_workspace in ("branch", "share")
@@ -1434,6 +1517,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     inline_req_block = f"\nMust-Haves\n{must_haves_inline_md}\n\nVerification Checks\n{verification_checks_inline_md}\n"
     opt_brief_line = f"- Optional deep reference (skip unless needed): {brief_file_path}"
     speed_rule_worker = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules inline here) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
+    speed_rule_focused = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read or edit do_not_touch files; batch read_file; NO scratch clones; run verification tests, lint, and silent QA ONCE in 1-2 combined commands with explicit bounded timeouts."
     speed_rule_lead = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; inspect ONLY edited line ranges and cross-module glue (never re-read whole untouched files); batch read_file; combine final syntax/build/tests/hygiene into 1-2 shell commands ONCE with explicit bounded timeouts."
     speed_rule_judge = "Stage 0/1 rules/criteria are inline; skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; audit from 0-token preflight probes, Changed Lines Digest/diff file, and PNG read_file first (only open full source files on suspicious lines); NEVER re-run heavy builds/tests/renders; keep every check bounded."
     goal_line = (
@@ -1476,7 +1560,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     telemetry.add_declared_tools(director_pack.get("selected_mcp_servers") or [])
     log(
-        f"Stage 1 done: {len(angles)} parallel tracks (mode={execution_mode}, workspace={comp_workspace}, "
+        f"Stage 1 done: {len(angles)} {'focused track' if is_focused_single else 'parallel tracks'} (mode={execution_mode}, workspace={comp_workspace}, "
         f"wave size {wave_size}), {len(director_pack['selected_skills'])} skills, "
         f"{len(grounding_dossier['verified_references'])} verified references."
     )
@@ -1484,7 +1568,11 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     pre_run_nongit_backup = list(state.get("pre_run_nongit_backup") or [])
     pre_run_nongit_inventory = state.get("pre_run_nongit_inventory")
     best_nongit_inventory = state.get("best_nongit_inventory", pre_run_nongit_inventory)
-    nongit_backup_scopes = list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else None
+    nongit_backup_scopes = (
+        list(disjoint_check.get("resolved_paths") or [])
+        if direct_disjoint_write
+        else (list(focused_resolved_paths) if focused_resolved_paths else None)
+    )
     nongit_inventory_scopes = state.get("nongit_inventory_scopes")
     if apply_to_workspace and backup_safety and not git_enabled and not state.get("champion_v1"):
         pre_bak_dir = os.path.join(
@@ -1529,20 +1617,28 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     # STAGE 2: FULL PARALLEL COMPETITION / BUILDERS WAVES + HIERARCHICAL INTEGRATION + SYNTHESIS
     # -----------------------------------------------------------------------
     phase(
-        "2. Parallel Module Builders & Lead Integration"
-        if is_parallel_builders
-        else "2. Parallel Squad Competition & Champion Synthesis"
+        "2. Focused Single Specialist"
+        if is_focused_single
+        else (
+            "2. Parallel Module Builders & Lead Integration"
+            if is_parallel_builders
+            else "2. Parallel Squad Competition & Champion Synthesis"
+        )
     )
     emit_live(
         "phase_started",
         {
             "stage_id": "stage_2_compete",
-            "stage_label": "Parallel Module Builders" if is_parallel_builders else "Parallel Squad Tracks",
+            "stage_label": "Focused Specialist" if is_focused_single else ("Parallel Module Builders" if is_parallel_builders else "Parallel Squad Tracks"),
             "progress_pct": 32,
             "detail_fr": (
-                f"Building {len(angles)} disjoint modules in parallel ({comp_workspace} workspace)"
-                if is_parallel_builders
-                else f"Launching {len(angles)} parallel specialists in waves of {wave_size}"
+                f"Executing focused specialist '{angles[0]['name']}' directly on workspace"
+                if is_focused_single
+                else (
+                    f"Building {len(angles)} disjoint modules in parallel ({comp_workspace} workspace)"
+                    if is_parallel_builders
+                    else f"Launching {len(angles)} parallel specialists in waves of {wave_size}"
+                )
             ),
         },
     )
@@ -1592,7 +1688,40 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         ],
     }
 
-    def _stage2_write_rule(parallel_mode, ws, direct_disjoint=False):
+    focused_specialist_schema = {
+        "type": "object",
+        "properties": {
+            **competitor_schema["properties"],
+            "files_touched": {"type": "array", "items": {"type": "string"}},
+            "rendered_artifacts": {"type": "array", "items": {"type": "string"}},
+            "ab_variants": champion_schema["properties"]["ab_variants"],
+            "self_checks_run": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "angle_name",
+            "summary",
+            "key_decisions",
+            "solution",
+            "strengths",
+            "files_touched",
+            "rendered_artifacts",
+            "self_checks_run",
+        ],
+    }
+
+    def _stage2_write_rule(parallel_mode, ws, direct_disjoint=False, focused_mode=False, can_apply=False):
+        if focused_mode and can_apply:
+            return (
+                "FOCUSED DIRECT DISK WRITE MODE (backup saved): Implement your complete solution directly on disk "
+                "strictly inside `owned_scope` (NEVER read or edit `do_not_touch`), run verification tests/lint/silent QA "
+                "ONCE at the end (100% silent, 0 visible windows), populate `files_touched`, `rendered_artifacts`, and "
+                "`self_checks_run`, and return exact changed paths, checks, and concise details in `solution`."
+            )
+        if focused_mode:
+            return (
+                "FOCUSED READ-ONLY MODE: Do NOT modify workspace files; deliver the complete publication-grade output "
+                "in `solution` with `files_touched: []`, any rendered preview paths in `rendered_artifacts`, and checks in `self_checks_run`."
+            )
         if parallel_mode and ws == "inherit" and direct_disjoint:
             return "DIRECT DISJOINT DISK WRITE MODE (backup saved): Edit ONLY `owned_scope` files on disk, NEVER read or edit `do_not_touch`/siblings; run at most 1 fast syntax check (NO VM/Playwright test harnesses, NO scratch clones/full builds). In `solution` (< 600 words), list exact edited paths, changed line ranges/symbols, and syntax check output (no giant diffs)."
         if parallel_mode and ws != "inherit":
@@ -1627,14 +1756,44 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     ab_visual_decision = state.get("ab_visual_decision")
     visual_ab_dir = os.path.join(runs_dir, run_id, "visual_ab")
 
-    if state.get("champion_v1"):
+    s2_resumed = bool(state.get("champion_v1"))
+    if s2_resumed:
         best_champion = state["champion_v1"]
         total_succeeded = state.get("competitors_succeeded", len(angles))
         waves_run = max(1, waves_run)
         log("Stage 2 resumed from checkpoint.")
-    else:
+    if not s2_resumed:
+        visual_artifact_rule = (
+            "MANDATORY VISUAL PROOF (100% SILENT): Because this is a visual studio modifying the workspace, "
+            "you MUST render real visual proof files on disk silently (headless Playwright/Chrome DevTools, "
+            "Blender --background, ffmpeg look, or SVG->PNG, ZERO visible window), visually inspect them with "
+            "`read_file`, and list their exact file paths in `rendered_artifacts` (otherwise Stage 3 caps score at 80/100)."
+            if require_visual_proof
+            else "Put any generated image/video/SVG/PDF preview paths in `rendered_artifacts` (or [] if pure text/code)."
+        )
+        if enable_visual_ab:
+            os.makedirs(visual_ab_dir, exist_ok=True)
+            visual_ab_rule = (
+                f"REAL-PIXEL VISUAL A/B PROTOTYPING (SILENT): When designing a visual screen, hero, logo, 3D lookdev, "
+                f"or visual layout, silently render 2 genuinely distinct flagship visual variants (A and B, headless/offscreen, "
+                f"0 visible window) as PNGs inside `{visual_ab_dir}` (outside the target Git repo), inspect both via `read_file`, "
+                f"apply the stronger direction in the workspace, and return both in `ab_variants` "
+                f"([{{'label':'A','concept':'...','artifact_path':'...'}}, {{'label':'B',...}}]). "
+                f"If the task is purely non-visual logic inside a visual repo, return `ab_variants: []`."
+            )
+        else:
+            visual_ab_rule = "Return `ab_variants: []`."
+        video_fast_rule = (
+            "VIDEO KEYFRAMES-FIRST RULE: In this Champion v1 pass BEFORE Jury approval, render ONLY crisp "
+            "keyframes + a multi-scene contact sheet (or fast low-res preview, ~1-2 min) so the Jury validates "
+            "framing, typography, rhythm, and DA first. Do NOT run the heavy 60fps full MP4 export until final approval."
+            if is_video_studio
+            else ""
+        )
         if apply_to_workspace:
             workspace_dirty_unverified = True
+        focused_followup_block = await poll_live_followups("stage_2_compete") if is_focused_single else ""
+        focused_jury_notes_block = arena_core.format_jury_notes_block(arena_core.load_jury_notes(run_dir)) if is_focused_single else ""
         all_candidates = []
         stalled_or_failed_tracks = []
         pending_angles = list(angles)
@@ -1662,8 +1821,14 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 },
             )
 
-            comp_write_rule = _stage2_write_rule(is_parallel_builders, comp_workspace, direct_disjoint=direct_disjoint_write)
-            word_cap_hint = "600 words" if direct_disjoint_write else ("2,200 words" if is_parallel_builders else "1,200 words")
+            comp_write_rule = _stage2_write_rule(
+                is_parallel_builders,
+                comp_workspace,
+                direct_disjoint=direct_disjoint_write,
+                focused_mode=is_focused_single,
+                can_apply=apply_to_workspace,
+            )
+            word_cap_hint = "600 words" if direct_disjoint_write else ("1,400 words" if is_focused_single else ("2,200 words" if is_parallel_builders else "1,200 words"))
 
             async def run_comp(indexed_angle):
                 idx, a = indexed_angle
@@ -1693,18 +1858,37 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 )
                 look_dev_snippet = arena_core.truncate_clean_boundary(look_dev_plain, 650)
                 worker_header = (
-                    f"Role: Parallel Module Builder · {a['name']}\n\n"
-                    "Implement and verify ONLY your assigned module strictly inside your owned scope, honoring every shared contract."
-                    if is_parallel_builders
-                    else f"Role: Specialist · {a['name']}\n\n"
-                    "Deliver a sharp, non-generic solution honoring every ownership boundary and constraint."
+                    f"Role: Focused Specialist · {a['name']}\n\n"
+                    "Implement and verify this assignment end-to-end strictly inside your owned scope; your verified output proceeds directly to the independent Jury."
+                    if is_focused_single
+                    else (
+                        f"Role: Parallel Module Builder · {a['name']}\n\n"
+                        "Implement and verify ONLY your assigned module strictly inside your owned scope, honoring every shared contract."
+                        if is_parallel_builders
+                        else f"Role: Specialist · {a['name']}\n\n"
+                        "Deliver a sharp, non-generic solution honoring every ownership boundary and constraint."
+                    )
                 )
                 curated_vocab_block = ("\n" + curated_vocab_md.strip() + "\n") if curated_vocab_md else ""
                 grounding_block = ("\n" + grounding_md.strip() + "\n") if grounding_md else ""
+                focused_top_block = f"{focused_followup_block}{focused_jury_notes_block}" if is_focused_single else ""
+                focused_req_block = inline_req_block if is_focused_single else fallback_mission_block
+                focused_proof_lines = [
+                    f"- Goal: {goal_line}",
+                    f"- Visual proof: {visual_artifact_rule}",
+                    f"- Visual A/B: {visual_ab_rule}",
+                ]
+                if video_fast_rule:
+                    focused_proof_lines.append(f"- Video keyframes-first: {video_fast_rule}")
+                focused_proof_lines.append(
+                    f"- Live jury notes check: Before any heavy final render and before finish, check {jury_notes_path} via read_file if present."
+                )
+                focused_proof_block = ("\nExecution & Proof Rules\n" + "\n".join(focused_proof_lines) + "\n") if is_focused_single else ""
+                active_speed_rule = speed_rule_focused if is_focused_single else speed_rule_worker
                 return await safe_run_agent(
                     "stage_2_compete",
                     f"""{worker_header}
-
+{focused_top_block}
 Assignment
 - Track: {a['name']}
 - Strategy: {strategy_plain}
@@ -1715,25 +1899,29 @@ Assignment
 {worker_workspace_block}
 Deliverable Contract
 {deliverable_contract}
-{fallback_mission_block}{scoped_contracts_block}
+{focused_req_block}{scoped_contracts_block}{focused_proof_block}
 Look-Dev & Quality Bar
 {look_dev_snippet}
 {curated_vocab_block}{grounding_block}
 Working Rules
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
-{speed_rule_worker}
+{active_speed_rule}
 - DON'T violate workspace write rules or dump whole files/boilerplate. INSTEAD follow: {comp_write_rule} Keep solution under {word_cap_hint} with exact patches/decisions and 3 to 6 sharpest items in key_decisions. BECAUSE concise diffs prevent context truncation during synthesis.
 - DON'T guess unseen interfaces or emit em-dashes/en-dashes. INSTEAD inspect real files before referencing symbols, report any missing contract explicitly, and keep zero long dashes. BECAUSE fabricated APIs or dash leaks trigger automatic Jury rejection.
 """,
-                    competitor_schema,
-                    role=f"W{w_idx} · {a['name']}",
+                    focused_specialist_schema if is_focused_single else competitor_schema,
+                    role=f"Focused · {a['name']}" if is_focused_single else f"W{w_idx} · {a['name']}",
                     workspace=comp_workspace,
                     model=model_tier,
-                    retries=0,
+                    retries=1 if is_focused_single else 0,
                     detail_fr=(
-                        f"Building module '{a['name']}' in parallel"
-                        if is_parallel_builders
-                        else f"Exploring '{a['name']}' in parallel"
+                        f"Executing focused specialist '{a['name']}'"
+                        if is_focused_single
+                        else (
+                            f"Building module '{a['name']}' in parallel"
+                            if is_parallel_builders
+                            else f"Exploring '{a['name']}' in parallel"
+                        )
                     ),
                 )
 
@@ -1788,6 +1976,36 @@ Working Rules
             prefix="track",
             runs_dir=runs_dir,
         )
+        if is_focused_single:
+            spec_val = arena_core.sanitize_payload_dashes(all_candidates[0])
+            spec_name = spec_val.get("angle_name") or angles[0].get("name") or "Focused Specialist"
+            spec_files = list(spec_val.get("files_touched") or [])
+            if not spec_files and apply_to_workspace and focused_resolved_paths:
+                spec_files = arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=focused_resolved_paths,
+                    exclude_dirs=[runs_dir],
+                    max_files=64,
+                )
+            spec_deliv = spec_val.get("solution") or spec_val.get("deliverable") or spec_val.get("summary") or ""
+            best_champion = arena_core.sanitize_payload_dashes({
+                "summary": spec_val.get("summary") or "",
+                "merged_from": [spec_name],
+                "deliverable": spec_deliv,
+                "files_touched": spec_files,
+                "rendered_artifacts": list(spec_val.get("rendered_artifacts") or []),
+                "ab_variants": list(spec_val.get("ab_variants") or []),
+                "self_checks_run": list(spec_val.get("self_checks_run") or []),
+            })
+            arena_core.write_champion_deliverable_file(
+                run_id,
+                best_champion,
+                label="champion_r1",
+                runs_dir=runs_dir,
+                min_chars=0,
+            )
+
+    if not s2_resumed and not is_focused_single:
 
         # Parallel intermediate group synthesis/integration (groups of 8-10):
         # > 18 in direct_disjoint_write mode (code is already on disk + reports are tiny), > 10 otherwise.
@@ -1906,36 +2124,6 @@ Constraints & Isolation
             },
         )
 
-        visual_artifact_rule = (
-            "MANDATORY VISUAL PROOF (100% SILENT): Because this is a visual studio modifying the workspace, "
-            "you MUST render real visual proof files on disk silently (headless Playwright/Chrome DevTools, "
-            "Blender --background, ffmpeg look, or SVG->PNG, ZERO visible window), visually inspect them with "
-            "`read_file`, and list their exact file paths in `rendered_artifacts` (otherwise Stage 3 caps score at 80/100)."
-            if require_visual_proof
-            else "Put any generated image/video/SVG/PDF preview paths in `rendered_artifacts` (or [] if pure text/code)."
-        )
-
-        if enable_visual_ab:
-            os.makedirs(visual_ab_dir, exist_ok=True)
-            visual_ab_rule = (
-                f"REAL-PIXEL VISUAL A/B PROTOTYPING (SILENT): When designing a visual screen, hero, logo, 3D lookdev, "
-                f"or visual layout, silently render 2 genuinely distinct flagship visual variants (A and B, headless/offscreen, "
-                f"0 visible window) as PNGs inside `{visual_ab_dir}` (outside the target Git repo), inspect both via `read_file`, "
-                f"apply the stronger direction in the workspace, and return both in `ab_variants` "
-                f"([{{'label':'A','concept':'...','artifact_path':'...'}}, {{'label':'B',...}}]). "
-                f"If the task is purely non-visual logic inside a visual repo, return `ab_variants: []`."
-            )
-        else:
-            visual_ab_rule = "Return `ab_variants: []`."
-
-        video_fast_rule = (
-            "VIDEO KEYFRAMES-FIRST RULE: In this Champion v1 pass BEFORE Jury approval, render ONLY crisp "
-            "keyframes + a multi-scene contact sheet (or fast low-res preview, ~1-2 min) so the Jury validates "
-            "framing, typography, rhythm, and DA first. Do NOT run the heavy 60fps full MP4 export until final approval."
-            if is_video_studio
-            else ""
-        )
-
         synth_action = (
             "All builders ALREADY edited disjoint `owned_scope` files on disk. Batch-read their reports and ONLY the changed line ranges/cross-module glue (never re-read whole untouched files or re-type code), reconcile glue, run final syntax/build/tests/silent QA ONCE in 1-2 combined commands, list all modified paths in `files_touched` and proofs in `rendered_artifacts`."
             if direct_disjoint_write
@@ -1972,6 +2160,7 @@ Constraints & Isolation
                 + "\n"
             )
         synth_followup_block = await poll_live_followups("stage_2_synth")
+        synth_jury_notes_block = arena_core.format_jury_notes_block(arena_core.load_jury_notes(run_dir))
 
         synth_header = (
             f"Role: Lead Integrator (Champion v1 · Direct Disk Integration)\n\n"
@@ -1989,7 +2178,7 @@ Constraints & Isolation
         synth_res = await safe_run_agent(
             "stage_2_synth",
             f"""{synth_header}
-{synth_followup_block}
+{synth_followup_block}{synth_jury_notes_block}
 Execution Mandate
 {synth_action}
 - Goal: {goal_line}
@@ -2006,6 +2195,7 @@ Execution Mandate
 Constraints & Isolation
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
 {speed_rule_lead}
+- Live jury notes check: Before any heavy final render (e.g. MP4 export) and before finish, check {jury_notes_path} via read_file if present (and inspect any attachment paths via read_file) so live remarks fold into this pass without double renders.
 - DON'T rely on summaries, loop builds mid-patch, or spawn visible windows. INSTEAD batch-read track files above, honor follow-ups, integrate cleanly, and run tests, builds, and silent captures ONCE at the end. BECAUSE single-pass silent QA cuts wall time.
 - DON'T claim unverified proofs or ship em-dashes/en-dashes or personal user paths. INSTEAD list exact files_touched, visually inspect every PNG in rendered_artifacts via read_file, and keep 0 long dashes and portable paths. BECAUSE deterministic preflight probes cap missing proofs at 80/100 and anti-patterns at 75/100.
 """,
@@ -2043,6 +2233,8 @@ Constraints & Isolation
                 "ab_variants": [],
                 "self_checks_run": [],
             })
+
+    if not s2_resumed:
 
         # Real-Pixel Visual A/B Selector when >= 2 verified PNGs exist on disk
         if enable_visual_ab:
@@ -2117,7 +2309,13 @@ Choose the strongest pixel direction and list up to 3 micro-details worth borrow
         state["competitors_succeeded"] = total_succeeded
         state["waves_run"] = waves_run
         persist_state(run_id, state)
-        log(f"Champion v1 merged from {len(all_candidates)} tracks ({total_succeeded} succeeded, {total_failed} isolated errors).")
+        log(
+            f"Champion v1 ready directly from focused specialist '{best_champion['merged_from'][0]}' (skipped Group Synthesis & Lead Integrator merge)."
+            if is_focused_single
+            else f"Champion v1 merged from {len(all_candidates)} tracks ({total_succeeded} succeeded, {total_failed} isolated errors)."
+        )
+
+    maybe_emit_final_render_ready(best_champion, "stage_2_compete" if is_focused_single else "stage_2_synth", 0)
 
     # -----------------------------------------------------------------------
     # STAGE 3: 0-TOKEN PREFLIGHT + HYBRID JURY + VISION-FIRST IMPROVER + GIT SAFETY
@@ -2250,6 +2448,8 @@ Constraints & Isolation
 
     effective_max_rounds = max_rounds
     express_r3_used = False
+    jury_note_extra_rounds = 0
+    pending_jury_fix_round = False
     round_idx = start_round
     bench_standards_bullet = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
     while round_idx <= effective_max_rounds:
@@ -2307,6 +2507,26 @@ Constraints & Isolation
             deliverable_file_path=champ_file_path,
         )
 
+        maybe_emit_final_render_ready(current_candidate, f"stage_3_r{round_idx}_judge", round_idx)
+        round_jury_notes = arena_core.load_jury_notes(run_dir)
+        queued_before_judge = [n for n in round_jury_notes if n.get("status") == "queued"]
+        if queued_before_judge:
+            queued_ids = [n["id"] for n in queued_before_judge]
+            arena_core.mark_jury_notes_status(run_dir, queued_ids, "seen_by_jury")
+            round_jury_notes = arena_core.load_jury_notes(run_dir)
+            emit_live(
+                "jury_notes_seen",
+                {
+                    "round": round_idx,
+                    "stage_id": f"stage_3_r{round_idx}_judge",
+                    "note_ids": queued_ids,
+                    "count": len(queued_ids),
+                },
+            )
+            log(f"[JURY-NOTES] Marked {len(queued_ids)} queued Jury note(s) as seen_by_jury before Round {round_idx} Judge.")
+        active_judge_notes = [n for n in round_jury_notes if n.get("status") != "resolved"]
+        judge_jury_notes_block = arena_core.format_jury_notes_block(active_judge_notes)
+
         if judges_count == 1:
             combined_prompt = f"""Role: Full Jury Judge (Round {round_idx}/{effective_max_rounds})
 
@@ -2322,7 +2542,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
 - Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{worker_workspace_block}{compact_contracts_block}
+{inline_req_block}{judge_jury_notes_block}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -2355,7 +2575,7 @@ Scoring Rules & Constraints
 
 {delta_note}
 {opt_brief_line}
-
+{judge_jury_notes_block}
 {preflight_md}
 {candidate_md}
 
@@ -2383,7 +2603,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict world benchmark required: {strict_world_benchmark}.
 - Animation & opportunistic probes: Any choppy low-frame slideshow (< 20 frames or < 15 fps) on an animation/mascot/video request is a hard blocker; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
+{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -2489,7 +2709,19 @@ Scoring Rules & Constraints
         telemetry.record_round_caps(ranking)
 
         git_action = "none"
-        if round_idx == 1 or ranking["rank_tuple"] > best_rank_tuple:
+        benchmark_gate_ok = ranking["all_benchmarks_passed"] if strict_world_benchmark else True
+        round_meets_target = bool(
+            ranking["min_score"] >= target_score
+            and ranking["blocking_total"] == 0
+            and benchmark_gate_ok
+        )
+        keep_candidate = bool(
+            round_idx == 1
+            or ranking["rank_tuple"] > best_rank_tuple
+            or (pending_jury_fix_round and (round_meets_target or ranking["rank_tuple"] >= best_rank_tuple))
+        )
+        pending_jury_fix_round = False
+        if keep_candidate:
             decision = "KEEP"
             best_rank_tuple = ranking["rank_tuple"]
             best_min_score = ranking["min_score"]
@@ -2512,6 +2744,7 @@ Scoring Rules & Constraints
                 bak_paths = arena_core._dedupe_str_list(
                     list(current_candidate.get("files_touched") or [])
                     + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [])
+                    + (list(focused_resolved_paths) if is_focused_single else [])
                 )
                 saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir, exclude_dirs=[runs_dir])
                 best_nongit_inventory = arena_core.snapshot_workspace_inventory(
@@ -2588,22 +2821,63 @@ Scoring Rules & Constraints
         state["best_nongit_inventory"] = best_nongit_inventory
         persist_state(run_id, state)
 
-        benchmark_gate_ok = ranking["all_benchmarks_passed"] if strict_world_benchmark else True
-        if ranking["min_score"] >= target_score and ranking["blocking_total"] == 0 and benchmark_gate_ok:
-            log(f"World-class target reached (>= {target_score}/100, 0 blockers) on Round {round_idx}!")
-            break
+        post_judge_notes = arena_core.load_jury_notes(run_dir)
+        unseen_queued_notes = [n for n in post_judge_notes if n.get("status") == "queued"]
+        held_for_jury_notes = False
+
+        if round_meets_target:
+            if not unseen_queued_notes:
+                to_resolve_ids = [
+                    n["id"]
+                    for n in post_judge_notes
+                    if n.get("status") in ("seen_by_jury", "applying")
+                ]
+                if to_resolve_ids and decision == "KEEP":
+                    arena_core.mark_jury_notes_status(run_dir, to_resolve_ids, "resolved")
+                    emit_live(
+                        "jury_notes_resolved",
+                        {
+                            "round": round_idx,
+                            "note_ids": to_resolve_ids,
+                            "count": len(to_resolve_ids),
+                        },
+                    )
+                    log(f"[JURY-NOTES] Verified and marked {len(to_resolve_ids)} Jury note(s) resolved on Round {round_idx}.")
+                log(f"World-class target reached (>= {target_score}/100, 0 blockers) on Round {round_idx}!")
+                break
+            held_for_jury_notes = True
+            unseen_ids = [n["id"] for n in unseen_queued_notes]
+            emit_live(
+                "jury_notes_hold_approval",
+                {
+                    "round": round_idx,
+                    "note_ids": unseen_ids,
+                    "count": len(unseen_ids),
+                },
+            )
+            log(
+                f"[JURY-NOTES] Holding approval after Round {round_idx}: "
+                f"{len(unseen_ids)} unseen queued note(s) arrived mid-round; running targeted fix pass."
+            )
 
         wall_elapsed_s = time.monotonic() - run_t0
-        if max_wall_minutes is not None and max_wall_minutes > 0.0 and wall_elapsed_s >= max_wall_minutes * 60.0:
+        if not held_for_jury_notes and max_wall_minutes is not None and max_wall_minutes > 0.0 and wall_elapsed_s >= max_wall_minutes * 60.0:
             log(f"Wall-time budget reached ({wall_elapsed_s / 60.0:.1f} min >= {max_wall_minutes:.0f} min); stopping cleanly on best champion.")
             break
-        if stagnation_count >= 2:
+        if not held_for_jury_notes and not unseen_queued_notes and stagnation_count >= 2:
             log("Stagnation guard (>= 2 non-improving rounds); stopping on best champion.")
             break
 
         if round_idx == effective_max_rounds:
             kept_ranking = best_ranking or ranking
-            if round_idx >= 2 and not express_r3_used and arena_core.should_run_express_round_3(
+            if unseen_queued_notes and jury_note_extra_rounds < 3:
+                jury_note_extra_rounds += 1
+                effective_max_rounds += 1
+                log(
+                    f"[JURY-NOTES] Extending Stage 3 to Round {effective_max_rounds} "
+                    f"(extra pass {jury_note_extra_rounds}/3) for {len(unseen_queued_notes)} unseen queued note(s)."
+                )
+            elif round_idx >= 2 and not express_r3_used and arena_core.should_run_express_round_3(
                 kept_ranking, target_score, profile_name, wall_elapsed_s=wall_elapsed_s, max_wall_minutes=max_wall_minutes
             ):
                 express_r3_used = True
@@ -2614,10 +2888,19 @@ Scoring Rules & Constraints
                 break
 
         # Full-context Vision-First Surgical Improver
-        fix_mode = "CREATIVE_FORK" if stagnation_count >= 1 else "SURGICAL_UPGRADE"
+        fix_mode = (
+            "TARGETED_JURY_FIX"
+            if held_for_jury_notes
+            else ("CREATIVE_FORK" if stagnation_count >= 1 else "SURGICAL_UPGRADE")
+        )
         creative_fork_note = (
             "\nCreative Fork Mandate: The prior surgical tweak stalled or regressed; replace the brittle root cause with a cleaner approach rather than repeating the same patch.\n"
             if fix_mode == "CREATIVE_FORK"
+            else ""
+        )
+        targeted_jury_note = (
+            "\nTargeted Jury Fix Mandate: Quality gates already passed, and fresh Live Jury Notes arrived mid-round. Apply ONLY surgical updates needed to satisfy every active Live Jury Note (inspecting every attachment via read_file) without regressing existing strengths.\n"
+            if held_for_jury_notes
             else ""
         )
         emit_live(
@@ -2626,7 +2909,11 @@ Scoring Rules & Constraints
                 "stage_id": f"stage_3_r{round_idx}_improve",
                 "stage_label": f"Vision-First Surgical Improver (Round {round_idx + 1})",
                 "progress_pct": min(92, base_pct + 9),
-                "detail_fr": "Inspecting captures and fixing every Jury finding surgically",
+                "detail_fr": (
+                    "Applying live Jury notes surgically and refreshing visual deliverables"
+                    if held_for_jury_notes
+                    else "Inspecting captures and fixing every Jury finding surgically"
+                ),
             },
         )
         if decision == "DISCARD" and best_verdicts:
@@ -2705,6 +2992,31 @@ Scoring Rules & Constraints
         )
 
         imp_followup_block = await poll_live_followups(f"stage_3_r{round_idx}_improve")
+        imp_jury_notes = arena_core.load_jury_notes(run_dir)
+        active_imp_notes = [
+            n for n in imp_jury_notes if n.get("status") in ("queued", "seen_by_jury", "applying")
+        ]
+        to_mark_applying = [
+            n["id"] for n in active_imp_notes if n.get("status") in ("queued", "seen_by_jury")
+        ]
+        if to_mark_applying:
+            arena_core.mark_jury_notes_status(run_dir, to_mark_applying, "applying")
+            imp_jury_notes = arena_core.load_jury_notes(run_dir)
+            active_imp_notes = [
+                n for n in imp_jury_notes if n.get("status") in ("queued", "seen_by_jury", "applying")
+            ]
+            emit_live(
+                "jury_notes_applying",
+                {
+                    "round": round_idx + 1,
+                    "stage_id": f"stage_3_r{round_idx}_improve",
+                    "note_ids": to_mark_applying,
+                    "count": len(to_mark_applying),
+                },
+            )
+            log(f"[JURY-NOTES] Marked {len(to_mark_applying)} Jury note(s) as applying before Round {round_idx + 1} Improver.")
+        imp_jury_notes_block = arena_core.format_jury_notes_block(active_imp_notes)
+
         critique_md = arena_core.format_judge_critique_markdown(fix_briefs)
         best_champ_file_path = arena_core.write_champion_deliverable_file(
             run_id,
@@ -2721,7 +3033,7 @@ Scoring Rules & Constraints
         imp_prompt = f"""Role: Surgical Improver (Round {round_idx + 1} · {fix_mode})
 
 Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
-{creative_fork_note}{imp_followup_block}
+{creative_fork_note}{targeted_jury_note}{imp_followup_block}{imp_jury_notes_block}
 {critique_md}{discard_note_block}
 {improver_preflight_md}
 {imp_vision_rule}
@@ -2735,6 +3047,7 @@ Mission & Project Dossier
 Constraints & Execution Rule
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
 {speed_rule_lead}
+- Live jury notes check: Before any heavy final render (e.g. MP4 export) and before finish, re-read {jury_notes_path} via read_file (and inspect any new attachment paths via read_file) so fresh remarks fold into this pass without double renders.
 - DON'T return the prior deliverable unchanged or regress strengths_to_preserve. INSTEAD resolve every blocker, minor polish item, cap trigger, and Live User Follow-Up Steering surgically. BECAUSE regressions trigger automatic Git/backup rollback.
 - DON'T edit visual UI blind, spawn visible windows, or loop heavy builds mid-patch. INSTEAD inspect current PNGs via read_file, apply patches, run the full verification suite ONCE silently (headless, 0 visible windows), and inspect refreshed PNGs via read_file. BECAUSE verified pixels and single-pass QA protect quality and wall budget.
 - DON'T emit em-dashes/en-dashes or personal user paths. INSTEAD keep portable paths and zero long dashes. BECAUSE preflight probes auto-cap anti-patterns at 75/100.
@@ -2768,6 +3081,8 @@ Constraints & Execution Rule
             log("Surgical Improver failed; stopping cleanly on best verified champion.")
             break
         current_candidate = arena_core.sanitize_payload_dashes(imp_res["value"])
+        pending_jury_fix_round = bool(active_imp_notes)
+        maybe_emit_final_render_ready(current_candidate, f"stage_3_r{round_idx}_improve", round_idx + 1)
         state["next_candidate"] = current_candidate
         persist_state(run_id, state)
         round_idx += 1
@@ -2789,11 +3104,13 @@ Constraints & Execution Rule
     if save_memory and collected_lessons:
         memory_saved = arena_core.append_memory_lessons(raw_task, collected_lessons, studios=active_studios)
 
+    _final_unseen_jury = [n for n in arena_core.load_jury_notes(run_dir) if n.get("status") == "queued"]
     final_approved = bool(
         best_verdicts
         and best_min_score >= target_score
         and int((best_ranking or {}).get("blocking_total", 999)) == 0
         and (bool((best_ranking or {}).get("all_benchmarks_passed", False)) if strict_world_benchmark else True)
+        and not _final_unseen_jury
     )
     summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
     blind_audit = {
@@ -2841,6 +3158,9 @@ Constraints & Execution Rule
         "visual_ab_enabled": enable_visual_ab,
         "ab_visual_decision": ab_visual_decision,
         "preflight_final": best_preflight or last_preflight,
+        "final_render_artifacts": arena_core.select_final_render_artifacts(
+            ((best_preflight or last_preflight or {}).get("visual_artifacts") or {}).get("verified") or []
+        ),
         "memory_updated": memory_saved,
         "best_min_score": best_min_score,
         "best_avg_score": best_avg_score,

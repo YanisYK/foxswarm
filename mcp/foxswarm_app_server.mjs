@@ -4,7 +4,7 @@
  * Provides:
  * - Full-screen left sidebar global entrypoint (`com.google.antigravity/ui` -> `global`)
  * - Self-contained offline HTML resource `ui://foxswarm/app.html` (`text/html;profile=mcp-app`)
- * - App-only read-only tools (`foxswarm_list_runs`, `foxswarm_get_run`, `foxswarm_get_chat`, `foxswarm_get_artifact`, `foxswarm_prefs`)
+ * - App-only tools (`foxswarm_list_runs`, `foxswarm_get_run`, `foxswarm_get_chat`, `foxswarm_get_artifact`, `foxswarm_prefs`, `foxswarm_send_jury_note`, `foxswarm_delete_jury_note`)
  *
  * NOTE: Does NOT declare an `aux_pane` entrypoint here so it never duplicates
  * the Sidecar's `+` Right Side Pane entry (`sidecars/foxswarm/sidecar.json`).
@@ -22,7 +22,9 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  addJuryNote,
   closeSummariesDb,
+  deleteJuryNote,
   ensureSqliteReady,
   getAgentChat,
   getConversationTitle,
@@ -63,6 +65,18 @@ const READ_ONLY_ANNOTATIONS = {
 const MUTABLE_PREFS_ANNOTATIONS = {
   readOnlyHint: false,
   destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const MUTABLE_NOTE_CREATE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+const MUTABLE_NOTE_DELETE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
   idempotentHint: true,
   openWorldHint: false,
 };
@@ -236,6 +250,48 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       annotations: MUTABLE_PREFS_ANNOTATIONS,
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'foxswarm_send_jury_note',
+      description: 'Appends a queued Jury review note with optional timecode and attachments for an active run (app-only).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runId: { type: 'string' },
+          text: { type: 'string' },
+          timecode: { type: ['string', 'null'] },
+          attachments: {
+            type: 'array',
+            maxItems: 5,
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                mime: { type: 'string' },
+                dataBase64: { type: 'string' },
+              },
+              required: ['name', 'dataBase64'],
+            },
+          },
+        },
+        required: ['runId'],
+      },
+      annotations: MUTABLE_NOTE_CREATE_ANNOTATIONS,
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'foxswarm_delete_jury_note',
+      description: 'Deletes a queued Jury review note by ID if not yet picked up by the Jury (app-only).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runId: { type: 'string' },
+          noteId: { type: 'string' },
+        },
+        required: ['runId', 'noteId'],
+      },
+      annotations: MUTABLE_NOTE_DELETE_ANNOTATIONS,
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ],
 }));
 
@@ -388,6 +444,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           structuredContent: { error: 'artifact_not_found' },
         };
       }
+      if (art.stream_only) {
+        const payload = {
+          stream_only: true,
+          id: art.id,
+          name: art.name || art.filename,
+          filename: art.filename,
+          mime: art.mime,
+          size: Number(art.size || 0),
+        };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Video artifact ${payload.name} (${payload.mime}) is stream-only over HTTP 206 Range.`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      }
       if (art.error === 'artifact_too_large' || !art.buffer || art.buffer.length > MAX_MCP_ARTIFACT_BYTES) {
         const sizeBytes = Number(art.size ?? art.buffer?.length ?? 0);
         return {
@@ -408,6 +483,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const payload = {
         id: art.id,
         label: art.label,
+        name: art.name || art.filename,
         filename: art.filename,
         mime: art.mime,
         dataUri: art.dataUri,
@@ -419,6 +495,57 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             text: `Loaded artifact ${art.filename} (${art.mime}, ${art.buffer.length} bytes).`,
           },
         ],
+        structuredContent: payload,
+      };
+    }
+
+    if (name === 'foxswarm_send_jury_note') {
+      const res = addJuryNote(String(args.runId || '').trim(), {
+        text: args.text,
+        timecode: args.timecode,
+        attachments: args.attachments,
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: res.message || `Failed to save Jury note (${res.error}).` }],
+          structuredContent: { ok: false, error: res.error },
+        };
+      }
+      const payload = {
+        ok: true,
+        run_id: res.run_id,
+        note: res.note,
+        jury_notes: res.jury_notes,
+      };
+      return {
+        content: [{ type: 'text', text: `Queued Jury note ${res.note.id}.` }],
+        structuredContent: payload,
+      };
+    }
+
+    if (name === 'foxswarm_delete_jury_note') {
+      const res = deleteJuryNote(String(args.runId || '').trim(), String(args.noteId || args.id || '').trim());
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: res.message || `Failed to delete Jury note (${res.error}).` }],
+          structuredContent: {
+            ok: false,
+            error: res.error,
+            ...(res.note_status ? { note_status: res.note_status } : {}),
+          },
+        };
+      }
+      const payload = {
+        ok: true,
+        deleted: true,
+        id: res.id,
+        run_id: res.run_id,
+        jury_notes: res.jury_notes,
+      };
+      return {
+        content: [{ type: 'text', text: `Deleted queued Jury note ${res.id}.` }],
         structuredContent: payload,
       };
     }

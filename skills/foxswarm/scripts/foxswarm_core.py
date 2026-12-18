@@ -105,9 +105,15 @@ VISUAL_ARTIFACT_EXTS = frozenset({
     ".svg",
     ".gif",
     ".mp4",
+    ".webm",
     ".mov",
     ".pdf",
 })
+
+FINAL_RENDER_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov"})
+FINAL_RENDER_IMAGE_EXTS = frozenset({".png", ".webp", ".jpg", ".jpeg", ".gif"})
+FINAL_RENDER_EXTS = FINAL_RENDER_VIDEO_EXTS | FINAL_RENDER_IMAGE_EXTS
+JURY_NOTE_STATUSES = frozenset({"queued", "seen_by_jury", "applying", "resolved"})
 
 TEXT_SCAN_EXTS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -396,24 +402,29 @@ def resolve_execution_mode(
 ):
     """Deterministic Stage 2 planner returning mode, effective_workspace, and reason."""
     req = str(requested_mode or "auto").strip().lower()
-    if req not in ("auto", "compete", "parallel_builders"):
+    if req not in ("auto", "compete", "parallel_builders", "focused"):
         req = "auto"
     dir_m = str(director_mode or "").strip().lower()
-    if dir_m not in ("compete", "parallel_builders"):
+    if dir_m not in ("compete", "parallel_builders", "focused"):
         dir_m = None
     try:
-        count = max(1, int(competitors_count))
+        raw_count = int(competitors_count)
     except (TypeError, ValueError):
-        count = 1
+        raw_count = None
+    count = max(1, raw_count) if raw_count is not None else 2
     can_apply = bool(apply_to_workspace)
     is_git = bool(git_enabled)
     has_disjoint = bool(disjoint_scopes)
 
-    if req == "compete":
+    if req == "focused":
+        mode, reason = "focused", "explicit_focused"
+    elif req == "compete":
         mode, reason = "compete", "explicit_compete"
     elif req == "parallel_builders":
         mode = "parallel_builders"
         reason = "explicit_parallel_builders" if is_git else "explicit_parallel_builders_nongit_fallback"
+    elif raw_count == 1:
+        mode, reason = "focused", "auto_single_track_focused"
     elif not can_apply:
         mode, reason = "compete", "auto_readonly_compete"
     elif count >= 8:
@@ -2307,7 +2318,7 @@ def plan_adaptive_swarm(raw_task, studio_blend, explicit_agents=None, max_wall_m
     if explicit_agents is not None:
         try:
             n = int(explicit_agents)
-            if n >= 2:
+            if n >= 1:
                 user_req_count = n
         except (TypeError, ValueError):
             pass
@@ -2331,7 +2342,13 @@ def plan_adaptive_swarm(raw_task, studio_blend, explicit_agents=None, max_wall_m
         and any(k in norm for k in ("slogan", "logo", "icon", "icone", "button", "bouton", "fix", "corrige", "rename", "tweak", "retouche", "retire", "enleve", "remove"))
     )
 
-    if user_req_count is not None:
+    if user_req_count == 1:
+        suggested = 1
+        judges = 2
+        enable_grounding = False
+        target_score = 93
+        max_rounds = 2
+    elif user_req_count is not None:
         suggested = user_req_count
         judges = 2 if user_req_count >= 5 else 1
         enable_grounding = user_req_count >= 4
@@ -2909,7 +2926,14 @@ def are_track_scopes_disjoint(angles, cwd=None):
     return {"disjoint": True, "reason": "ok", "resolved_paths": resolved}
 
 
-def is_request_already_sharpened(raw_task, sharpened_task="", must_haves=None, verification_checks=None, tracks=None):
+def is_request_already_sharpened(
+    raw_task,
+    sharpened_task="",
+    must_haves=None,
+    verification_checks=None,
+    tracks=None,
+    execution_mode="auto",
+):
     """Return {'sharpened': bool, 'reason': str} gating Fast-Start against raw, vague, or unsharpened specs."""
     def _ans(ok, reason):
         return {"sharpened": ok, "reason": reason}
@@ -2931,6 +2955,17 @@ def is_request_already_sharpened(raw_task, sharpened_task="", must_haves=None, v
         + [" ".join(x for x in (t.get("strategy"), t.get("owned_scope"), t.get("deliverable_contract")) if x) for t in tr_list]
     )
     hits = len({m.group(0).lower() for m in _SHARPEN_PATH_RE.finditer(combined)} | {m.group(0).lower() for m in _SHARPEN_SPEC_RE.finditer(combined)})
+    req_mode = str(execution_mode or "auto").strip().lower()
+    is_focused_single = len(tr_list) == 1 and req_mode in ("auto", "focused")
+    focused_track_ok = False
+    if is_focused_single:
+        ft = tr_list[0]
+        ft_tokens = _split_scope_tokens(ft.get("owned_scope"))
+        ft_valid_scope = bool(ft_tokens) and all(_normalize_scope_path(tok)[1] == "ok" for tok in ft_tokens)
+        ft_contract = ft.get("deliverable_contract") or ""
+        ft_strategy = ft.get("strategy") or ""
+        ft_vague = bool(_SHARPEN_VAGUE_RE.search(normalize_text(ft_strategy)) or _SHARPEN_VAGUE_RE.search(normalize_text(ft_contract)))
+        focused_track_ok = bool(ft_valid_scope and len(ft_contract) >= 16 and len(ft_strategy) >= 12 and not ft_vague)
     if sharp_c or mh_list or vc_list or tr_list:
         if sharp_c:
             if sharp_conv:
@@ -2939,18 +2974,26 @@ def is_request_already_sharpened(raw_task, sharpened_task="", must_haves=None, v
                 return _ans(False, "sharpened_task_too_short")
             if n_sharp == n_raw and (raw_conv or len(raw_c) < 160):
                 return _ans(False, "sharpened_task_echoes_raw_prompt")
-        elif raw_conv or len(raw_c) < 120:
+        elif raw_conv:
             return _ans(False, "missing_sharpened_task_for_raw_prompt")
+        elif len(raw_c) < 120 and not (focused_track_ok and len(tr_list[0].get("deliverable_contract") or "") >= 24):
+            return _ans(False, "missing_sharpened_task_for_raw_prompt")
+        if is_focused_single and not focused_track_ok and not (sharp_c and len(sub_mh) >= 2):
+            return _ans(False, "unsharpened_focused_track_missing_scope_or_contract")
         det_tr = sum(1 for t in tr_list if len(t.get("strategy") or "") >= 24 or (len(t.get("strategy") or "") >= 5 and (bool(t.get("owned_scope")) or len(t.get("deliverable_contract") or "") >= 12)))
         if tr_list and det_tr == 0 and all(len(t.get("strategy") or "") < 24 for t in tr_list):
             return _ans(False, "unsharpened_tracks_missing_detail")
-        if len(sub_mh) < 2 and not (len(sub_mh) >= 1 and det_tr >= 2):
+        if (
+            len(sub_mh) < 2
+            and not (len(sub_mh) >= 1 and det_tr >= 2)
+            and not (focused_track_ok and (len(sub_mh) >= 1 or len(tr_list[0].get("deliverable_contract") or "") >= 24))
+        ):
             return _ans(False, "missing_substantive_must_haves")
         if not conc_vc:
             return _ans(False, "missing_concrete_verification_checks")
         if hits < 2:
             return _ans(False, "missing_concrete_technical_details")
-        return _ans(True, "sharpened_spec_verified")
+        return _ans(True, "focused_spec_verified" if is_focused_single else "sharpened_spec_verified")
     if raw_conv:
         return _ans(False, "conversational_or_vague_prompt")
     if len(raw_c) < 220:
@@ -2959,6 +3002,9 @@ def is_request_already_sharpened(raw_task, sharpened_task="", must_haves=None, v
     if bullets >= 3 and hits >= 3 and _SHARPEN_VERIFY_CUE_RE.search(n_raw):
         return _ans(True, "structured_technical_spec")
     return _ans(False, "unstructured_raw_prompt")
+
+
+is_brief_already_sharpened = is_request_already_sharpened
 
 
 def build_fast_start_director_pack(
@@ -3013,8 +3059,10 @@ def build_fast_start_director_pack(
         else "1. Apply active studio quality gates, honor all shared contracts, and verify with concrete proofs."
     )
     req_mode = str(execution_mode or "auto").strip().lower()
-    if req_mode in ("compete", "parallel_builders"):
+    if req_mode in ("compete", "parallel_builders", "focused"):
         resolved_mode = req_mode
+    elif len(angles) == 1:
+        resolved_mode = "focused"
     else:
         resolved_mode = "parallel_builders" if (sum(1 for a in angles if a.get("owned_scope")) >= 2 or clean_contracts or len(angles) >= 8) else "compete"
     return sanitize_payload_dashes({
@@ -3660,6 +3708,400 @@ def format_live_followup_block(followups):
         return ""
     bullets = "\n".join(f"- {m}" for m in clean)
     return f"\nLive User Follow-Up Steering (Must Honor)\n{bullets}\n"
+
+
+_FINAL_RENDER_POSITIVE_TOKENS = frozenset({
+    "final", "hero", "master", "release", "export", "deliverable", "showcase",
+    "trailer", "promo", "launch", "demo", "render", "finished", "main",
+    "cover", "poster", "banner", "full", "hd", "4k", "60fps",
+})
+_FINAL_RENDER_STRONG_POSITIVE = frozenset({"final", "hero", "master", "deliverable", "release"})
+_FINAL_RENDER_NEGATIVE_TOKENS = frozenset({
+    "proof", "proofs", "dump", "dumps", "raw", "debug", "tmp", "temp", "scratch",
+    "intermediate", "wip", "draft", "before", "old", "bak", "backup", "diff",
+    "contact", "sheet", "contactsheet", "sprite", "tile", "thumb", "thumbnail",
+    "mask", "alpha", "wireframe", "clay", "frame", "frames", "keyframe", "keyframes",
+    "kf", "lowres", "proxy", "variant", "ab", "step", "pass", "log",
+})
+_FINAL_RENDER_NEGATIVE_DIRS = frozenset({
+    "visual_ab", "tmp", "temp", "debug", "raw", "frames", "keyframes",
+    "intermediate", "scratch", "backups", "thumbs", "thumbnails", "dumps",
+})
+
+
+def _sanitize_jury_filename(name):
+    base = os.path.basename(str(name or "").replace("\\", "/"))
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return cleaned[:120] if cleaned else ""
+
+
+def _resolve_jury_attachment_path(att, run_dir):
+    """Resolve a jury note attachment strictly inside <run_dir> (zero path traversal or symlink escape)."""
+    if not run_dir or not os.path.isdir(run_dir):
+        return ""
+    real_run = os.path.realpath(os.path.abspath(str(run_dir)))
+    att_dir = os.path.join(real_run, "jury_attachments")
+    real_att_dir = os.path.realpath(att_dir) if os.path.isdir(att_dir) else ""
+
+    def _accept(cand):
+        if not cand:
+            return ""
+        try:
+            real_c = os.path.realpath(cand)
+            if _path_within(real_run, real_c) and os.path.isfile(real_c):
+                return real_c
+        except OSError:
+            return ""
+        return ""
+
+    if isinstance(att, str):
+        raw_s = att.strip()
+        if not raw_s:
+            return ""
+        if os.path.isabs(raw_s):
+            return _accept(raw_s)
+        return _accept(os.path.join(real_run, raw_s)) or (
+            _accept(os.path.join(real_att_dir, raw_s)) if real_att_dir else ""
+        )
+
+    if not isinstance(att, dict):
+        return ""
+
+    for key in ("path", "file_path", "disk_path", "abs_path", "rel_path"):
+        raw_p = str(att.get(key) or "").strip()
+        if not raw_p:
+            continue
+        if os.path.isabs(raw_p):
+            hit = _accept(raw_p)
+            if hit:
+                return hit
+        else:
+            hit = _accept(os.path.join(real_run, raw_p))
+            if hit:
+                return hit
+            if real_att_dir:
+                hit = _accept(os.path.join(real_att_dir, raw_p))
+                if hit:
+                    return hit
+
+    if not real_att_dir:
+        return ""
+
+    att_id = str(att.get("id") or "").strip()
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", att_id).strip("_-")
+    raw_name = os.path.basename(str(att.get("name") or "").replace("\\", "/")).strip()
+    sanitized_name = _sanitize_jury_filename(raw_name)
+    stored_name = os.path.basename(
+        str(att.get("stored_name") or att.get("filename") or "").replace("\\", "/")
+    ).strip()
+    artifact_id = os.path.basename(str(att.get("artifact_id") or "").replace("\\", "/")).strip()
+
+    candidates = []
+    if stored_name:
+        candidates.append(stored_name)
+    if safe_id and raw_name:
+        candidates.append(f"{safe_id}_{raw_name}")
+    if safe_id and sanitized_name and sanitized_name != raw_name:
+        candidates.append(f"{safe_id}_{sanitized_name}")
+    if artifact_id:
+        candidates.append(artifact_id)
+    if raw_name:
+        candidates.append(raw_name)
+    if sanitized_name and sanitized_name != raw_name:
+        candidates.append(sanitized_name)
+
+    for fname in candidates:
+        hit = _accept(os.path.join(real_att_dir, fname))
+        if hit:
+            return hit
+
+    if safe_id:
+        prefix = f"{safe_id}_"
+        try:
+            for entry in sorted(os.listdir(real_att_dir)):
+                if entry == safe_id or entry.startswith(prefix):
+                    hit = _accept(os.path.join(real_att_dir, entry))
+                    if hit:
+                        return hit
+        except OSError:
+            pass
+    return ""
+
+
+def load_jury_notes(run_dir, statuses=None):
+    """Load and normalize jury notes from <run_dir>/jury_notes.jsonl with resolved safe attachment paths."""
+    if not run_dir:
+        return []
+    notes_path = os.path.join(str(run_dir), "jury_notes.jsonl")
+    if not os.path.isfile(notes_path):
+        return []
+    try:
+        with open(notes_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            raw_lines = f.readlines()
+    except OSError:
+        return []
+
+    allowed_statuses = None
+    if statuses is not None:
+        if isinstance(statuses, str):
+            allowed_statuses = {statuses.strip().lower()}
+        else:
+            allowed_statuses = {str(s).strip().lower() for s in statuses if str(s or "").strip()}
+
+    ordered_ids = []
+    by_id = {}
+    for idx, line in enumerate(raw_lines, start=1):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        nid = str(obj.get("id") or "").strip() or f"note_{idx}"
+        if obj.get("deleted") is True:
+            by_id.pop(nid, None)
+            if nid in ordered_ids:
+                ordered_ids.remove(nid)
+            continue
+
+        raw_status = str(obj.get("status") or "queued").strip().lower()
+        status = raw_status if raw_status in JURY_NOTE_STATUSES else "queued"
+        text = strip_long_dashes(str(obj.get("text") or "")).strip()
+        timecode = strip_long_dashes(str(obj.get("timecode") or "")).strip()
+        created_at = str(obj.get("created_at") or "").strip()
+
+        raw_atts = obj.get("attachments")
+        norm_atts = []
+        if isinstance(raw_atts, list):
+            for a_idx, att in enumerate(raw_atts, start=1):
+                if isinstance(att, dict):
+                    att_path = _resolve_jury_attachment_path(att, run_dir)
+                    att_name = strip_long_dashes(
+                        str(att.get("name") or (os.path.basename(att_path) if att_path else f"attachment_{a_idx}")).strip()
+                    )
+                    norm_atts.append({
+                        "id": str(att.get("id") or f"att_{a_idx}").strip(),
+                        "name": att_name,
+                        "mime": str(att.get("mime") or "").strip(),
+                        "artifact_id": str(att.get("artifact_id") or "").strip(),
+                        "path": att_path,
+                        "exists": bool(att_path),
+                    })
+                elif isinstance(att, str) and att.strip():
+                    att_path = _resolve_jury_attachment_path(att, run_dir)
+                    norm_atts.append({
+                        "id": f"att_{a_idx}",
+                        "name": strip_long_dashes(os.path.basename(att_path or att.strip())),
+                        "mime": "",
+                        "artifact_id": "",
+                        "path": att_path,
+                        "exists": bool(att_path),
+                    })
+
+        if not text and not norm_atts:
+            continue
+
+        note = {
+            "id": nid,
+            "text": text,
+            "timecode": timecode,
+            "attachments": norm_atts,
+            "status": status,
+            "created_at": created_at,
+        }
+        if nid not in by_id:
+            ordered_ids.append(nid)
+        by_id[nid] = note
+
+    result = [by_id[nid] for nid in ordered_ids if nid in by_id]
+    if allowed_statuses is not None:
+        result = [n for n in result if n["status"] in allowed_statuses]
+    return result
+
+
+def mark_jury_notes_status(run_dir, ids, status):
+    """Atomically update status for matching note IDs in <run_dir>/jury_notes.jsonl; return count updated."""
+    target_status = str(status or "").strip().lower()
+    if target_status not in JURY_NOTE_STATUSES:
+        raise ValueError(f"Invalid jury note status: {status!r}")
+    if not run_dir or ids is None:
+        return 0
+    if isinstance(ids, str):
+        id_set = {ids.strip()} if ids.strip() else set()
+    else:
+        id_set = {str(x).strip() for x in ids if str(x or "").strip()}
+    if not id_set:
+        return 0
+
+    notes_path = os.path.join(str(run_dir), "jury_notes.jsonl")
+    if not os.path.isfile(notes_path):
+        return 0
+    try:
+        with open(notes_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            raw_lines = f.readlines()
+    except OSError:
+        return 0
+
+    ordered_ids = []
+    records_by_id = {}
+    anon_records = []
+    for line in raw_lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        nid = str(obj.get("id") or "").strip()
+        if not nid:
+            anon_records.append(obj)
+            continue
+        if obj.get("deleted") is True:
+            records_by_id.pop(nid, None)
+            if nid in ordered_ids:
+                ordered_ids.remove(nid)
+            continue
+        if nid not in records_by_id:
+            ordered_ids.append(nid)
+        records_by_id[nid] = obj
+
+    updated = 0
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+    for nid in ordered_ids:
+        rec = records_by_id[nid]
+        if nid in id_set:
+            cur_status = str(rec.get("status") or "queued").strip().lower()
+            if cur_status != target_status:
+                rec["status"] = target_status
+                rec["updated_at"] = now_iso
+                updated += 1
+
+    if updated == 0:
+        return 0
+
+    final_records = [records_by_id[nid] for nid in ordered_ids] + anon_records
+    serialized = "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in final_records) + "\n"
+    _atomic_write_text(notes_path, serialized)
+    return updated
+
+
+def format_jury_notes_block(notes, include_resolved=False):
+    """Format active user Jury notes and attachment read_file paths as clean plain text (zero ## or **)."""
+    if not notes:
+        return ""
+    active = []
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        st = str(n.get("status") or "queued").strip().lower()
+        if not include_resolved and st == "resolved":
+            continue
+        text = _strip_prompt_md_noise(n.get("text") or "", single_line=True)
+        atts = n.get("attachments") if isinstance(n.get("attachments"), list) else []
+        if not text and not atts:
+            continue
+        active.append((n, st, text, atts))
+    if not active:
+        return ""
+
+    lines = ["Live Jury Notes from User (Must Honor)"]
+    has_disk_attachment = False
+    for idx, (n, st, text, atts) in enumerate(active, start=1):
+        nid = _strip_prompt_md_noise(n.get("id") or f"note_{idx}", single_line=True)
+        raw_tc = _strip_prompt_md_noise(n.get("timecode") or "", single_line=True).lstrip("@").strip()
+        meta_parts = [nid, st]
+        if raw_tc:
+            meta_parts.append(f"@ {raw_tc}")
+        body = truncate_clean_boundary(text, 700) if text else "(attachment-only note)"
+        lines.append(f"- [{' | '.join(meta_parts)}] {body}")
+        for att in atts[:5]:
+            if isinstance(att, dict):
+                apath = str(att.get("path") or "").strip()
+                aname = _strip_prompt_md_noise(att.get("name") or "", single_line=True)
+                amime = _strip_prompt_md_noise(att.get("mime") or "", single_line=True)
+            elif isinstance(att, str) and att.strip():
+                apath = att.strip()
+                aname = _strip_prompt_md_noise(os.path.basename(apath), single_line=True)
+                amime = ""
+            else:
+                continue
+            label_bits = [x for x in (aname, amime) if x]
+            label_suffix = f" ({', '.join(label_bits)})" if label_bits else ""
+            if apath:
+                has_disk_attachment = True
+                lines.append(f"  - Attachment (MANDATORY: inspect via read_file): {apath}{label_suffix}")
+            elif aname:
+                lines.append(f"  - Attachment (unavailable on disk): {aname}{label_suffix}")
+
+    if has_disk_attachment:
+        lines.append(
+            "- Attachment rule: You MUST call read_file on every attachment path listed above before judging, editing, or rendering."
+        )
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def select_final_render_artifacts(paths, max_items=3):
+    """Return up to <= 3 prioritized final visual deliverables (.mp4/.webm video or hero images), [] if non-visual."""
+    cap = max(1, min(3, int(max_items or 3)))
+    scored = []
+    seen = set()
+    for idx, raw in enumerate(paths or ()):
+        if isinstance(raw, dict):
+            p = str(raw.get("path") or "").strip()
+        else:
+            p = str(raw or "").strip()
+        if not p:
+            continue
+        ext = os.path.splitext(p)[1].lower()
+        if ext not in FINAL_RENDER_EXTS:
+            continue
+        norm_key = os.path.normcase(os.path.normpath(p))
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+
+        norm_posix = p.replace("\\", "/")
+        base = os.path.basename(norm_posix)
+        stem = os.path.splitext(base)[0].lower()
+        dir_parts = [seg.lower() for seg in norm_posix.split("/")[:-1] if seg]
+        base_tokens = set(tok for tok in re.split(r"[^a-z0-9]+", stem) if tok)
+
+        if ext in (".mp4", ".webm"):
+            score = 50
+        elif ext == ".mov":
+            score = 42
+        elif ext in (".png", ".webp"):
+            score = 24
+        elif ext in (".jpg", ".jpeg"):
+            score = 22
+        else:
+            score = 20
+
+        strong_pos = base_tokens & _FINAL_RENDER_STRONG_POSITIVE
+        soft_pos = (base_tokens & _FINAL_RENDER_POSITIVE_TOKENS) - strong_pos
+        score += min(24, len(strong_pos) * 14 + len(soft_pos) * 5)
+
+        neg_hits = set(base_tokens & _FINAL_RENDER_NEGATIVE_TOKENS)
+        if re.search(r"(?:^|[_-])(?:frame|kf|shot|dump|proof|step|tmp)\d+", stem):
+            neg_hits.add("numbered_dump")
+        if "contact_sheet" in stem or "contactsheet" in stem:
+            neg_hits.add("contact_sheet")
+        score -= min(30, len(neg_hits) * 12)
+
+        dir_neg = sum(1 for d in dir_parts if d in _FINAL_RENDER_NEGATIVE_DIRS)
+        score -= min(18, dir_neg * 9)
+
+        is_vid = 1 if ext in FINAL_RENDER_VIDEO_EXTS else 0
+        scored.append((score, is_vid, -idx, p))
+
+    scored.sort(reverse=True)
+    return [item[3] for item in scored[:cap]]
 
 
 def summarize_trajectory_steps(steps, max_chars=2400):
