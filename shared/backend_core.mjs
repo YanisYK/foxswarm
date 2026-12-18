@@ -1067,6 +1067,34 @@ export function isCancelStatus(val) {
   return /^cancell?ed$/i.test(String(val || '').trim());
 }
 
+function isRoundJudgedEvent(ev) {
+  return Boolean(ev && (ev.type === 'round_judged' || ev.type === 'round_completed'));
+}
+
+function buildJuryState({
+  currentRunReady = false,
+  completedRounds = 0,
+  latestRoundScore = null,
+  judgesTotal = 0,
+  judgesDone = 0,
+} = {}) {
+  const scoreNum =
+    latestRoundScore !== null &&
+    latestRoundScore !== undefined &&
+    latestRoundScore !== '' &&
+    Number.isFinite(Number(latestRoundScore))
+      ? Math.round(Number(latestRoundScore))
+      : null;
+  const ready = Boolean(currentRunReady && scoreNum != null);
+  return {
+    current_run_ready: ready,
+    completed_rounds: Math.max(0, Math.floor(Number(completedRounds) || 0)),
+    latest_round_score: ready ? scoreNum : null,
+    judges_total: Math.max(0, Math.floor(Number(judgesTotal) || 0)),
+    judges_done: Math.max(0, Math.floor(Number(judgesDone) || 0)),
+  };
+}
+
 /**
  * Computes the 3 Jury Option A pillar scores (Engineering, Design, Polish).
  * Independently averages real multi-judge `score_engineering`, `score_design`, and `score_polish`
@@ -4440,6 +4468,7 @@ export function buildLiveConversationSnapshot(convId) {
     mcp_servers_used: [],
     best_min_score: null,
     best_avg_score: null,
+    jury: buildJuryState({ currentRunReady: false }),
     current_run_jury_done: false,
     hide_overview_score: true,
     previous_jury_runs: [],
@@ -4817,11 +4846,14 @@ export function listRuns(preferredConvId = '') {
     const rawTask = extractReadableTask(d.name, startEv, state, latestPtr);
     const activeStudios = startEv.active_studios || state?.active_studios || [];
 
+    const latestRoundEv = findLast(events, (e) => isRoundJudgedEvent(e))?.data || null;
     const bestMin =
       finishEv?.best_min_score ??
       state?.final_summary?.best_min_score ??
       state?.best_min_score ??
-      (state?.experiment_log?.length ? state.experiment_log[state.experiment_log.length - 1].min_score : null);
+      (state?.experiment_log?.length ? state.experiment_log[state.experiment_log.length - 1].min_score : null) ??
+      latestRoundEv?.min_score ??
+      null;
 
     const engineVersion =
       startEv.engine_version ||
@@ -5280,7 +5312,7 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
   // 3. Round-judged renders & preflight verified visual proofs (newest rounds first)
   for (let i = evList.length - 1; i >= 0; i--) {
     const ev = evList[i];
-    if (ev?.type === 'round_judged' && Array.isArray(ev.data?.rendered_artifacts)) {
+    if (isRoundJudgedEvent(ev) && Array.isArray(ev.data?.rendered_artifacts)) {
       for (const p of ev.data.rendered_artifacts) {
         const pStr = typeof p === 'string' ? p : p?.path || '';
         if (pStr) pushArt(pStr, `Round ${ev.data.round}: ${basename(pStr)}`, `Round ${ev.data.round}`);
@@ -6032,7 +6064,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
             'Visual variant selected from rendered captures.'
           ),
         });
-      } else if (ev.type === 'round_judged' && Array.isArray(d.verdicts)) {
+      } else if (isRoundJudgedEvent(ev) && Array.isArray(d.verdicts)) {
         const roundNum = d.round || 1;
         for (const v of d.verdicts) {
           const jAg = findByRole(v.judge);
@@ -6194,11 +6226,38 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
       }
     : snap.goal_card;
 
+  const hasCurrentRunVerdict = Boolean(
+    !snap.jury_pending_new_run &&
+      snap.jury?.current_run_ready === true &&
+      snap.best_min_score != null &&
+      snap.best_min_score !== '' &&
+      Number.isFinite(Number(snap.best_min_score)) &&
+      ((Array.isArray(snap.verdicts) && snap.verdicts.length > 0) ||
+        Number(snap.current_run_rounds || 0) > 0 ||
+        Number(snap.jury?.completed_rounds || 0) > 0)
+  );
+  const nextJury = hasCurrentRunVerdict
+    ? buildJuryState({
+        currentRunReady: true,
+        completedRounds: Math.max(1, Number(snap.jury?.completed_rounds || snap.current_run_rounds || 0)),
+        latestRoundScore: snap.best_min_score,
+        judgesTotal: snap.jury?.judges_total || 0,
+        judgesDone: snap.jury?.judges_done || 0,
+      })
+    : buildJuryState({
+        currentRunReady: false,
+        completedRounds: 0,
+        latestRoundScore: null,
+        judgesTotal: snap.jury?.judges_total || 0,
+        judgesDone: snap.jury?.judges_done || 0,
+      });
+
   const nextSnap = {
     ...snap,
     status: 'cancelled',
-    current_run_jury_done: false,
-    hide_overview_score: true,
+    jury: nextJury,
+    current_run_jury_done: nextJury.current_run_ready,
+    hide_overview_score: !nextJury.current_run_ready,
     jury_chat_open: false,
     goal_card: nextGoalCard,
     agents: cleanedAgents,
@@ -6214,7 +6273,7 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   };
 
   nextSnap.etag = createHash('sha256')
-    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}|0`)
+    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}|0|${nextJury.current_run_ready ? 1 : 0}`)
     .digest('hex')
     .slice(0, 20);
   return nextSnap;
@@ -6554,8 +6613,8 @@ function buildRawRunSnapshot(runId) {
     }
   }
 
-  const roundEvents = events.filter((e) => e.type === 'round_judged').map((e) => e.data);
-  const lastRoundIdx = events.reduce((acc, e, i) => (e.type === 'round_judged' ? i : acc), -1);
+  const roundEvents = events.filter((e) => isRoundJudgedEvent(e)).map((e) => e.data || {});
+  const lastRoundIdx = events.reduce((acc, e, i) => (isRoundJudgedEvent(e) ? i : acc), -1);
   const livePartialVerdicts = events
     .slice(lastRoundIdx + 1)
     .filter((e) => e.type === 'agent_finished' && e.data?.judge_partial && typeof e.data.judge_partial === 'object')
@@ -6565,8 +6624,9 @@ function buildRawRunSnapshot(runId) {
       is_live_partial: true,
     }));
   const experimentLog = state.experiment_log?.length ? state.experiment_log : roundEvents;
+  const latestRoundWithVerdicts = findLast(roundEvents, (r) => Array.isArray(r?.verdicts) && r.verdicts.length > 0);
   const latestVerdicts = (
-    (roundEvents.length ? roundEvents[roundEvents.length - 1].verdicts : null) ||
+    latestRoundWithVerdicts?.verdicts ||
     state.best_verdicts ||
     []
   ).map((v) => ({ ...v }));
@@ -6822,30 +6882,80 @@ function buildRawRunSnapshot(runId) {
   );
 
   const phase_timings = computePhaseTimings(agents);
+  const currentRunJudges = agents.filter((a) => phaseBucketOfAgent(a) === 'jury');
+  const currentRunJudgesDone = currentRunJudges.filter((a) => a.status === 'done');
+  const allCurrentJudgesDone =
+    currentRunJudges.length > 0 && currentRunJudgesDone.length === currentRunJudges.length;
+  const judgeFinishByKey = new Map();
+  for (const ev of events.slice(lastRoundIdx + 1)) {
+    if (ev?.type !== 'agent_finished' || !ev.data || !ev.data.ok) continue;
+    const d = ev.data;
+    const ag = agentsMap.get(d.agent_key);
+    if (!ag || phaseBucketOfAgent(ag) !== 'jury') continue;
+    const rawSc = d.judge_partial?.score ?? d.score;
+    if (rawSc !== null && rawSc !== undefined && rawSc !== '' && Number.isFinite(Number(rawSc))) {
+      judgeFinishByKey.set(d.agent_key, Number(rawSc));
+    }
+  }
+  const judgeFinishScores = [...judgeFinishByKey.values()];
+  const livePartialScores = livePartialVerdicts
+    .map((v) => v?.score)
+    .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+    .map((x) => Number(x));
+  const effectiveJudgeScores =
+    judgeFinishScores.length >= livePartialScores.length ? judgeFinishScores : livePartialScores;
+  const allCurrentJudgesScored =
+    allCurrentJudgesDone && effectiveJudgeScores.length >= currentRunJudges.length;
+
   const verdictScores = latestVerdicts
     .map((v) => v?.score)
     .filter((x) => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
     .map((x) => Number(x));
+  const fallbackAllJudgesMin = allCurrentJudgesScored ? Math.min(...effectiveJudgeScores) : null;
+  const fallbackAllJudgesAvg = allCurrentJudgesScored
+    ? Math.round((effectiveJudgeScores.reduce((sum, n) => sum + n, 0) / effectiveJudgeScores.length) * 10) / 10
+    : null;
   const bestMinScore =
     finishEv?.best_min_score ??
     state.best_min_score ??
     experimentLog.at(-1)?.min_score ??
-    (verdictScores.length > 0 ? Math.min(...verdictScores) : null);
+    (verdictScores.length > 0 ? Math.min(...verdictScores) : fallbackAllJudgesMin);
   const bestAvgScore =
     finishEv?.best_avg_score ??
     state.best_avg_score ??
     experimentLog.at(-1)?.avg_score ??
     (verdictScores.length > 0
       ? Math.round((verdictScores.reduce((sum, n) => sum + n, 0) / verdictScores.length) * 10) / 10
-      : null);
-  const currentRunJuryDone = Boolean(
-    status !== 'running' &&
+      : fallbackAllJudgesAvg);
+  const hasNumericScore =
+    bestMinScore !== null &&
+    bestMinScore !== undefined &&
+    bestMinScore !== '' &&
+    Number.isFinite(Number(bestMinScore));
+  const hasCompletedJuryRound =
+    roundEvents.length > 0 ||
+    (Array.isArray(state.experiment_log) && state.experiment_log.length > 0);
+  const hasExplicitRunVerdict =
+    verdictScores.length > 0 ||
+    (isDone &&
       !isCancelled &&
       !isFailed &&
-      bestMinScore != null &&
-      Number.isFinite(Number(bestMinScore))
+      ((finishEv?.best_min_score != null && Number.isFinite(Number(finishEv.best_min_score))) ||
+        (state.best_min_score != null && Number.isFinite(Number(state.best_min_score)))));
+  const currentRunJuryReady = Boolean(
+    hasNumericScore &&
+      !isFailed &&
+      (hasCompletedJuryRound || allCurrentJudgesScored || hasExplicitRunVerdict)
   );
-  const hideOverviewScore = !currentRunJuryDone;
+  const currentRunJuryDone = currentRunJuryReady;
+  const hideOverviewScore = !currentRunJuryReady;
+  const juryState = buildJuryState({
+    currentRunReady: currentRunJuryReady,
+    completedRounds: experimentLog.length > 0 ? experimentLog.length : currentRunJuryReady ? 1 : 0,
+    latestRoundScore: bestMinScore,
+    judgesTotal: currentRunJudges.length,
+    judgesDone: currentRunJudgesDone.length,
+  });
   const previousJuryRuns = [];
 
   const snapshot = {
@@ -6897,6 +7007,7 @@ function buildRawRunSnapshot(runId) {
     mcp_servers_used: mcpUsed,
     best_min_score: bestMinScore,
     best_avg_score: bestAvgScore,
+    jury: juryState,
     current_run_jury_done: currentRunJuryDone,
     hide_overview_score: hideOverviewScore,
     previous_jury_runs: previousJuryRuns,
@@ -6926,6 +7037,11 @@ function buildRawRunSnapshot(runId) {
         abDecision?.winner_label || '',
         latestPreflight ? 1 : 0,
         latestWaveEv?.completed ?? '',
+        juryState.current_run_ready ? 1 : 0,
+        juryState.completed_rounds,
+        juryState.latest_round_score ?? '',
+        juryState.judges_done,
+        juryState.judges_total,
         currentRunJuryDone ? 1 : 0,
         hideOverviewScore ? 1 : 0,
         previousJuryRunsFingerprint(previousJuryRuns),
@@ -7136,10 +7252,26 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
     : latestSnap.best_avg_score != null && Number.isFinite(Number(latestSnap.best_avg_score))
       ? latestSnap.best_avg_score
       : null;
-  const currentRunJuryDone = Boolean(
-    !juryPendingNewRun && latestSnap.current_run_jury_done === true && bestMinScore != null
+  const latestJuryReady = Boolean(latestSnap.jury?.current_run_ready === true);
+  const currentRunJuryReady = Boolean(
+    !juryPendingNewRun &&
+      latestJuryReady &&
+      bestMinScore !== null &&
+      bestMinScore !== undefined &&
+      bestMinScore !== '' &&
+      Number.isFinite(Number(bestMinScore))
   );
-  const hideOverviewScore = !currentRunJuryDone;
+  const currentRunJuryDone = currentRunJuryReady;
+  const hideOverviewScore = !currentRunJuryReady;
+  const combinedJury = buildJuryState({
+    currentRunReady: currentRunJuryReady,
+    completedRounds: juryPendingNewRun
+      ? 0
+      : Number(latestSnap.jury?.completed_rounds || currentRunRounds || 0),
+    latestRoundScore: bestMinScore,
+    judgesTotal: Number(latestSnap.jury?.judges_total || 0),
+    judgesDone: Number(latestSnap.jury?.judges_done || 0),
+  });
 
   const combinedNeedsUserCount = countNeedsUserAgents(mergedAgents);
   const combinedFinalRender = remapFinalRenderForContinuous(
@@ -7173,6 +7305,7 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
     current_run_rounds: currentRunRounds,
     verdicts: displayedVerdicts,
     jury_pending_new_run: juryPendingNewRun,
+    jury: combinedJury,
     current_run_jury_done: currentRunJuryDone,
     hide_overview_score: hideOverviewScore,
     previous_jury_score: previousJuryScore,
@@ -7203,6 +7336,11 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
         experiment_log.length,
         currentRunRounds,
         juryPendingNewRun ? 1 : 0,
+        combinedJury.current_run_ready ? 1 : 0,
+        combinedJury.completed_rounds,
+        combinedJury.latest_round_score ?? '',
+        combinedJury.judges_done,
+        combinedJury.judges_total,
         currentRunJuryDone ? 1 : 0,
         hideOverviewScore ? 1 : 0,
         previousJuryRunsFingerprint(previousJuryRuns),
@@ -7541,14 +7679,38 @@ function overlayLiveParentChat(baseSnap) {
         ? baseSnap.experiment_log.length
         : 0;
 
-  const currentRunJuryDone = Boolean(
-    !isNewRequestEpoch &&
-      nextStatus !== 'running' &&
-      nextStatus !== 'cancelled' &&
-      baseSnap.current_run_jury_done === true &&
-      baseSnap.best_min_score != null
+  const nextJuryPendingNewRun = parentStartsNewJuryCycle
+    ? true
+    : Boolean(baseSnap.jury_pending_new_run);
+  const nextBestMinScore = isNewRequestEpoch ? null : baseSnap.best_min_score;
+  const nextHasScore =
+    nextBestMinScore !== null &&
+    nextBestMinScore !== undefined &&
+    nextBestMinScore !== '' &&
+    Number.isFinite(Number(nextBestMinScore));
+  const baseJuryReady = Boolean(
+    baseSnap.jury?.current_run_ready === true || baseSnap.current_run_jury_done === true
   );
-  const hideOverviewScore = !currentRunJuryDone;
+  const currentRunJuryReady = Boolean(
+    !isNewRequestEpoch &&
+      !nextJuryPendingNewRun &&
+      baseJuryReady &&
+      nextHasScore
+  );
+  const currentRunJuryDone = currentRunJuryReady;
+  const hideOverviewScore = !currentRunJuryReady;
+  const nextJury =
+    isNewRequestEpoch || nextJuryPendingNewRun
+      ? buildJuryState({ currentRunReady: false })
+      : buildJuryState({
+          currentRunReady: currentRunJuryReady,
+          completedRounds:
+            Number(baseSnap.jury?.completed_rounds || 0) ||
+            (currentRunJuryReady ? Math.max(1, nextCurrentRunRounds) : nextCurrentRunRounds),
+          latestRoundScore: nextBestMinScore,
+          judgesTotal: Number(baseSnap.jury?.judges_total || 0),
+          judgesDone: Number(baseSnap.jury?.judges_done || 0),
+        });
 
   const activeFollowUpRoles = new Set(
     taggedFollowUpSubs.map((a) => String(a.role || '').trim().toLowerCase()).filter(Boolean)
@@ -7579,7 +7741,7 @@ function overlayLiveParentChat(baseSnap) {
   const merged = {
     ...baseSnap,
     status: nextStatus,
-    best_min_score: isNewRequestEpoch ? null : baseSnap.best_min_score,
+    best_min_score: nextBestMinScore,
     best_avg_score: isNewRequestEpoch ? null : baseSnap.best_avg_score,
     verdicts: isNewRequestEpoch ? [] : baseSnap.verdicts,
     live_partial_verdicts: isNewRequestEpoch ? [] : baseSnap.live_partial_verdicts || [],
@@ -7588,7 +7750,8 @@ function overlayLiveParentChat(baseSnap) {
       : Array.isArray(baseSnap.phase_timings)
         ? baseSnap.phase_timings
         : [],
-    jury_pending_new_run: parentStartsNewJuryCycle ? true : Boolean(baseSnap.jury_pending_new_run),
+    jury_pending_new_run: nextJuryPendingNewRun,
+    jury: nextJury,
     current_run_jury_done: currentRunJuryDone,
     hide_overview_score: hideOverviewScore,
     is_solo_turn: isSoloDirectTurn,
@@ -7629,7 +7792,7 @@ function overlayLiveParentChat(baseSnap) {
   const nextTasksSig = (nextTasks || []).map((t) => `${t?.title || ''}:${t?.status || ''}:${t?.mascot_key || ''}`).join(',');
   merged.etag = createHash('sha256')
     .update(
-      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${mergedNeedsUserCount}|${needsUserFingerprint(mergedAgents)}|${boardPostsFingerprint(mergedBoardPosts)}|${nextTasksSig}|${nextFinalRender?.revision || ''}|${nextJuryChatOpen ? 1 : 0}|${juryNotesFingerprint(nextJuryNotes)}`
+      `${baseSnap.etag}|${parentLive.etag}|${nextStatus}|${nextCurrentRunRounds}|${parentHasNewUserTurn ? 1 : 0}|${parentStartsNewJuryCycle ? 1 : 0}|${isNewRequestEpoch ? 1 : 0}|${nextJury.current_run_ready ? 1 : 0}|${nextJury.completed_rounds}|${nextJury.latest_round_score ?? ''}|${currentRunJuryDone ? 1 : 0}|${hideOverviewScore ? 1 : 0}|${isSoloDirectTurn ? 1 : 0}|${previousJuryRunsFingerprint(nextPreviousJuryRuns)}|${promotedConvIds.size}|${promotedSig}|${archivedFollowUpSubs.length}|${mergedNeedsUserCount}|${needsUserFingerprint(mergedAgents)}|${boardPostsFingerprint(mergedBoardPosts)}|${nextTasksSig}|${nextFinalRender?.revision || ''}|${nextJuryChatOpen ? 1 : 0}|${juryNotesFingerprint(nextJuryNotes)}`
     )
     .digest('hex')
     .slice(0, 20);
@@ -8246,6 +8409,17 @@ export function buildDemoRunSnapshot(stepOverride = null) {
   }
   const demoBoardPosts = finalizeBoardPosts(demoBoardRaw);
 
+  const demoJuryReady = phaseIdx >= 3;
+  const demoBestMin = phaseIdx === 4 ? 94 : 75;
+  const demoBestAvg = phaseIdx === 4 ? 95.0 : 77.5;
+  const demoJury = buildJuryState({
+    currentRunReady: demoJuryReady,
+    completedRounds: demoJuryReady ? demoExpLog.length : 0,
+    latestRoundScore: demoJuryReady ? demoBestMin : null,
+    judgesTotal: 2,
+    judgesDone: phaseIdx === 4 ? 2 : 0,
+  });
+
   return {
     run_id: 'demo_live_studio',
     is_demo: true,
@@ -8303,13 +8477,14 @@ export function buildDemoRunSnapshot(stepOverride = null) {
     jury_chat_open: false,
     skills_used: ['apple-design', 'better-ui', 'better-accessibility', 'hallmark', 'verification-before-completion'],
     mcp_servers_used: ['mobbin', 'library', 'playwright', 'context7'],
-    best_min_score: phaseIdx === 4 ? 94 : 75,
-    best_avg_score: phaseIdx === 4 ? 95.0 : 77.5,
-    current_run_jury_done: phaseIdx === 4,
-    hide_overview_score: phaseIdx !== 4,
+    best_min_score: demoBestMin,
+    best_avg_score: demoBestAvg,
+    jury: demoJury,
+    current_run_jury_done: demoJury.current_run_ready,
+    hide_overview_score: !demoJury.current_run_ready,
     previous_jury_runs: [],
     live_events_tail: [],
-    etag: `demo_${phaseIdx}_${Math.floor(nowSec / 3)}_${demoBoardPosts.length}_${phaseIdx === 4 ? 1 : 0}_0`,
+    etag: `demo_${phaseIdx}_${Math.floor(nowSec / 3)}_${demoBoardPosts.length}_${demoJury.current_run_ready ? 1 : 0}_0`,
   };
 }
 

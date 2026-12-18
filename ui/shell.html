@@ -161,18 +161,24 @@
           </div>
         </div>
 
-        <article id="heroCard" class="card hero-card hidden" role="button" tabindex="0" title="View full Jury verdict" aria-label="View full Jury verdict">
-          <div class="hero-row">
-            <div id="heroScoreBox" class="score-badge tnum" role="img" aria-label="Jury score pending">
-              <span id="heroScoreVal" class="score-badge-val">--</span>
-              <span class="score-badge-unit">/100</span>
-            </div>
-            <div class="hero-body">
-              <p id="heroHeadline" class="hero-headline">Idle</p>
-              <div id="heroMeta" class="hero-meta tnum"></div>
+        <div id="heroCardShell" class="hero-collapse" aria-hidden="true" inert>
+          <div class="hero-collapse-inner">
+            <div class="hero-collapse-pad">
+              <article id="heroCard" class="card hero-card" role="button" tabindex="-1" title="View full Jury verdict" aria-label="View full Jury verdict">
+                <div class="hero-row">
+                  <div id="heroScoreBox" class="score-badge tnum" role="img" aria-label="Jury score pending">
+                    <span id="heroScoreVal" class="score-badge-val">--</span>
+                    <span class="score-badge-unit">/100</span>
+                  </div>
+                  <div class="hero-body">
+                    <p id="heroHeadline" class="hero-headline">Idle</p>
+                    <div id="heroMeta" class="hero-meta tnum"></div>
+                  </div>
+                </div>
+              </article>
             </div>
           </div>
-        </article>
+        </div>
 
         <div id="agentGroups" class="groups-stack"></div>
       </section>
@@ -221,7 +227,7 @@
 
         <div class="graph-stage">
           <svg id="arenaGraphSvg" class="graph-svg" role="img" aria-label="FoxSwarm dynamic agent constellation"></svg>
-          <div id="graphEmptyNote" class="graph-empty-note hidden" role="status" aria-live="polite">
+          <div id="graphEmptyNote" class="graph-empty-note hidden" role="status" aria-live="polite" aria-hidden="true" inert>
             <img id="graphEmptyMascot" class="graph-empty-mascot" alt="Sleeping fox">
             <p class="graph-empty-title">All agents are sleeping</p>
             <p class="graph-empty-sub">Active agents will appear here live.</p>
@@ -243,47 +249,59 @@
         </div>
 
         <!-- Swarm-style live step message & explanation card -->
-        <article id="graphMessageCard" class="msg-card hidden" aria-live="polite"></article>
+        <article id="graphMessageCard" class="msg-card hidden" aria-live="polite" aria-hidden="true" inert></article>
       </section>
 
       <!-- TAB 4: JURY OPTION A (OUTPUT QUALITY + 3 PILLAR BARS + CHRONOLOGICAL TIMELINE) -->
       <section id="panel-jury" class="panel" role="tabpanel" aria-labelledby="tab-jury">
         <article id="juryCurveCard" class="card curve-card"></article>
-        <article id="juryFinalRender" class="card final-render-card hidden" aria-label="Final render" aria-hidden="true" inert>
-          <div class="fr-head">
-            <div class="fr-head-left">
-              <h2 class="card-title">Final render</h2>
-              <span id="juryFinalMeta" class="fr-meta"></span>
+        <div id="juryFinalRenderShell" class="reveal-collapse reveal-collapse-panel" aria-hidden="true" inert>
+          <div class="reveal-collapse-inner">
+            <div class="reveal-collapse-pad">
+              <article id="juryFinalRender" class="card final-render-card" aria-label="Final render" aria-hidden="true" inert>
+                <div class="fr-head">
+                  <div class="fr-head-left">
+                    <h2 class="card-title">Final render</h2>
+                    <span id="juryFinalMeta" class="fr-meta"></span>
+                  </div>
+                  <div id="juryFinalSwitch" class="seg-control fr-switch hidden" role="group" aria-label="Render views"></div>
+                </div>
+                <div id="juryFinalStage" class="fr-stage">
+                  <div id="juryFinalVideoWrap" class="fr-media-box fr-video-box hidden">
+                    <video id="juryFinalVideo" class="fr-video hidden" controls playsinline preload="metadata"></video>
+                    <div id="juryFinalStreamFallback" class="fr-stream-fallback hidden" role="status"></div>
+                  </div>
+                  <button type="button" id="juryFinalImgBtn" class="fr-media-box fr-img-btn hidden" aria-label="Open full-size render preview">
+                    <img id="juryFinalImg" class="fr-img hidden" alt="Final render preview">
+                    <span class="fr-zoom-pill" aria-hidden="true">Expand</span>
+                  </button>
+                </div>
+                <div id="juryChatShell" class="reveal-collapse reveal-collapse-chat" aria-hidden="true" inert>
+                  <div class="reveal-collapse-inner">
+                    <div class="reveal-collapse-pad">
+                      <div id="juryChatBox" class="jury-chat" aria-label="Jury feedback chat" aria-hidden="true" inert>
+                        <div id="juryNotesList" class="jury-notes-list hidden" aria-live="polite"></div>
+                        <div id="juryPendingAttachments" class="jury-pending-atts hidden"></div>
+                        <div id="juryComposerDrop" class="jury-composer">
+                          <input id="juryAttachInput" type="file" class="hidden" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.txt,.md,.json,.csv,.log">
+                          <button type="button" id="juryAttachBtn" class="jury-icon-btn" title="Attach file or screenshot" aria-label="Attach file">
+                            <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+                          </button>
+                          <button type="button" id="juryPinTimeBtn" class="jury-pin-btn hidden tnum" title="Capture current video frame and pin timecode" aria-label="Pin current video frame and timecode">@ 00:00</button>
+                          <textarea id="juryNoteInput" class="jury-note-input" rows="1" placeholder="Tell the Jury what to tweak…" autocomplete="off" spellcheck="true" aria-label="Note for Jury"></textarea>
+                          <button type="button" id="jurySendBtn" class="jury-send-btn" title="Send note to Jury" aria-label="Send note to Jury" disabled>
+                            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/></svg>
+                          </button>
+                        </div>
+                        <div id="juryChatError" class="jury-chat-err hidden" role="alert"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
             </div>
-            <div id="juryFinalSwitch" class="seg-control fr-switch hidden" role="group" aria-label="Render views"></div>
           </div>
-          <div id="juryFinalStage" class="fr-stage">
-            <div id="juryFinalVideoWrap" class="fr-media-box fr-video-box hidden">
-              <video id="juryFinalVideo" class="fr-video hidden" controls playsinline preload="metadata"></video>
-              <div id="juryFinalStreamFallback" class="fr-stream-fallback hidden" role="status"></div>
-            </div>
-            <button type="button" id="juryFinalImgBtn" class="fr-media-box fr-img-btn hidden" aria-label="Open full-size render preview">
-              <img id="juryFinalImg" class="fr-img hidden" alt="Final render preview">
-              <span class="fr-zoom-pill" aria-hidden="true">Expand</span>
-            </button>
-          </div>
-          <div id="juryChatBox" class="jury-chat hidden" aria-label="Jury feedback chat" aria-hidden="true" hidden inert>
-            <div id="juryNotesList" class="jury-notes-list hidden" aria-live="polite"></div>
-            <div id="juryPendingAttachments" class="jury-pending-atts hidden"></div>
-            <div id="juryComposerDrop" class="jury-composer">
-              <input id="juryAttachInput" type="file" class="hidden" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.txt,.md,.json,.csv,.log">
-              <button type="button" id="juryAttachBtn" class="jury-icon-btn" title="Attach file or screenshot" aria-label="Attach file">
-                <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
-              </button>
-              <button type="button" id="juryPinTimeBtn" class="jury-pin-btn hidden tnum" title="Capture current video frame and pin timecode" aria-label="Pin current video frame and timecode">@ 00:00</button>
-              <textarea id="juryNoteInput" class="jury-note-input" rows="1" placeholder="Tell the Jury what to tweak…" autocomplete="off" spellcheck="true" aria-label="Note for Jury"></textarea>
-              <button type="button" id="jurySendBtn" class="jury-send-btn" title="Send note to Jury" aria-label="Send note to Jury" disabled>
-                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/></svg>
-              </button>
-            </div>
-            <div id="juryChatError" class="jury-chat-err hidden" role="alert"></div>
-          </div>
-        </article>
+        </div>
         <div id="juryTimeline" class="timeline-list"></div>
         <section id="juryHistorySection" class="jury-history-section hidden" aria-label="Previous jury runs"></section>
       </section>

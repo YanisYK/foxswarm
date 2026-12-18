@@ -932,9 +932,38 @@
       lastLayoutSig: '',
       morphTimer: 0,
       lastMsgKey: '',
+      msgUpdateTimer: 0,
+      msgCardMode: '',
+      msgCardTarget: '',
       rafId: 0,
       ro: null,
     };
+
+    function pulseMessageCardUpdate(card) {
+      if (!card || isReducedMotion()) return;
+      if (gState.msgUpdateTimer) {
+        clearTimeout(gState.msgUpdateTimer);
+        gState.msgUpdateTimer = 0;
+      }
+      card.classList.remove('is-updating');
+      void card.offsetWidth;
+      card.classList.add('is-updating');
+      gState.msgUpdateTimer = setTimeout(() => {
+        gState.msgUpdateTimer = 0;
+        card.classList.remove('is-updating');
+      }, 240);
+    }
+
+    function setGraphEmptyVisible(emptyNote, show) {
+      if (!emptyNote) return;
+      const isShown = Boolean(show);
+      if (!isShown && typeof document !== 'undefined' && document.activeElement && emptyNote.contains(document.activeElement)) {
+        try { document.activeElement.blur(); } catch {}
+      }
+      emptyNote.classList.toggle('hidden', !isShown);
+      emptyNote.setAttribute('aria-hidden', String(!isShown));
+      emptyNote.inert = !isShown;
+    }
 
     function stopPlay() {
       gState.playing = false;
@@ -1328,10 +1357,21 @@
       const card = document.getElementById('graphMessageCard');
       if (!card) return;
       if (!focusAg) {
-        card.classList.remove('is-needs-you');
+        if (gState.msgUpdateTimer) {
+          clearTimeout(gState.msgUpdateTimer);
+          gState.msgUpdateTimer = 0;
+        }
+        if (typeof document !== 'undefined' && document.activeElement && card.contains(document.activeElement)) {
+          try { document.activeElement.blur(); } catch {}
+        }
+        card.classList.remove('is-needs-you', 'is-updating');
         card.classList.add('hidden');
+        card.setAttribute('aria-hidden', 'true');
+        card.inert = true;
         card.innerHTML = '';
         gState.lastMsgKey = '';
+        gState.msgCardMode = '';
+        gState.msgCardTarget = '';
         return;
       }
 
@@ -1383,8 +1423,19 @@
         ? `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(m.shortRole)}"></video>`
         : `<img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">`;
 
+      const wasHidden = card.classList.contains('hidden');
+      const nextTarget = String(focusAg.id || '');
+      const targetChanged = gState.msgCardMode !== 'agent' || gState.msgCardTarget !== nextTarget;
+      gState.msgCardMode = 'agent';
+      gState.msgCardTarget = nextTarget;
+
       card.classList.remove('hidden');
+      card.setAttribute('aria-hidden', 'false');
+      card.inert = false;
       card.classList.toggle('is-needs-you', isNeeds);
+      if (!wasHidden && targetChanged) {
+        pulseMessageCardUpdate(card);
+      }
       const needsBadgeHtml = isNeeds
         ? '<span class="row-needs-badge">Needs you</span>'
         : '';
@@ -1492,7 +1543,18 @@
         })
         .join('');
 
+      const wasHidden = card.classList.contains('hidden');
+      const nextTarget = String(cluster.id || '');
+      const targetChanged = gState.msgCardMode !== 'cluster' || gState.msgCardTarget !== nextTarget;
+      gState.msgCardMode = 'cluster';
+      gState.msgCardTarget = nextTarget;
+
       card.classList.remove('hidden');
+      card.setAttribute('aria-hidden', 'false');
+      card.inert = false;
+      if (!wasHidden && targetChanged) {
+        pulseMessageCardUpdate(card);
+      }
       card.innerHTML = `
         <div class="cluster-head">
           <div class="cluster-title-wrap">
@@ -2472,7 +2534,7 @@
       const emptyMascot = document.getElementById('graphEmptyMascot');
 
       if (total === 0) {
-        if (emptyNote) emptyNote.classList.add('hidden');
+        setGraphEmptyVisible(emptyNote, false);
         svg.classList.remove('hidden');
         if (legendEl) legendEl.classList.add('hidden');
         syncStackedLegendHint(legendEl, false);
@@ -2504,19 +2566,25 @@
               emptyMascot.src = src;
             }
           }
-          emptyNote.classList.remove('hidden');
+          setGraphEmptyVisible(emptyNote, true);
         }
         renderMessageCard(null, 0, 0, { prep: [], tracks: [], groups: [], champion: [], jury: [] }, snap, scopeInfo);
         return;
       }
 
-      if (emptyNote) emptyNote.classList.add('hidden');
+      const wasEmptyVisible = Boolean(emptyNote && !emptyNote.classList.contains('hidden'));
+      setGraphEmptyVisible(emptyNote, false);
       const drawnSteps = applyHideInactive ? activeSteps : timelineSteps;
       const visibleIds = new Set(
         (applyHideInactive ? activeSteps : timelineSteps.slice(0, upto)).map((a) => a.id)
       );
 
       svg.classList.remove('hidden');
+      if (wasEmptyVisible && !isReducedMotion()) {
+        svg.classList.remove('is-swapping');
+        void svg.offsetWidth;
+        svg.classList.add('is-swapping');
+      }
       if (legendEl) legendEl.classList.remove('hidden');
 
       let focusAg = gState.selectedId ? drawnSteps.find((a) => a.id === gState.selectedId) : null;
@@ -2609,6 +2677,7 @@
       reset() {
         stopPlay();
         if (gState.morphTimer) { clearTimeout(gState.morphTimer); gState.morphTimer = 0; }
+        if (gState.msgUpdateTimer) { clearTimeout(gState.msgUpdateTimer); gState.msgUpdateTimer = 0; }
         gState.snap = null;
         gState.scopeMode = 'current';
         gState.replayIdx = null;
@@ -2617,6 +2686,8 @@
         gState.lastKey = '';
         gState.lastLayoutSig = '';
         gState.lastMsgKey = '';
+        gState.msgCardMode = '';
+        gState.msgCardTarget = '';
         syncScopeControl(false, 'current');
       },
       setScopeMode(val) {
@@ -2669,6 +2740,7 @@
         stopPlay();
         if (gState.rafId) cancelAnimationFrame(gState.rafId);
         if (gState.morphTimer) { clearTimeout(gState.morphTimer); gState.morphTimer = 0; }
+        if (gState.msgUpdateTimer) { clearTimeout(gState.msgUpdateTimer); gState.msgUpdateTimer = 0; }
         if (gState.ro) gState.ro.disconnect();
       },
     };

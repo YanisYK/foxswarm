@@ -1363,9 +1363,11 @@
     document.querySelectorAll('video').forEach((v) => {
       if (v.id === 'juryFinalVideo' || v.hasAttribute('controls')) {
         const panel = v.closest('.panel');
+        const renderShell = $('juryFinalRenderShell');
         const renderVisible =
           appVisible &&
           (!panel || panel.classList.contains('is-active')) &&
+          (!renderShell || renderShell.classList.contains('is-open')) &&
           !v.classList.contains('hidden') &&
           !v.closest('.hidden');
         if (!renderVisible && !v.paused) v.pause();
@@ -1392,11 +1394,21 @@
     });
   }
 
-  function animateScoreNumber(el, targetScore) {
+  function animateScoreNumber(el, targetScore, opts = {}) {
     if (!el || targetScore == null) return;
     const end = Math.round(Number(targetScore));
     if (!Number.isFinite(end)) return;
-    if (prefersReducedMotion() || state.lastAnimatedScore === end) {
+    if (el._scoreRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(el._scoreRaf);
+      el._scoreRaf = 0;
+    }
+    if (
+      Boolean(opts?.instant) ||
+      prefersReducedMotion() ||
+      state.lastAnimatedScore === end ||
+      typeof requestAnimationFrame !== 'function' ||
+      typeof performance === 'undefined'
+    ) {
       el.textContent = String(end);
       state.lastAnimatedScore = end;
       return;
@@ -1406,12 +1418,16 @@
     const dur = 366;
     const t0 = performance.now();
     const tick = (now) => {
+      if (state.lastAnimatedScore !== end) {
+        el._scoreRaf = 0;
+        return;
+      }
       const t = Math.min(1, (now - t0) / dur);
       const eased = 1 - Math.pow(1 - t, 3);
       el.textContent = String(Math.round(start + (end - start) * eased));
-      if (t < 1) requestAnimationFrame(tick);
+      el._scoreRaf = t < 1 ? requestAnimationFrame(tick) : 0;
     };
-    requestAnimationFrame(tick);
+    el._scoreRaf = requestAnimationFrame(tick);
   }
 
   function setTab(name) {
@@ -1455,6 +1471,9 @@
     state.lastJuryHistorySig = '';
     state.lastJuryCurveHtml = '';
     if ($('juryCurveCard')?.dataset) delete $('juryCurveCard').dataset.juryScopeKey;
+    $('juryCurveCard')?.classList.remove('is-pending', 'is-scored', 'is-settling');
+    if ($('juryTimeline')?.dataset) delete $('juryTimeline').dataset.tlMode;
+    $('juryTimeline')?.classList.remove('is-revealing');
     state.lastJuryTimelineHtml = '';
     state.previewSeq += 1;
     state.tasksOpen = null;
@@ -1488,7 +1507,10 @@
     state.juryDeletingIds.clear();
     closeRenderLightbox(false);
     resetJuryComposerUi();
-    setGoalCardOpen(false);
+    setGoalCardOpen(false, { instant: true });
+    setHeroCardOpen(false, { instant: true });
+    setFinalRenderOpen(false, { instant: true });
+    setJuryChatOpen(false, { instant: true });
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
     syncSseSubscription();
@@ -1508,16 +1530,105 @@
     return prevSnap.status === 'cancelled' && nextSnap.status === 'running';
   }
 
-  function setGoalCardOpen(open) {
+  function setCollapseShellOpen(shell, open, opts = {}) {
+    const isOpen = Boolean(open);
+    if (!shell) return false;
+    const wasOpen = shell.classList.contains('is-open');
+    const instant = Boolean(opts && opts.instant) || prefersReducedMotion();
+    if (!isOpen && typeof document !== 'undefined' && document.activeElement && shell.contains(document.activeElement)) {
+      try { document.activeElement.blur(); } catch {}
+    }
+    if (instant) {
+      shell.classList.add('no-anim');
+      shell.classList.toggle('is-open', isOpen);
+      shell.setAttribute('aria-hidden', String(!isOpen));
+      shell.inert = !isOpen;
+      void shell.offsetHeight;
+      shell.classList.remove('no-anim');
+      return wasOpen !== isOpen;
+    }
+    if (wasOpen !== isOpen) {
+      if (isOpen) void shell.offsetHeight;
+      shell.classList.toggle('is-open', isOpen);
+    }
+    shell.setAttribute('aria-hidden', String(!isOpen));
+    shell.inert = !isOpen;
+    return wasOpen !== isOpen;
+  }
+
+  function triggerShellEntrance(el) {
+    if (!el || prefersReducedMotion()) return;
+    if (el._enterTimer) {
+      clearTimeout(el._enterTimer);
+      el._enterTimer = 0;
+    }
+    el.classList.remove('is-entering');
+    void el.offsetWidth;
+    el.classList.add('is-entering');
+    el._enterTimer = setTimeout(() => {
+      el._enterTimer = 0;
+      el.classList.remove('is-entering');
+    }, 380);
+  }
+
+  function setGoalCardOpen(open, opts = {}) {
     const isOpen = Boolean(open);
     const shell = $('goalCardShell');
     const el = $('goalCard');
     if (shell) {
-      shell.classList.toggle('is-open', isOpen);
-      shell.setAttribute('aria-hidden', String(!isOpen));
-      shell.inert = !isOpen;
+      setCollapseShellOpen(shell, isOpen, opts);
     } else if (el) {
       el.classList.toggle('hidden', !isOpen);
+    }
+  }
+
+  function setHeroCardOpen(open, opts = {}) {
+    const isOpen = Boolean(open);
+    const shell = $('heroCardShell');
+    const card = $('heroCard');
+    if (shell) {
+      setCollapseShellOpen(shell, isOpen, opts);
+      if (card) {
+        card.tabIndex = isOpen ? 0 : -1;
+      }
+    } else if (card) {
+      card.classList.toggle('hidden', !isOpen);
+      card.tabIndex = isOpen ? 0 : -1;
+    }
+  }
+
+  function setFinalRenderOpen(open, opts = {}) {
+    const isOpen = Boolean(open);
+    const shell = $('juryFinalRenderShell');
+    const card = $('juryFinalRender');
+    if (shell) {
+      setCollapseShellOpen(shell, isOpen, opts);
+      if (card) {
+        card.setAttribute('aria-hidden', String(!isOpen));
+        card.inert = !isOpen;
+      }
+    } else if (card) {
+      card.classList.toggle('hidden', !isOpen);
+      card.setAttribute('aria-hidden', String(!isOpen));
+      card.inert = !isOpen;
+    }
+  }
+
+  function setJuryChatOpen(open, opts = {}) {
+    const isOpen = Boolean(open);
+    const shell = $('juryChatShell');
+    const chatBox = $('juryChatBox');
+    if (shell) {
+      setCollapseShellOpen(shell, isOpen, opts);
+      if (chatBox) {
+        chatBox.setAttribute('aria-hidden', String(!isOpen));
+        chatBox.inert = !isOpen;
+      }
+    } else if (chatBox) {
+      chatBox.classList.toggle('hidden', !isOpen);
+      chatBox.hidden = !isOpen;
+      chatBox.setAttribute('aria-hidden', String(!isOpen));
+      chatBox.inert = !isOpen;
     }
   }
 
@@ -2569,8 +2680,12 @@
         applyFocusVisibility();
       }
       requestAnimationFrame(() => {
+        const renderShell = $('juryFinalRenderShell');
         const renderCard = $('juryFinalRender');
-        if (renderCard && !renderCard.classList.contains('hidden')) {
+        const isRenderOpen = renderShell
+          ? renderShell.classList.contains('is-open')
+          : Boolean(renderCard && !renderCard.classList.contains('hidden'));
+        if (renderCard && isRenderOpen) {
           renderCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
         }
       });
@@ -2904,7 +3019,7 @@
     return snap?.status !== 'running' && st === 'in_progress' ? 'pending' : st;
   }
 
-  function renderGoalCard(snap) {
+  function renderGoalCard(snap, opts = {}) {
     const el = $('goalCard');
     const shell = $('goalCardShell');
     if (!el) return;
@@ -2916,14 +3031,14 @@
     const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
     const goalPending = isGoalCardPending(goal);
     if (goalPending) {
-      setGoalCardOpen(false);
+      setGoalCardOpen(false, opts);
       state.lastGoalSig = '';
       return;
     }
     const titleTxt = String(goal.title || displayChatTitle(snap) || '').trim();
     const subTxt = String(goal.subtitle || '').trim();
     if (!titleTxt && tasks.length === 0) {
-      setGoalCardOpen(false);
+      setGoalCardOpen(false, opts);
       state.lastGoalSig = '';
       return;
     }
@@ -2934,8 +3049,7 @@
     const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, tasks]);
     if (goalSig === state.lastGoalSig) {
       if (!wasOpen) {
-        if (shell) void shell.offsetHeight;
-        setGoalCardOpen(true);
+        setGoalCardOpen(true, opts);
       }
       const col = $('tasksCollapse');
       const btn = $('tasksToggleBtn');
@@ -3037,48 +3151,94 @@
     });
 
     if (!wasOpen) {
-      if (shell) void shell.offsetHeight;
-      setGoalCardOpen(true);
+      setGoalCardOpen(true, opts);
     }
+  }
+
+  function resolveOverviewHeroScore(snap) {
+    if (!snap || typeof snap !== 'object') return null;
+    const candidates = [
+      snap.best_min_score,
+      snap.jury?.latest_round_score,
+      snap.jury?.best_min_score,
+      snap.jury?.min_score,
+      snap.jury?.score,
+    ];
+    for (const raw of candidates) {
+      if (raw !== null && raw !== undefined && raw !== '' && typeof raw !== 'boolean') {
+        const num = Number(raw);
+        if (Number.isFinite(num)) return Math.round(num);
+      }
+    }
+    const verdicts = Array.isArray(snap.verdicts) ? snap.verdicts : [];
+    const vScores = verdicts
+      .map((v) =>
+        v && v.score !== null && v.score !== undefined && v.score !== '' && typeof v.score !== 'boolean'
+          ? Number(v.score)
+          : NaN
+      )
+      .filter(Number.isFinite);
+    if (vScores.length > 0) return Math.round(Math.min(...vScores));
+    const scopedRounds = scopeJuryRoundsForRun(snap.experiment_log, snap.latest_run_id);
+    const rScores = scopedRounds
+      .map((r) =>
+        r && r.min_score !== null && r.min_score !== undefined && r.min_score !== '' && typeof r.min_score !== 'boolean'
+          ? Number(r.min_score)
+          : NaN
+      )
+      .filter(Number.isFinite);
+    if (rScores.length > 0) return Math.round(rScores[rScores.length - 1]);
+    return null;
   }
 
   function canShowOverviewHero(snap) {
     if (!snap || typeof snap !== 'object') return false;
-    return (
-      snap.best_min_score != null &&
-      Number.isFinite(Number(snap.best_min_score)) &&
-      !snap.hide_overview_score &&
-      !snap.jury_pending_new_run &&
-      snap.current_run_jury_done !== false &&
-      snap.status !== 'running'
+    if (snap.hide_overview_score || snap.jury_pending_new_run) return false;
+    const score = resolveOverviewHeroScore(snap);
+    if (score == null) return false;
+    if (snap.jury && typeof snap.jury.current_run_ready === 'boolean') {
+      return snap.jury.current_run_ready === true;
+    }
+    if (snap.current_run_jury_done === false) return false;
+    const currentJudges = (Array.isArray(snap.agents) ? snap.agents : []).filter(
+      (a) => a && !a.is_planned && !a.is_historical && isJudgeAgent(a)
     );
+    const hasActiveCurrentRunJudges =
+      snap.status !== 'cancelled' &&
+      currentJudges.some((a) => a.status === 'running' || Boolean(a.needs_user));
+    const hasCurrentRunScore = score != null;
+    return hasCurrentRunScore && !hasActiveCurrentRunJudges;
   }
 
-  function renderHero(snap) {
+  function renderHero(snap, opts = {}) {
     const lb = snap.live_bar || {};
     state.baseElapsed = Number(lb.elapsed_s || 0);
 
-    // Hide score card in Overview until the current request finishes with a verified Jury score
-    const heroCard = $('heroCard');
+    // Reveal Jury score immediately once current-run Jury completes, even while snap.status === 'running'
     const showHero = canShowOverviewHero(snap);
-    if (heroCard) heroCard.classList.toggle('hidden', !showHero);
     if (!showHero) {
+      setHeroCardOpen(false, opts);
       state.lastAnimatedScore = null;
       return;
     }
 
     const target = snap.target_score || 93;
-    const score = snap.best_min_score;
+    const score = resolveOverviewHeroScore(snap);
     const box = $('heroScoreBox');
-    box.classList.remove('ok', 'warn', 'bad');
-    animateScoreNumber($('heroScoreVal'), score);
-    box.setAttribute('aria-label', `Jury score: ${score} out of 100`);
-    const heroTone = aggregateVerdictsTone(score, snap.verdicts, target);
-    if (heroTone !== 'empty') box.classList.add(heroTone);
+    if (box) {
+      box.classList.remove('ok', 'warn', 'bad');
+      animateScoreNumber($('heroScoreVal'), score, { instant: Boolean(opts?.instant) });
+      box.setAttribute('aria-label', `Jury score: ${score} out of 100`);
+      const heroTone = aggregateVerdictsTone(score, snap.verdicts, target);
+      if (heroTone !== 'empty') box.classList.add(heroTone);
+    }
 
     const hl = $('heroHeadline');
-    hl.textContent = shortHeadline(snap);
-    hl.classList.toggle('is-shimmer', snap.status === 'running');
+    if (hl) {
+      const nextHeadline = shortHeadline(snap);
+      if (hl.textContent !== nextHeadline) hl.textContent = nextHeadline;
+      hl.classList.toggle('is-shimmer', snap.status === 'running');
+    }
 
     const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
     const total = realAgents.length;
@@ -3096,6 +3256,8 @@
         : `${total} agent${total > 1 ? 's' : ''}${timePart}${clockPart}`;
     const heroMetaEl = $('heroMeta');
     if (heroMetaEl && heroMetaEl.textContent !== nextHeroMeta) heroMetaEl.textContent = nextHeroMeta;
+
+    setHeroCardOpen(true, opts);
   }
 
   function renderRecoveryTag(ag) {
@@ -4027,13 +4189,24 @@
       return;
     }
     const end = Math.round(Number(nextScore));
+    const hadEmptyPrev = Boolean(
+      (el.dataset && el.dataset.scoreNum === '') ||
+      String(el.textContent || '').trim() === '--'
+    );
     const prevRaw = el.dataset && el.dataset.scoreNum !== undefined && el.dataset.scoreNum !== '' ? Number(el.dataset.scoreNum) : Number(el.textContent);
     if (el.dataset) el.dataset.scoreNum = String(end);
-    if (reducedMotion || !Number.isFinite(prevRaw) || prevRaw === end || typeof requestAnimationFrame !== 'function' || typeof performance === 'undefined') {
+    if (
+      reducedMotion ||
+      (!Number.isFinite(prevRaw) && !hadEmptyPrev) ||
+      prevRaw === end ||
+      typeof requestAnimationFrame !== 'function' ||
+      typeof performance === 'undefined'
+    ) {
       el.textContent = String(end);
       return;
     }
-    const start = Math.round(prevRaw), dur = 366, t0 = performance.now();
+    const start = Number.isFinite(prevRaw) ? Math.round(prevRaw) : Math.max(0, end - 20);
+    const dur = 366, t0 = performance.now();
     const tick = (now) => {
       if (el.dataset && el.dataset.scoreNum !== String(end)) return;
       const t = Math.min(1, (now - t0) / dur);
@@ -4873,16 +5046,13 @@
     return snap.jury_chat_open === true && snap.final_render?.ready === true;
   }
 
-  function renderJuryChat(snap, isPlayableVideo) {
+  function renderJuryChat(snap, isPlayableVideo, opts = {}) {
     const chatBox = $('juryChatBox');
     if (!chatBox) return;
     const chatOpen = isJuryChatCurrentlyOpen(snap);
-    chatBox.classList.toggle('hidden', !chatOpen);
-    chatBox.hidden = !chatOpen;
-    chatBox.setAttribute('aria-hidden', String(!chatOpen));
-    chatBox.inert = !chatOpen;
 
     if (!chatOpen) {
+      setJuryChatOpen(false, opts);
       chatBox.classList.remove('is-dragover');
       setJuryChatError('');
       return;
@@ -4899,6 +5069,7 @@
     renderJuryNotesList(snap, isPlayableVideo);
     renderPendingJuryAttachments();
     updateJurySendButtonState();
+    setJuryChatOpen(true, opts);
   }
 
   function openRenderLightbox() {
@@ -4931,12 +5102,14 @@
       lb.setAttribute('aria-hidden', 'true');
     }
     if (wasOpen && restoreFocus) {
+      const renderShell = $('juryFinalRenderShell');
       const trigger = $('juryFinalImgBtn');
-      if (trigger && !trigger.classList.contains('hidden')) trigger.focus();
+      const shellOpen = !renderShell || renderShell.classList.contains('is-open');
+      if (shellOpen && trigger && !trigger.classList.contains('hidden')) trigger.focus();
     }
   }
 
-  function applyFinalRenderMediaDom(kind, item, renderKey, mediaRes, snap) {
+  function applyFinalRenderMediaDom(kind, item, renderKey, mediaRes, snap, opts = {}) {
     const videoWrap = $('juryFinalVideoWrap');
     const videoEl = $('juryFinalVideo');
     const streamFallback = $('juryFinalStreamFallback');
@@ -4977,7 +5150,7 @@
           streamFallback.textContent = `Video render ready (${fname}). Open in Sidecar panel for full streaming playback.`;
         }
       }
-      renderJuryChat(snap, playable);
+      renderJuryChat(snap, playable, opts);
     } else {
       if (videoWrap) videoWrap.classList.add('hidden');
       if (videoEl) {
@@ -5006,18 +5179,16 @@
         const cap = $('renderLightboxCaption');
         if (cap) cap.textContent = item.name || 'Final render';
       }
-      renderJuryChat(snap, false);
+      renderJuryChat(snap, false, opts);
     }
   }
 
-  function renderFinalRender(snap) {
+  function renderFinalRender(snap, opts = {}) {
     const card = $('juryFinalRender');
     if (!card) return;
     const data = normalizeFinalRenderData(snap?.final_render);
     if (!data) {
-      card.classList.add('hidden');
-      card.setAttribute('aria-hidden', 'true');
-      card.inert = true;
+      setFinalRenderOpen(false, opts);
       state.lastFinalRenderKey = '';
       state.lastFinalRenderSwitchSig = '';
       state.lastJuryNotesSig = '';
@@ -5033,13 +5204,9 @@
         delete imgEl.dataset.renderKey;
       }
       closeRenderLightbox(false);
-      renderJuryChat(snap, false);
+      renderJuryChat(snap, false, opts);
       return;
     }
-
-    card.classList.remove('hidden');
-    card.setAttribute('aria-hidden', 'false');
-    card.inert = false;
 
     const selectable = data.switcherImages.length >= 2 ? data.switcherImages : [data.primary];
     let activeItem = selectable.find((it) => it.id === state.selectedFinalRenderId) || selectable[0];
@@ -5059,7 +5226,8 @@
     const syncMedia = resolveFinalRenderMediaUrlSync(runId, activeItem, data.revision);
     if (syncMedia) {
       state.lastFinalRenderKey = renderKey;
-      applyFinalRenderMediaDom(activeKind, activeItem, renderKey, syncMedia, snap);
+      applyFinalRenderMediaDom(activeKind, activeItem, renderKey, syncMedia, snap, opts);
+      setFinalRenderOpen(true, opts);
       return;
     }
 
@@ -5069,7 +5237,8 @@
         $('juryFinalVideo')?.dataset.renderKey === renderKey &&
         !$('juryFinalVideo')?.classList.contains('hidden')
     );
-    renderJuryChat(snap, isAlreadyLoadedVideo);
+    renderJuryChat(snap, isAlreadyLoadedVideo, opts);
+    setFinalRenderOpen(true, opts);
     if (state.lastFinalRenderKey === renderKey) return;
     state.lastFinalRenderKey = renderKey;
     const seq = ++state.finalRenderMediaSeq;
@@ -5354,7 +5523,7 @@
     }
   }
 
-  function renderJury(snap) {
+  function renderJury(snap, opts = {}) {
     const verdicts = snap.verdicts || [];
     const exps = snap.experiment_log || [];
     const target = snap.target_score || 93;
@@ -5362,6 +5531,7 @@
     const noCurrentJury =
       verdicts.length === 0 &&
       (Boolean(snap.jury_pending_new_run) ||
+        snap.jury?.current_run_ready === false ||
         snap.current_run_jury_done === false ||
         snap.best_min_score == null);
     const pendingLabel =
@@ -5383,11 +5553,25 @@
     );
     const curveCardEl = $('juryCurveCard');
     if (curveCardEl && curveModel.sig !== state.lastJuryCurveHtml) {
+      const wasPending = curveCardEl.classList.contains('is-pending');
+      const isPendingNow = curveModel.score == null;
       state.lastJuryCurveHtml = curveModel.sig;
-      patchJuryQualityCardInPlace(curveCardEl, curveModel);
+      const patchedInPlace = patchJuryQualityCardInPlace(curveCardEl, curveModel);
+      curveCardEl.classList.toggle('is-pending', isPendingNow);
+      curveCardEl.classList.toggle('is-scored', !isPendingNow);
+      if (patchedInPlace && wasPending !== isPendingNow && !opts?.instant && !prefersReducedMotion()) {
+        if (curveCardEl._settleTimer) clearTimeout(curveCardEl._settleTimer);
+        curveCardEl.classList.remove('is-settling');
+        void curveCardEl.offsetWidth;
+        curveCardEl.classList.add('is-settling');
+        curveCardEl._settleTimer = setTimeout(() => {
+          curveCardEl._settleTimer = 0;
+          curveCardEl.classList.remove('is-settling');
+        }, 320);
+      }
     }
 
-    renderFinalRender(snap);
+    renderFinalRender(snap, opts);
 
     const tlEl = $('juryTimeline');
     let tlEmpty = false;
@@ -5459,10 +5643,10 @@
         tlEmpty = true;
         tlHtml =
           snap.status === 'cancelled'
-            ? '<div class="wait-card">Run cancelled before Jury evaluation.</div>'
+            ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run cancelled before Jury evaluation.</div>'
             : snap.status === 'done' && snap.current_run_jury_done === false
-              ? '<div class="wait-card">No Jury evaluation ran for this request.</div>'
-              : '<div class="wait-card">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
+              ? '<div id="juryEmptyState" class="wait-card jury-empty-state">No Jury evaluation ran for this request.</div>'
+              : '<div id="juryEmptyState" class="wait-card jury-empty-state">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
       }
     } else {
       tlHtml = verdicts
@@ -5529,8 +5713,21 @@
     }
     tlEl.classList.toggle('is-empty', tlEmpty);
     if (tlHtml !== state.lastJuryTimelineHtml) {
+      const prevMode = tlEl.dataset.tlMode || '';
+      const nextMode = tlEmpty ? 'empty' : verdicts.length > 0 ? 'verdicts' : 'live';
       state.lastJuryTimelineHtml = tlHtml;
       tlEl.innerHTML = tlHtml;
+      tlEl.dataset.tlMode = nextMode;
+      if (prevMode && prevMode !== nextMode && !opts?.instant && !prefersReducedMotion()) {
+        if (tlEl._revealTimer) clearTimeout(tlEl._revealTimer);
+        tlEl.classList.remove('is-revealing');
+        void tlEl.offsetWidth;
+        tlEl.classList.add('is-revealing');
+        tlEl._revealTimer = setTimeout(() => {
+          tlEl._revealTimer = 0;
+          tlEl.classList.remove('is-revealing');
+        }, 320);
+      }
     }
 
     renderJuryHistoryBubble(snap);
@@ -5542,16 +5739,28 @@
   const isHidden = () => document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
 
   function showEmptyState() {
-    $('skeleton').classList.add('hidden');
+    const skel = $('skeleton');
+    if (skel) {
+      skel.classList.add('hidden');
+      skel.setAttribute('aria-busy', 'false');
+    }
     closeRenderLightbox(false);
     setFocusIslandOpen(false);
-    setGoalCardOpen(false);
+    setGoalCardOpen(false, { instant: true });
+    setHeroCardOpen(false, { instant: true });
+    setFinalRenderOpen(false, { instant: true });
+    setJuryChatOpen(false, { instant: true });
     bgNotifier.reset();
     if (graphCtrl?.reset) graphCtrl.reset();
     else if (graphCtrl?.setScopeMode) graphCtrl.setScopeMode('current');
     $('appShell').classList.add('hidden');
-    $('emptyShell').classList.remove('hidden');
+    const emptyEl = $('emptyShell');
+    const wasEmptyHidden = Boolean(emptyEl?.classList.contains('hidden'));
     $('emptyFoxImg').src = mascotSrc('directeur', true);
+    if (emptyEl) {
+      emptyEl.classList.remove('hidden');
+      if (wasEmptyHidden) triggerShellEntrance(emptyEl);
+    }
     syncVisibleVideos();
   }
 
@@ -5577,8 +5786,6 @@
       state.runs = [];
     }
 
-    $('skeleton').classList.add('hidden');
-
     if (state.explicitRunParam && state.runId) {
       // Allow explicit standalone QA `?run=<id>` inspection
     } else if (preferred && state.runs.some((r) => r.run_id === preferred)) {
@@ -5595,9 +5802,12 @@
       return;
     }
 
-    $('emptyShell').classList.add('hidden');
     await refresh(true);
-    applyFocusVisibility();
+    if (!state.snap) {
+      showEmptyState();
+    } else {
+      applyFocusVisibility();
+    }
     syncSseSubscription();
   }
 
@@ -5743,17 +5953,25 @@
         }
         state.snap = snap;
         state.lastEtag = snap.etag || '';
+        const skel = $('skeleton');
+        if (skel) {
+          skel.classList.add('hidden');
+          skel.setAttribute('aria-busy', 'false');
+        }
         $('emptyShell').classList.add('hidden');
-        $('appShell').classList.remove('hidden');
+        const appShellEl = $('appShell');
+        appShellEl.classList.remove('hidden');
+        if (wasShellHidden) triggerShellEntrance(appShellEl);
         if (snap.ui_prefs) applySyncedPrefs(snap.ui_prefs, false);
+        const mountOpts = wasShellHidden ? { instant: true } : {};
         renderFocusIsland(snap);
         renderHeader(snap);
-        renderGoalCard(snap);
-        renderHero(snap);
+        renderGoalCard(snap, mountOpts);
+        renderHero(snap, mountOpts);
         renderAgentGroups(snap);
         renderMembersTab(snap);
         if (graphCtrl) graphCtrl.update(snap);
-        renderJury(snap);
+        renderJury(snap, mountOpts);
         applyFocusVisibility();
         syncVisibleVideos();
         bgNotifier.observe(snap);
@@ -6152,7 +6370,8 @@
     if (!state.snap || !isJuryChatCurrentlyOpen(state.snap)) return;
     if (state.tab !== 'jury') return;
     const chatBox = $('juryChatBox');
-    if (!chatBox || chatBox.classList.contains('hidden')) return;
+    const chatShell = $('juryChatShell');
+    if (!chatBox || (chatShell ? !chatShell.classList.contains('is-open') : chatBox.classList.contains('hidden'))) return;
     const active = document.activeElement;
     const renderCard = $('juryFinalRender');
     if (active && active !== document.body && renderCard && !renderCard.contains(active)) return;
@@ -6330,6 +6549,7 @@
   window.FoxSwarmUi = {
     BOARD_KIND_LABEL,
     classifyMemberStatus,
+    resolveOverviewHeroScore,
     canShowOverviewHero,
     buildFocusIslandPayload,
     createFocusCrossfadeScheduler,

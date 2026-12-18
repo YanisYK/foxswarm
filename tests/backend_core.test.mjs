@@ -3563,6 +3563,9 @@ describe('FoxSwarm v31: Current-run Jury isolation, Jury history bubble, Inactiv
         pick('isAgentActivelyRunning'),
         pick('isAgentSleeping'),
         pick('classifyMemberStatus'),
+        pick('isJudgeAgent'),
+        pick('scopeJuryRoundsForRun'),
+        pick('resolveOverviewHeroScore'),
         pick('canShowOverviewHero'),
         'Object.assign(this, { isAgentActivelyRunning, isAgentSleeping, classifyMemberStatus, canShowOverviewHero });',
       ].join('\n'),
@@ -3592,13 +3595,14 @@ describe('FoxSwarm v31: Current-run Jury isolation, Jury history bubble, Inactiv
     ]);
 
     const afterR1 = core.getRunSnapshot(`chat_${conv}`);
+    eq(afterR1.jury?.current_run_ready, true);
     eq(afterR1.current_run_jury_done, true);
     eq(afterR1.hide_overview_score, false);
     eq(afterR1.best_min_score, 95);
     eq(afterR1.verdicts.length, 2);
     eq(afterR1.previous_jury_runs.length, 0);
 
-    // Mid-run Round 1 judged on Run 2 while Run 2 is STILL running Round 2 -> Overview MUST stay hidden!
+    // Mid-run Round 1 judged on Run 2 while Run 2 is STILL running Round 2 -> immediate current-run Jury readiness!
     writeEvents(r2, [
       { ts: iso(30), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Upgrade Jury archive', active_studios: ['apps_web_ui'], target_score: 93 } },
       { ts: iso(32), type: 'agent_started', data: { agent_key: 's2_b2', stage_id: 'stage_2_compete_1', role: 'V1 · Jury Builder' } },
@@ -3608,15 +3612,16 @@ describe('FoxSwarm v31: Current-run Jury isolation, Jury history bubble, Inactiv
     const r2MidRun = core.getRunSnapshot(`chat_${conv}`);
     eq(r2MidRun.status, 'running');
     eq(r2MidRun.best_min_score, 86);
-    eq(r2MidRun.current_run_jury_done, false, 'mid-run Round 1 score must NOT mark current_run_jury_done true');
-    eq(r2MidRun.hide_overview_score, true, 'Overview must stay hidden while Round 2 is running');
+    eq(r2MidRun.jury?.current_run_ready, true, 'completed Round 1 Jury must mark jury.current_run_ready true immediately while running');
+    eq(r2MidRun.current_run_jury_done, true, 'completed Round 1 Jury must mark current_run_jury_done true immediately while running');
+    eq(r2MidRun.hide_overview_score, false, 'Overview score reveals immediately once current-run Round 1 Jury finishes');
     eq(r2MidRun.previous_jury_runs.length, 1);
     eq(r2MidRun.previous_jury_runs[0].run_id, r1);
     eq(r2MidRun.previous_jury_runs[0].min_score, 95);
     eq(r2MidRun.previous_jury_runs[0].verdicts.length, 2);
     eq(r2MidRun.previous_jury_runs[0].pillars.engineering, 96);
 
-    // Run 2 starts fresh unjudged (0 verdicts) -> zero fallback to Run 1
+    // Run 3 starts fresh unjudged (0 verdicts) -> zero fallback to Run 1 or Run 2
     const r3 = '20261217_151000_v31_run3';
     writeEvents(r3, [
       { ts: iso(60), type: 'run_started', data: { parent_conversation_id: conv, raw_task: 'Polish Members tab', active_studios: ['apps_web_ui'], target_score: 93 } },
@@ -3625,6 +3630,7 @@ describe('FoxSwarm v31: Current-run Jury isolation, Jury history bubble, Inactiv
     const r3Pending = core.getRunSnapshot(`chat_${conv}`);
     eq(r3Pending.best_min_score, null, 'new running tournament must never fall back to olderSnaps score');
     eq(r3Pending.verdicts.length, 0, 'new running tournament must never fall back to olderSnaps verdicts');
+    eq(r3Pending.jury?.current_run_ready, false, 'new running tournament with 0 verdicts must keep jury.current_run_ready false');
     eq(r3Pending.current_run_jury_done, false);
     eq(r3Pending.hide_overview_score, true);
     eq(r3Pending.previous_jury_runs.length, 2);
@@ -8177,5 +8183,463 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
         ok(existsSync(join(dirname(mdPath), target)), `Broken local image/media src "${src}" in ${mdPath}`);
       }
     }
+  });
+});
+
+// FoxSwarm v1.2.1: Immediate live Jury readiness signal & smooth collapse-reveal invariants
+describe('FoxSwarm v1.2.1: Immediate live Jury readiness signal & smooth collapse-reveal invariants', () => {
+  const eq = assert.strictEqual;
+  const neq = assert.notStrictEqual;
+  const deq = assert.deepStrictEqual;
+  const ok = assert.ok;
+  const baseMs = Date.now() - 120000;
+  const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+  const ev = (s, type, data) => ({ ts: iso(s), type, data });
+  const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+
+  const writeRun = (id, evs) => {
+    const dir = join(fakeRunsDir, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+
+  const scanBalanced = (src, openIdx, openCh = '{', closeCh = '}') => {
+    let depth = 0, i = openIdx, quote = null, lc = false, bc = false, inRe = false, inCls = false, prev = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (lc) { if (ch === '\n') lc = false; i++; continue; }
+      if (bc) { if (ch === '*' && nx === '/') { bc = false; i += 2; continue; } i++; continue; }
+      if (inRe) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '[') inCls = true;
+        else if (ch === ']') inCls = false;
+        else if (ch === '/' && !inCls) { inRe = false; prev = '/'; }
+        i++; continue;
+      }
+      if (quote) { if (ch === '\\') { i += 2; continue; } if (ch === quote) { quote = null; prev = ch; } i++; continue; }
+      if (ch === '/' && nx === '/') { lc = true; i += 2; continue; }
+      if (ch === '/' && nx === '*') { bc = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prev)) { inRe = true; inCls = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i++; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) { depth--; if (depth === 0) return i + 1; }
+      if (!/\s/.test(ch)) prev = ch;
+      i++;
+    }
+    return -1;
+  };
+
+  const extractAppBundle = (appJs, roots) => {
+    const pick = (name) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(appJs);
+      if (!m) return null;
+      const pEnd = scanBalanced(appJs, m.index + m[0].length - 1, '(', ')');
+      const ob = pEnd > -1 ? appJs.indexOf('{', pEnd) : -1;
+      const end = ob > -1 ? scanBalanced(appJs, ob, '{', '}') : -1;
+      return end > ob ? appJs.slice(m.index, end) : null;
+    };
+    const seen = new Map();
+    const q = [...roots];
+    while (q.length) {
+      const n = q.shift();
+      if (seen.has(n)) continue;
+      const code = pick(n);
+      if (!code) continue;
+      seen.set(n, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const c = m[1];
+        if (!seen.has(c) && c !== n && !/^(?:render|mount|bind|init|poll|fetch|open|setTab|schedule|apply|sync)/i.test(c)) {
+          q.push(c);
+        }
+      }
+    }
+    return [...seen.values()].join('\n');
+  };
+
+  const scanCssBalanced = (cssText, openIdx) => {
+    let depth = 0, i = openIdx, quote = null, bc = false;
+    while (i < cssText.length) {
+      const ch = cssText[i], nx = cssText[i + 1];
+      if (bc) { if (ch === '*' && nx === '/') { bc = false; i += 2; continue; } i++; continue; }
+      if (quote) { if (ch === '\\') { i += 2; continue; } if (ch === quote) quote = null; i++; continue; }
+      if (ch === '/' && nx === '*') { bc = true; i += 2; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; i++; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') { depth--; if (depth === 0) return i + 1; }
+      i++;
+    }
+    return -1;
+  };
+
+  const hasCssRule = (cssText, selectorRe, propRegexes) => {
+    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+    for (let m; (m = ruleRe.exec(clean)); ) {
+      if (!selectorRe.test(m[1])) continue;
+      if (propRegexes.every((pr) => pr.test(m[2]))) return true;
+    }
+    return false;
+  };
+
+  it('(a) flips snap.jury.current_run_ready true immediately when Round 1 Jury finishes while status === running (all judges done, round_judged/round_completed, Improver Round 2, and streaming Orchestrator) with ETag invalidation', () => {
+    const conv = 'f1210001-1111-4222-8333-444455550001';
+    const runId = '20261218_175500_v121_live_jury_ready';
+
+    // 1. Pre-Jury build phase + active Round 1 judges (0/2 done) + partial Round 1 (1/2 done): strictly false
+    const preEvs = [
+      ev(0, 'run_started', { parent_conversation_id: conv, raw_task: 'Immediate Jury reveal test', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Motion Track' }),
+      ev(8, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Motion Track', ok: true, duration_s: 6 }),
+      ev(10, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+      ev(10, 'agent_started', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge' }),
+    ];
+    writeRun(runId, preEvs);
+    const snapActiveJury = core.getRunSnapshot(runId);
+    eq(snapActiveJury.status, 'running');
+    eq(snapActiveJury.jury?.current_run_ready, false, 'active 0/2 Jury must keep jury.current_run_ready false');
+    eq(snapActiveJury.best_min_score, null);
+    eq(snapActiveJury.hide_overview_score, true);
+    eq(core.getRunSnapshot(`chat_${conv}`).jury?.current_run_ready, false);
+
+    // Only 1 of 2 judges finishes with partial score -> still NOT ready!
+    const partialEvs = [
+      ...preEvs,
+      ev(15, 'agent_finished', {
+        agent_key: 's3_j1',
+        stage_id: 'stage_3_r1_judge',
+        role: 'R1 · Technical & Proof Judge',
+        ok: true,
+        duration_s: 5,
+        judge_partial: { judge: 'R1 · Technical & Proof Judge', score: 95, blocking_issues: [] },
+      }),
+    ];
+    writeRun(runId, partialEvs);
+    const snapPartial = core.getRunSnapshot(runId);
+    eq(snapPartial.status, 'running');
+    eq(snapPartial.jury?.current_run_ready, false, 'partial 1/2 judge must keep jury.current_run_ready false');
+    eq(snapPartial.jury?.judges_total, 2);
+    eq(snapPartial.jury?.judges_done, 1);
+    eq(snapPartial.best_min_score, null);
+    neq(snapPartial.etag, snapActiveJury.etag, 'judge partial completion must invalidate ETag');
+
+    // 2. Both current-run judges finish with numeric scores BEFORE round_judged arrives -> flips true immediately while running!
+    const allJudgesDoneEvs = [
+      ...partialEvs,
+      ev(18, 'agent_finished', {
+        agent_key: 's3_j2',
+        stage_id: 'stage_3_r1_judge',
+        role: 'R1 · World Benchmark Judge',
+        ok: true,
+        duration_s: 8,
+        judge_partial: { judge: 'R1 · World Benchmark Judge', score: 91, blocking_issues: ['Tighten margin'] },
+      }),
+    ];
+    writeRun(runId, allJudgesDoneEvs);
+    const snapAllJudges = core.getRunSnapshot(runId);
+    const chatAllJudges = core.getRunSnapshot(`chat_${conv}`);
+    for (const s of [snapAllJudges, chatAllJudges]) {
+      eq(s.status, 'running', 'run is still running before round_judged/run_finished');
+      eq(s.jury?.current_run_ready, true, 'all current-run judges finishing with numeric scores must flip jury.current_run_ready true');
+      eq(s.jury?.latest_round_score, 91);
+      eq(s.jury?.judges_total, 2);
+      eq(s.jury?.judges_done, 2);
+      eq(s.best_min_score, 91);
+      eq(s.current_run_jury_done, true);
+      eq(s.hide_overview_score, false);
+    }
+    neq(snapAllJudges.etag, snapPartial.etag, 'final judge completion flipping current_run_ready must invalidate ETag');
+
+    // Incremental snapshot delta losslessly round-trips false -> true readiness flip
+    const deltaReady = core.computeSnapshotDelta(snapPartial, snapAllJudges);
+    ok(deltaReady && deltaReady.delta === true, 'delta must encode readiness flip cleanly');
+    deq(core.applySnapshotDelta(snapPartial, deltaReady), snapAllJudges);
+
+    // 3. Round 1 round_judged + Improver Round 2 running -> stays true while status === running!
+    const r1ImpEvs = [
+      ...allJudgesDoneEvs,
+      ev(20, 'round_judged', {
+        round: 1,
+        min_score: 88,
+        avg_score: 90,
+        verdicts: [
+          { judge: 'R1 · Technical & Proof Judge', score: 92, blocking_issues: [] },
+          { judge: 'R1 · World Benchmark Judge', score: 88, blocking_issues: ['Tighten spacing'] },
+        ],
+      }),
+      ev(22, 'agent_started', { agent_key: 's3_imp1', stage_id: 'stage_3_r1_improve', role: 'R1 · Surgical Improver' }),
+    ];
+    writeRun(runId, r1ImpEvs);
+    const snapImprover = core.getRunSnapshot(runId);
+    const chatImprover = core.getRunSnapshot(`chat_${conv}`);
+    for (const s of [snapImprover, chatImprover]) {
+      eq(s.status, 'running', 'Improver Round 2 must keep status === running');
+      eq(s.jury?.current_run_ready, true, 'Improver Round 2 after Round 1 Jury must keep jury.current_run_ready true');
+      eq(s.jury?.completed_rounds, 1);
+      eq(s.jury?.latest_round_score, 88);
+      eq(s.best_min_score, 88);
+      eq(s.hide_overview_score, false);
+    }
+    neq(snapImprover.etag, snapAllJudges.etag, 'round_judged must invalidate ETag');
+
+    // 4. Round 2 finishes via round_completed while run is STILL running -> updates score & ETag immediately!
+    const r2CompletedEvs = [
+      ...r1ImpEvs,
+      ev(30, 'agent_finished', { agent_key: 's3_imp1', stage_id: 'stage_3_r1_improve', role: 'R1 · Surgical Improver', ok: true, duration_s: 8 }),
+      ev(36, 'round_completed', {
+        round: 2,
+        min_score: 96,
+        avg_score: 96.5,
+        verdicts: [
+          { judge: 'R2 · Technical & Proof Judge', score: 97, blocking_issues: [] },
+          { judge: 'R2 · World Benchmark Judge', score: 96, blocking_issues: [] },
+        ],
+      }),
+    ];
+    writeRun(runId, r2CompletedEvs);
+    const snapR2 = core.getRunSnapshot(runId);
+    eq(snapR2.status, 'running');
+    eq(snapR2.jury?.current_run_ready, true, 'round_completed must expose jury.current_run_ready true');
+    eq(snapR2.jury?.completed_rounds, 2);
+    eq(snapR2.jury?.latest_round_score, 96);
+    eq(snapR2.best_min_score, 96);
+    neq(snapR2.etag, snapImprover.etag, 'round_completed must invalidate ETag');
+
+    // 5. Workflow finishes while parent Orchestrator is STILL streaming its final answer (same turn, no new USER_INPUT)
+    writeRun(runId, [...r2CompletedEvs, ev(40, 'run_finished', { best_min_score: 96, best_avg_score: 96.5 })]);
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-5), content: '/foxswarm Immediate Jury reveal test' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(45), tool_calls: [{ name: 'read_file', args: { Path: 'shared/backend_core.mjs' } }] },
+    ]);
+    const snapOrchStreaming = core.getRunSnapshot(`chat_${conv}`);
+    eq(snapOrchStreaming.status, 'running', 'parent Orchestrator streaming final answer keeps status === running');
+    eq(snapOrchStreaming.jury?.current_run_ready, true, 'streaming Orchestrator on same turn MUST keep jury.current_run_ready true');
+    eq(snapOrchStreaming.current_run_jury_done, true);
+    eq(snapOrchStreaming.hide_overview_score, false);
+    eq(snapOrchStreaming.best_min_score, 96);
+
+    // 6. Cancelled with no current-run verdict, failed run & solo live conversation are strictly false
+    const cancelRunId = '20261218_175520_v121_cancel_no_verdict';
+    writeRun(cancelRunId, [
+      ev(0, 'run_started', { raw_task: 'Cancelled before Jury', active_studios: ['code_strategy'] }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Track' }),
+      ev(6, 'run_finished', { status: 'cancelled' }),
+    ]);
+    const snapCancel = core.getRunSnapshot(cancelRunId);
+    eq(snapCancel.status, 'cancelled');
+    eq(snapCancel.jury?.current_run_ready, false, 'cancelled run with no current-run verdict must be false');
+    eq(snapCancel.hide_overview_score, true);
+
+    const failRunId = '20261218_175530_v121_failed_run';
+    writeRun(failRunId, [
+      ev(0, 'run_started', { raw_task: 'Failed run', active_studios: ['code_strategy'] }),
+      ev(6, 'run_finished', { status: 'failed', ok: false }),
+    ]);
+    eq(core.getRunSnapshot(failRunId).jury?.current_run_ready, false, 'failed run must keep jury.current_run_ready false');
+
+    const soloConv = 'f1210001-1111-4222-8333-444455550009';
+    writeTranscript(soloConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(10), content: '/foxswarm Quick solo edit' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(12), tool_calls: [{ name: 'read_file', args: { Path: 'package.json' } }] },
+    ]);
+    eq(core.buildLiveConversationSnapshot(soloConv).jury?.current_run_ready, false, 'solo live snapshot must keep jury.current_run_ready false');
+  });
+
+  it('(b) keeps snap.jury.current_run_ready strictly false on new follow-up requests until new Jury finishes and verifies canShowOverviewHero VM contract', () => {
+    const conv = 'f1210002-1111-4222-8333-444455550001';
+    const r1 = '20261218_175600_v121_followup_r1';
+    const r2 = '20261218_175700_v121_followup_r2';
+
+    writeRun(r1, [
+      ev(0, 'run_started', { parent_conversation_id: conv, raw_task: 'First scored run', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(8, 'round_judged', { round: 1, min_score: 97, avg_score: 97, verdicts: [{ judge: 'R1 · Tech', score: 97, blocking_issues: [] }] }),
+      ev(10, 'run_finished', { best_min_score: 97 }),
+    ]);
+    const doneR1 = core.getRunSnapshot(`chat_${conv}`);
+    eq(doneR1.jury?.current_run_ready, true);
+    eq(doneR1.best_min_score, 97);
+
+    // 1. Plain follow-up request starts -> clears current-run readiness immediately and archives Run 1
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-2), content: '/foxswarm First scored run' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(11), content: 'Completed at 97/100.' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(25), content: 'Now check light theme contrast' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(26), tool_calls: [{ name: 'read_file', args: { Path: 'ui/styles.css' } }] },
+    ]);
+    const plainActive = core.getRunSnapshot(`chat_${conv}`);
+    eq(plainActive.status, 'running');
+    eq(plainActive.jury?.current_run_ready, false, 'new plain follow-up must reset jury.current_run_ready to false');
+    eq(plainActive.best_min_score, null);
+    eq(plainActive.hide_overview_score, true);
+    eq(plainActive.previous_jury_runs?.[0]?.min_score, 97);
+
+    // Even after plain unjudged follow-up finishes -> stays false (never resurrects Run 1's 97)
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-2), content: '/foxswarm First scored run' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(11), content: 'Completed at 97/100.' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(25), content: 'Now check light theme contrast' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(30), content: 'Light theme contrast verified.' },
+    ]);
+    const plainDone = core.getRunSnapshot(`chat_${conv}`);
+    eq(plainDone.jury?.current_run_ready, false, 'finished unjudged follow-up must keep jury.current_run_ready false');
+    eq(plainDone.best_min_score, null);
+
+    // 2. Explicit new /foxswarm launch -> jury_pending_new_run === true and jury.current_run_ready === false
+    writeTranscript(conv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(-2), content: '/foxswarm First scored run' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(11), content: 'Completed at 97/100.' },
+      { step_index: 3, type: 'USER_INPUT', created_at: iso(40), content: '/foxswarm Polish all modal reveals' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(42), tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }] },
+    ]);
+    const launchPending = core.getRunSnapshot(`chat_${conv}`);
+    eq(launchPending.jury_pending_new_run, true);
+    eq(launchPending.jury?.current_run_ready, false, 'pending new /foxswarm launch must keep jury.current_run_ready false');
+    eq(launchPending.best_min_score, null);
+
+    // 3. New Run 2 starts (Tracks + 1/2 judge partial) -> STILL jury_pending_new_run === true & current_run_ready === false
+    const r2Pre = [
+      ev(50, 'run_started', { parent_conversation_id: conv, raw_task: 'Polish all modal reveals', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(52, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Modal Motion' }),
+      ev(58, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Modal Motion', ok: true }),
+      ev(60, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Tech Judge' }),
+      ev(60, 'agent_started', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge' }),
+      ev(64, 'agent_finished', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Tech Judge', ok: true, judge_partial: { judge: 'R1 · Tech Judge', score: 95 } }),
+    ];
+    writeRun(r2, r2Pre);
+    const r2Pending = core.getRunSnapshot(`chat_${conv}`);
+    eq(r2Pending.status, 'running');
+    eq(r2Pending.jury_pending_new_run, true);
+    eq(r2Pending.jury?.current_run_ready, false, 'new Run 2 with only 1/2 judge done must keep jury.current_run_ready false');
+    eq(r2Pending.best_min_score, null, 'must never leak Run 1 score 97 into Run 2');
+    eq(r2Pending.previous_jury_runs?.[0]?.min_score, 97);
+
+    // 4. New Run 2 Round 1 completes (94/100) while Run 2 is STILL running -> immediately flips true with Run 2's 94!
+    writeRun(r2, [
+      ...r2Pre,
+      ev(68, 'agent_finished', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge', ok: true, judge_partial: { judge: 'R1 · Design Judge', score: 94 } }),
+      ev(69, 'round_completed', {
+        round: 1,
+        min_score: 94,
+        avg_score: 94.5,
+        verdicts: [
+          { judge: 'R1 · Tech Judge', score: 95, blocking_issues: [] },
+          { judge: 'R1 · Design Judge', score: 94, blocking_issues: [] },
+        ],
+      }),
+    ]);
+    const r2Ready = core.getRunSnapshot(`chat_${conv}`);
+    eq(r2Ready.status, 'running');
+    eq(r2Ready.jury_pending_new_run, false);
+    eq(r2Ready.jury?.current_run_ready, true, 'Run 2 Round 1 completion must immediately flip jury.current_run_ready true while running');
+    eq(r2Ready.best_min_score, 94, 'must expose Run 2 score 94 (never stale Run 1 score 97)');
+    eq(r2Ready.hide_overview_score, false);
+    neq(r2Ready.etag, r2Pending.etag);
+
+    // 5. Behavioral VM check of ui/app.js canShowOverviewHero against both real snapshots and edge inputs
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const vmSrc = `${extractAppBundle(appJs, ['canShowOverviewHero'])}\nthis.canShowOverviewHero = canShowOverviewHero;`;
+    const sb = { console, window: {}, document: {} };
+    runInNewContext(vmSrc, sb, { filename: 'ui/app.js#v121-hero-ready' });
+    eq(typeof sb.canShowOverviewHero, 'function', 'ui/app.js must define canShowOverviewHero');
+    eq(sb.canShowOverviewHero(r2Pending), false, 'real pending Run 2 snapshot must hide Overview hero');
+    eq(sb.canShowOverviewHero(r2Ready), true, 'real running Run 2 snapshot with jury.current_run_ready === true must show Overview hero');
+    eq(sb.canShowOverviewHero(plainActive), false, 'real plain follow-up snapshot must hide Overview hero');
+    eq(
+      sb.canShowOverviewHero({ status: 'running', best_min_score: 88, jury: { current_run_ready: true }, jury_pending_new_run: false }),
+      true,
+      'synthetic running snapshot with jury.current_run_ready === true must show Overview hero'
+    );
+    eq(
+      sb.canShowOverviewHero({ status: 'running', best_min_score: 88, jury: { current_run_ready: false }, jury_pending_new_run: false }),
+      false,
+      'synthetic running snapshot with jury.current_run_ready === false must hide Overview hero'
+    );
+    eq(
+      sb.canShowOverviewHero({ status: 'running', jury: { current_run_ready: true, latest_round_score: 94 }, jury_pending_new_run: false }),
+      true,
+      'synthetic running snapshot with jury.latest_round_score and jury.current_run_ready === true must show Overview hero'
+    );
+    eq(
+      sb.canShowOverviewHero({ status: 'running', best_min_score: 88, jury: { current_run_ready: true }, jury_pending_new_run: true }),
+      false,
+      'jury_pending_new_run === true must always suppress Overview hero'
+    );
+  });
+
+  it('(c) enforces Collapse-Reveal Wrapper static & compiled-bundle invariants (#heroCardShell.hero-collapse, #juryFinalRenderShell, #juryChatShell, zero transition: all, prefers-reduced-motion)', () => {
+    const files = [
+      ['ui', 'shell.html'],
+      ['ui', 'styles.css'],
+      ['ui', 'app.js'],
+      ['shared', 'backend_core.mjs'],
+      ['ui', 'foxswarm.html'],
+      ['tests', 'backend_core.test.mjs'],
+    ];
+    const raws = files.map((rel) => readFileSync(join(pluginRoot, ...rel)));
+    const [sh, css, appJs, backendMjs, bun] = raws.map((b) => b.toString('utf8'));
+    const bunCss = (bun.match(/<style>([\s\S]*?)<\/style>/i) || ['', ''])[1];
+
+    // 1. HTML & compiled bundle Collapse-Reveal Wrapper structure
+    for (const [label, doc] of [['ui/shell.html', sh], ['ui/foxswarm.html', bun]]) {
+      ok(doc.includes('id="heroCardShell"') && doc.includes('hero-collapse') && doc.includes('hero-collapse-pad'), `${label} missing #heroCardShell.hero-collapse / .hero-collapse-pad`);
+      ok(doc.includes('id="heroCard"'), `${label} must preserve inner #heroCard`);
+      ok(doc.indexOf('id="heroCardShell"') < doc.indexOf('id="heroCard"'), `${label} #heroCardShell must wrap #heroCard`);
+
+      const heroTag = doc.match(/<[a-z0-9-]+\b[^>]*\bid="heroCard"[^>]*>/i);
+      ok(heroTag, `${label} missing opening tag for #heroCard`);
+      eq(/\bclass="[^"]*\bhidden\b/i.test(heroTag[0]), false, `${label} #heroCard must not rely on display:none .hidden class`);
+
+      ok(doc.includes('id="juryFinalRenderShell"') && doc.includes('id="juryFinalRender"'), `${label} missing #juryFinalRenderShell / #juryFinalRender`);
+      ok(doc.indexOf('id="juryFinalRenderShell"') < doc.indexOf('id="juryFinalRender"'), `${label} #juryFinalRenderShell must wrap #juryFinalRender`);
+
+      ok(doc.includes('id="juryChatShell"') && doc.includes('id="juryChatBox"'), `${label} missing #juryChatShell / #juryChatBox`);
+      ok(doc.indexOf('id="juryChatShell"') < doc.indexOf('id="juryChatBox"'), `${label} #juryChatShell must wrap #juryChatBox`);
+    }
+
+    // 2. CSS zero-gap 0fr <-> 1fr grid reveal, zero transition: all, prefers-reduced-motion: reduce & 366ms Jury bars
+    for (const [label, sheet] of [['ui/styles.css', css], ['ui/foxswarm.html', bunCss]]) {
+      ok(sheet.includes('.hero-collapse') && sheet.includes('.hero-collapse-pad'), `${label} missing .hero-collapse / .hero-collapse-pad rules`);
+      ok(
+        hasCssRule(sheet, /(?:\.hero-collapse|#heroCardShell|\.reveal-collapse)(?!-)(?!\.is-open)\b/, [/grid-template-rows\s*:\s*0fr/]),
+        `${label} collapse wrapper must collapse via grid-template-rows: 0fr`
+      );
+      ok(
+        hasCssRule(sheet, /(?:\.hero-collapse|#heroCardShell|\.reveal-collapse)\.is-open\b/, [/grid-template-rows\s*:\s*1fr/]),
+        `${label} collapse wrapper .is-open must expand via grid-template-rows: 1fr`
+      );
+      eq(/transition\s*:\s*all\b/i.test(sheet), false, `${label} must contain 0 transition: all`);
+      ok(/\.jq-pillar-fill\s*\{[^}]*transition\s*:\s*transform\s+366ms\s+var\(--score-spring\)/s.test(sheet), `${label} must preserve 366ms Jury bar transitions`);
+
+      const rmRe = /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/gi;
+      const rmBodies = [];
+      for (let m; (m = rmRe.exec(sheet)); ) {
+        const ob = m.index + m[0].length - 1;
+        const end = scanCssBalanced(sheet, ob);
+        if (end > ob) rmBodies.push(sheet.slice(ob + 1, end - 1));
+      }
+      const rmJoined = rmBodies.join('\n');
+      ok(rmJoined.length > 0, `${label} must define @media (prefers-reduced-motion: reduce)`);
+      ok(/transition\s*:\s*none|transition-duration\s*:\s*0/i.test(rmJoined), `${label} prefers-reduced-motion must disable transitions`);
+    }
+
+    // 3. Backend & UI wiring tokens
+    ok(backendMjs.includes('current_run_ready'), 'shared/backend_core.mjs must expose current_run_ready');
+    for (const tok of ['current_run_ready', 'heroCardShell', 'juryFinalRenderShell', 'juryChatShell', 'is-open', 'aria-hidden', 'inert']) {
+      ok(appJs.includes(tok) && bun.includes(tok), `ui/app.js & bundle missing required token "${tok}"`);
+    }
+
+    // 4. Bundle budget & zero-regression hygiene (0 BOM, 0 em/en dashes, 0 personal paths)
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'compiled ui/foxswarm.html must stay < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'bundle must embed 23 WebP sprites');
+    eq((bun.match(/data:video\/webm/g) || []).length, 0, 'bundle must embed 0 inline webm');
+    files.forEach((rel, i) => {
+      const label = rel.join('/');
+      const txt = raws[i].toString('utf8');
+      eq(raws[i].subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${label} must have 0 UTF-8 BOM`);
+      eq(/[\u2013\u2014]/.test(txt), false, `${label} must have 0 em/en dashes`);
+      if (label !== 'tests/backend_core.test.mjs') {
+        eq(personalPathRe.test(txt), false, `${label} must have 0 personal paths`);
+      }
+    });
   });
 });
