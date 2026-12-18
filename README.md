@@ -16,7 +16,7 @@
     <img src="https://img.shields.io/badge/Built%20for-Google%20Antigravity-181A1F?style=flat-square&logo=google&logoColor=white" alt="Built for Google Antigravity" />
   </a>
   <a href="#launch-film">
-    <img src="https://img.shields.io/badge/Launch%20Film-36s%20%C2%B7%201080p60-F5A623?style=flat-square&logo=youtube&logoColor=white" alt="Watch 36s Launch Film" />
+    <img src="https://img.shields.io/badge/Launch%20Film-39s%20%C2%B7%201080p60-F5A623?style=flat-square&logo=youtube&logoColor=white" alt="Watch 39s Launch Film" />
   </a>
   <a href="https://github.com/YanisYK/foxswarm/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/YanisYK/foxswarm/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" />
@@ -40,9 +40,9 @@
 
 ## Launch Film
 
-https://github.com/user-attachments/assets/f5b53763-4883-45ab-83a3-517529c6f6cd
+https://github.com/user-attachments/assets/be8314cb-bbc7-492d-a9ab-e81a27c68c6e
 
-<sub>36s · 1080p60 launch film. Full-bitrate master also available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0">Release v1.0.0</a>.</sub>
+<sub>39s · 1080p60 launch film. Full-bitrate master also available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0">Release v1.0.0</a>.</sub>
 
 ---
 

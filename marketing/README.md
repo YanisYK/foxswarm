@@ -10,7 +10,7 @@ All messaging centers on FoxSwarm's core orchestration pipeline: **Reframe & Sha
 
 | File | Specs | Purpose |
 | --- | --- | --- |
-| `foxswarm-launch-1080p60.mp4` | `1920x1080`, `60 fps` CFR, `36.0 s`, H.264 `yuv420p` BT.709, `+faststart`, `-14.1 LUFS` mastered audio ([GitHub Release v1.0.0](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4)) | 36-second launch film walking through `/foxswarm` from prompt framing and parallel execution to the `81 -> 96/100` Independent Jury verdict |
+| `foxswarm-launch-1080p60.mp4` | `1920x1080`, `60 fps` CFR, `39.0 s`, H.264 `yuv420p` BT.709, `+faststart`, `-14.0 LUFS` mastered audio ([GitHub Release v1.0.0](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4)) | 39-second launch film walking through `/foxswarm` from prompt framing and Google Antigravity integration to parallel execution and the `81 -> 96/100` Independent Jury verdict |
 | `01-raw-prompt-vs-foxswarm.png` | `1920x1080` PNG | Thread Visual 1: Before/After proof (`81/100` Round 1 draft with 3 blockers vs `96/100` FoxSwarm Round 2 output with 0 blockers) |
 | `02-live-graph-and-mascots.png` | `1920x1080` PNG | Thread Visual 2: Live orchestration visibility across `Steps` lanes, radial `Network` topology, and 6 parallel specialist tracks |
 | `03-independent-jury-verdict.png` | `1920x1080` PNG | Thread Visual 3: Independent Jury verdict (`81 -> 96/100`, Engineering/Design/Polish pillars, phase timings, and 0-token preflight checks) |
