@@ -103,9 +103,10 @@ By default (`profile="adaptive"`), `plan_adaptive_swarm()` sizes the run dynamic
 | Legacy `profile="fast"` | `3` | Disabled | `1` | Disabled | `91` | `2` |
 | Legacy `profile="studio"` or `"marathon"` | `5` | Disabled | `2` | Enabled | `93` | `2` |
 
-### 5. Conversation Context and Live Mid-Run Steering
+### 5. Conversation Context, Stack-Aware Memory, and Live Mid-Run Steering
 
-When `use_trajectory=True`, Stage 0 captures the last `8` `USER_INPUT`/`PLANNER_RESPONSE` steps as compact context and snapshots initial `USER_INPUT` turns from both `trajectory()` and the parent `transcript.jsonl`. Before Stage 2 Lead Synthesis and before every Stage 3 Improver round, `poll_live_followups()` checks for new user chat messages and injects them as `Live User Follow-Up Steering` (`followup_injected` event).
+- **Stack-Aware Persistent Memory (`foxswarm_memory.py`)**: Before Stage 1/2 launch, `extract_task_stack_tokens()` extracts lowercase stack tokens from `raw_task`, `active_studios`, and `files_touched`, and `rank_memory_lessons()` ranks lessons from `~/.gemini/foxswarm/memory/lessons_learned.md` to inject only the top-K highest-signal lessons with deterministic tie-breaking and clean empty-memory fallback.
+- **Trajectory & Live Steering**: When `use_trajectory=True`, Stage 0 captures the last `8` `USER_INPUT`/`PLANNER_RESPONSE` steps as compact context and snapshots initial `USER_INPUT` turns from both `trajectory()` and the parent `transcript.jsonl`. Before Stage 2 Lead Synthesis and before every Stage 3 Improver round, `poll_live_followups()` checks for new user chat messages and injects them as `Live User Follow-Up Steering` (`followup_injected` event).
 
 ---
 
@@ -150,7 +151,11 @@ Stage 2 selects between three execution strategies:
 - **`parallel_builders`**: Each worker implements a distinct, non-overlapping module honoring `shared_contracts`. Selected automatically when `apply_to_workspace=True` and any of: explicit `execution_mode="parallel_builders"`, `competitors_count >= 8`, Director recommends `"parallel_builders"`, or multi-module build signals match `_has_multimodule_build_signal` (vetoed on brainstorm/compete prompts or pure creative studios `ai_visuals_brand` / `video_motion`).
 - **`compete`**: Workers explore distinct competing architectural or creative approaches without mutating shared files concurrently, and Lead Synthesizer fuses the strongest breakthroughs. Selected automatically when `apply_to_workspace=False`, explicit `execution_mode="compete"`, or single-surface exploration tasks.
 
-### 2. Direct Disjoint Disk Write Mode (`are_track_scopes_disjoint`)
+### 2. Direct Disjoint Disk Write Mode and Workspace Fast-Path (`are_track_scopes_disjoint`, `foxswarm_fastpath.py`)
+
+Before spawning Stage 2 workers, `foxswarm_fastpath.py` runs zero-side-effect eligibility checks:
+- `can_use_workspace_share(work_dir, git_enabled, git_root)` deterministically validates Git worktree eligibility upfront so non-Git or invalid paths never waste a spawn-and-retry cycle on `workspace="share"`.
+- `resolve_direct_disjoint_write(apply_to_workspace, is_parallel_builders, disjoint_check, git_enabled, nongit_backup_ready)` verifies that rollback protection (Git tree snapshot or non-Git scope backup) and disjoint scope validation are both active before enabling direct disk writes.
 
 When `execution_mode == "parallel_builders"`, `apply_to_workspace=True`, and `workspace_mode == "inherit"`, FoxSwarm validates every track's `owned_scope`:
 - Rejects empty scopes, generic tokens (`"all"`, `"entire repo"`), wildcards (`*`, `?`, `[`), non-path descriptions, paths escaping workspace root, and any overlapping file or directory prefix between two tracks.
@@ -178,7 +183,7 @@ To prevent context truncation during synthesis on large swarms, FoxSwarm checks 
 - Standard threshold: **`> 10` candidates**
 - Direct Disjoint Disk Write threshold: **`> 18` candidates** (because code is already written to disk and worker reports are compact)
 
-Whenever candidates exceed the threshold, `partition_synthesis_groups(min_group=8, max_group=10)` splits them into evenly balanced groups of 8 to 10 (avoiding tiny leftover groups) and launches parallel `Group Integrator` / `Group Synthesizer` agents (`stage_2_semi`, running in the read-only `research` agent sandbox). Each group reads every assigned track file via `read_file` and outputs a lossless group patch set or blueprint saved to `tracks/group_p<pass>_g<idx>.md`. Passes repeat until the candidate count falls within threshold.
+Whenever candidates exceed the threshold, `foxswarm_pipeline.run_wave_with_pipelined_groups()` can pipeline Stage 2 by writing completed worker tracks to disk and starting 8-10 Group Synthesis batches (`stage_2_semi`, running in the read-only `research` agent sandbox) as soon as `group_min` (8) fast workers finish while slower peers are still executing, preserving exact deterministic outcome ordering matching `wave_angles` and safe exception/cancellation isolation. Remaining unbatched tracks and subsequent multi-pass reductions use `partition_synthesis_groups(min_group=8, max_group=10)` so every group reads assigned track files via `read_file` and writes lossless outputs to `tracks/group_p<pass>_g<idx>.md` until the candidate count falls within threshold.
 
 ### 5. Lead Integrator / Synthesizer and Real-Pixel Visual A/B
 
@@ -207,16 +212,21 @@ Before invoking any Judge, `run_local_preflight_probes()` executes objective loc
 | --- | --- | --- |
 | Disk Long-Dash Scan | Touched text files (`TEXT_SCAN_EXTS`, `<= 512 KB`) | Exact count and sample snippets of any `\u2014` (em-dash) or `\u2013` (en-dash). |
 | Secret Leak Guard | Touched text files | Regex checks for 7 credential patterns (`21st_sk_`, `figd_`, `sbp_`, `sk-ant-`, `ghp_`/`gho_`, `AIzaSy`, private key PEM headers). |
-| Static Syntax and Lint | `.json`, `.py` touched files | `json.loads()`, `ast.parse()`, and `ruff check --no-cache --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
+| Personal Path Leak Guard (`foxswarm_probes_ext`) | Touched text files | `scan_personal_path_leaks()` flags concrete Windows (`<drive>:\Users\<user>` or `<drive>:/Users/<user>`), macOS (`/Users/<user>`), and Linux (`/home/<user>`) personal home paths while allowing relative paths and `~/...`. |
+| Static Syntax and Lint | `.json`, `.py`, `.js`/`.mjs`/`.cjs` touched files | `json.loads()`, `ast.parse()`, cached `node --check` via `foxswarm_probes_ext.probe_js_syntax_files()`, and `ruff check --no-cache --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
+| TypeScript Typecheck Probe (Opportunistic, `foxswarm_probes_ext`) | `.ts`/`.tsx` touched files | Bounded `CREATE_NO_WINDOW` `tsc --noEmit` (`20s` timeout, cached via `probe_typescript_tsc`) when `tsconfig.json` and `tsc` are present; skips cleanly when absent. |
+| Cross-Module Contract Drift (`foxswarm_contracts`) | Touched JS/MJS/CJS/TS/TSX & Python files | Sub-second pure-stdlib `check_cross_module_contracts()` (`ast` + regex) verifying local imports against real target exports with zero false positives on external packages or TypeScript `import type`; formatted via `format_contract_drift_block()`. |
 | Visual Artifact Check | Declared `rendered_artifacts` | Confirms each file exists on disk, is non-empty, and matches `VISUAL_ARTIFACT_EXTS` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.gif`, `.mp4`, `.mov`, `.pdf`). |
 | Change Digest | Git tree diff or non-Git backup diff | Builds compact changed-file hunk summaries, inline diffs, and `git diff --stat` (`build_preflight_change_digest`). |
 | Animation Fluidity Probe | `.webp`, `.gif`, `.webm`, `.mp4`, `.mov` | Native RIFF/ANMF WebP header parser, Pillow GIF frame parser, or `ffprobe`; on animation tasks flags choppy assets (`< 20` frames or `< 15.0` fps). |
 | Headless Web Probe (Opportunistic) | Up to 6 `.html`/`.htm` files (if Python `playwright` installed) | Isolated `CREATE_NO_WINDOW` Chromium subprocess (`25s` timeout) checking `420x900` and `1280x800` viewports for `console_errors`, `page_errors`, and horizontal overflow (`> 2px` warning, `> 20px` severe). Cleanly skips when absent. |
 | FFprobe / FFmpeg Media Probe (Opportunistic) | Up to 6 media files (`.mp4`, `.mov`, `.webm`, `.mkv`, `.wav`, `.mp3`, `.m4a`) | Inspects codecs, resolution, fps, duration, and runs EBU R128 loudness (`ebur128=framelog=quiet`) against `-14.0 LUFS` (flags `> 3.0 LU` deviation or `-inf` silent audio). Cleanly skips when absent. |
 
-### 2. Independent Multi-Judge Panel
+`foxswarm_probes_ext.classify_mechanical_preflight_blockers()` inspects the combined preflight report to classify deterministic mechanical blockers (syntax errors, JSON errors, TypeScript errors, long dashes, secret hits, personal path leaks) and synthesize a concise plain-text `fix_brief` for fast mechanical remediation.
 
-On visual runs with verified rendered artifacts, FoxSwarm emits `final_render_ready` before Jury scoring so the live monitor can open its Final Render viewer and scoped feedback composer (`jury_notes.jsonl`, injected automatically into Jury and Improver rounds). Judges audit strictly read-only from preflight probes, changed-line digests, scoped user Jury notes, and visual PNGs (`read_file`), without re-running heavy builds or renders:
+### 2. Independent Multi-Judge Panel and Backstage Visual Diffs
+
+On visual runs with verified rendered artifacts, FoxSwarm emits `final_render_ready` before Jury scoring so the live monitor can open its Final Render viewer and scoped feedback composer (`jury_notes.jsonl`, injected automatically into Jury and Improver rounds). On multi-round visual runs, `foxswarm_visual_diff.py` captures round snapshots via `snapshot_round_visuals()` under `<run_dir>/tracks/round_visuals/` and builds Round 1 vs Round 2+ comparison sheets via `build_backstage_before_after_sheets()` under `<run_dir>/tracks/before_after/`, passing a compact `format_backstage_diff_block()` note strictly to Stage 3 Jury judges (`read_file`). These diff sheets stay 100% backstage and NEVER modify `rendered_artifacts`, `final_render_ready`, or UI state. Judges audit strictly read-only from preflight probes, changed-line digests, cross-module contract checks, backstage diff sheets, scoped user Jury notes, and visual PNGs (`read_file`), without re-running heavy builds or renders:
 
 - **`judges_count == 1`**: Single `Full Jury Judge` (`devil_model`).
 - **`judges_count == 2` (standard)**:

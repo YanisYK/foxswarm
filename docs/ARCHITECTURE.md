@@ -22,6 +22,7 @@ flowchart TD
     Skill["skills/foxswarm/SKILL.md"]
     WF["scripts/foxswarm_workflow.py"]
     Core["scripts/foxswarm_core.py"]
+    ExtMods["6 Sibling Modules (fastpath, pipeline, probes_ext, contracts, memory, visual_diff)"]
     Studios["studios/studio_profiles.json"]
     GitSafe["Isolated GIT_INDEX_FILE + Non-Git Backups"]
   end
@@ -42,6 +43,8 @@ flowchart TD
   Chat -->|"run_workflow"| WF
   Skill -.->|"dispatch contract"| Chat
   WF --> Core
+  WF --> ExtMods
+  Core --> ExtMods
   Core --> Studios
   Core --> GitSafe
   WF -->|"append JSONL + atomic checkpoints"| Runs
@@ -72,6 +75,12 @@ flowchart TD
 | `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, Systematic Jury Rule with adaptive sizing (Focused 1-Specialist + 2-Judge vs 2 to 50+ builders), Turn-1 launch plan, and Focused/Multi-Track Fast-Start defaults. |
 | `skills/foxswarm/scripts/foxswarm_workflow.py` | Python 3 stdlib (`run_workflow`) | Async pipeline (Stage 0 to Stage 3), Focused 1-Specialist bypass, `SharedTranscriptPoller` O(1) watchdog execution, Stage 3 incremental preflight cache with rollback invalidation, `final_render_ready`, live Jury notes injection, Jury/Improver rounds, rollback, and final telemetry output. |
 | `skills/foxswarm/scripts/foxswarm_core.py` | Python 3 stdlib (zero third-party deps) | Pure-Python core library: `resolve_execution_mode()` (including `"focused"`), `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`), studio detection, ecosystem auto-discovery, RAM wave sizing, 0-token incremental preflight probes (fingerprinted by `(realpath, mtime_ns, size)` + local HTML asset deps), `scan_agent_transcripts_batch`, Jury note helpers (`load_jury_notes`, `mark_jury_notes_status`, `format_jury_notes_block`), Git checkpoints, non-Git backups, and memory persistence. |
+| `skills/foxswarm/scripts/foxswarm_fastpath.py` | Python 3 stdlib | Zero-side-effect fast-path resolver: `can_use_workspace_share()` pre-checks Git worktree eligibility and `resolve_direct_disjoint_write()` validates direct disjoint disk-write safety before Stage 2 launch. |
+| `skills/foxswarm/scripts/foxswarm_pipeline.py` | Python 3 stdlib (`asyncio`) | Pipelined Stage 2 wave executor (`run_wave_with_pipelined_groups()`) overlapping early 8-10 Group Synthesis with slower wave workers while preserving deterministic `wave_angles` ordering and safe exception/cancellation handling. |
+| `skills/foxswarm/scripts/foxswarm_probes_ext.py` | Python 3 stdlib + bounded subprocess | Extended 0-token preflight probes: cached JS/MJS/CJS syntax (`probe_js_syntax_files`), bounded TypeScript typecheck (`probe_typescript_tsc`), cross-platform personal path leak scanner (`scan_personal_path_leaks`), and mechanical blocker triage (`classify_mechanical_preflight_blockers`). |
+| `skills/foxswarm/scripts/foxswarm_contracts.py` | Python 3 stdlib (`ast` + `re`) | Sub-second cross-module import/export contract drift checker (`check_cross_module_contracts`, `format_contract_drift_block`) across JS/MJS/CJS/TS/TSX and Python with zero false positives on external packages or `import type`. |
+| `skills/foxswarm/scripts/foxswarm_memory.py` | Python 3 stdlib | Stack-aware persistent memory token extraction (`extract_task_stack_tokens`) and deterministic relevance ranking (`rank_memory_lessons`) over `lessons_learned.md` with stable tie-breaking and empty-memory fallback. |
+| `skills/foxswarm/scripts/foxswarm_visual_diff.py` | Python 3 stdlib (+ optional `PIL`) | Strictly backstage Round 1 vs Round 2+ visual snapshotting and before/after diff sheet builder (`snapshot_round_visuals`, `build_backstage_before_after_sheets`, `format_backstage_diff_block`) under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury judges only (never mutates `rendered_artifacts` or UI state). |
 | `skills/foxswarm/studios/studio_profiles.json` | JSON (`schema_version: "5.5"`) | Declarative registry of 7 domain studio profiles with detection keywords, workspace signals, skills/MCP mappings, quality gates, rubrics, and anti-patterns. |
 | `shared/backend_core.mjs` | Node.js `>=22.5` ESM + built-in `node:sqlite` | Run indexer, incremental transcript parser with solo-turn mascot fidelity, `computeSnapshotDelta`/`applySnapshotDelta` delta engine, visual-only `final_render` + `jury_chat_open` + `jury_notes` resolver, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
 | `sidecars/foxswarm/main.mjs` & `sidecar.json` | Node.js ESM + `sidecar_sdk` | RAM-preloaded Sidecar HTTP server powering the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), Shared SSE Watcher Hub, `/api/run?sinceEtag=` delta serving, HTTP `206` Range video streaming, CSRF-protected `/api/jury-note`, and `--standalone` HTTP server for local QA. |
@@ -92,7 +101,18 @@ When a user triggers `/foxswarm`, the host orchestrator emits an uncollapsed lau
 2. Sibling `foxswarm_core.py` beside `foxswarm_workflow.py`.
 3. Standard plugin and global skill directories under `~/.gemini/config/plugins/*/skills/foxswarm/scripts/` and `~/.gemini/config/skills/foxswarm/scripts/`.
 
-`foxswarm_core.py` uses only the Python standard library (`ast`, `ctypes`, `difflib`, `fnmatch`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `tempfile`, `unicodedata`). Opportunistic tools (`ruff`, `playwright`, `ffmpeg`, `ffprobe`, `PIL`) are detected dynamically and degrade cleanly when absent.
+`foxswarm_core.py` uses only the Python standard library (`ast`, `ctypes`, `difflib`, `fnmatch`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `tempfile`, `unicodedata`). Opportunistic tools (`ruff`, `tsc`, `playwright`, `ffmpeg`, `ffprobe`, `PIL`) are detected dynamically and degrade cleanly when absent.
+
+### Modular Engine Extensions (6 Sibling Modules)
+
+Both `foxswarm_core.py` and `foxswarm_workflow.py` import 6 focused sibling modules relative to `Path(__file__).resolve().parent` (matching `_resolve_foxswarm_core_path`) so scripts run identically regardless of active CWD:
+
+1. **Workspace Fast-Path (`foxswarm_fastpath.py`)**: `can_use_workspace_share()` and `resolve_direct_disjoint_write()` verify Git worktree share eligibility and direct disjoint disk-write rollback safety upfront with zero side effects.
+2. **Pipelined Wave Synthesis (`foxswarm_pipeline.py`)**: `run_wave_with_pipelined_groups()` flushes early worker tracks and overlaps 8-10 Group Synthesis with slower peers while preserving exact deterministic `wave_angles` ordering and safe cancellation/error isolation.
+3. **Extended Preflight Probes (`foxswarm_probes_ext.py`)**: `probe_js_syntax_files()`, `probe_typescript_tsc()`, `scan_personal_path_leaks()`, and `classify_mechanical_preflight_blockers()` catch JS/TS syntax, leaked personal home paths, and mechanical blockers silently via `CREATE_NO_WINDOW` subprocesses.
+4. **Cross-Module Contract Drift (`foxswarm_contracts.py`)**: `check_cross_module_contracts()` and `format_contract_drift_block()` validate local JS/MJS/CJS/TS/TSX and Python imports/exports in under 1s using `ast` and regex, ignoring third-party packages and TypeScript `import type` syntax.
+5. **Stack-Aware Memory Ranking (`foxswarm_memory.py`)**: `extract_task_stack_tokens()` and `rank_memory_lessons()` surface the top-K most relevant persistent lessons per task, active studio, and touched files with deterministic tie-breaking.
+6. **Backstage-Only Visual Diffs (`foxswarm_visual_diff.py`)**: `snapshot_round_visuals()`, `build_backstage_before_after_sheets()`, and `format_backstage_diff_block()` write round snapshots and before/after sheets exclusively under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury `read_file` auditing; they NEVER mutate `rendered_artifacts`, `final_render_ready`, or UI state.
 
 ### Portable Storage and Environment Overrides
 
@@ -126,6 +146,8 @@ Each workflow execution allocates a unique `run_id` formatted as `YYYYMMDD_HHMMS
         ├── arena_state.json        # Atomic crash-safe checkpoint (Stage 1, Stage 2, every Stage 3 round)
         ├── brief.md                # Full project dossier (optional deep reference for sub-agents)
         ├── tracks/                 # Lossless disk handoffs (track_*.md, group_p*_g*.md, champion_r*.md)
+        │   ├── round_visuals/      # Backstage-only per-round image snapshots (never shown in UI)
+        │   └── before_after/       # Backstage-only Round 1 vs 2+ Jury diff sheets (never in final_render)
         ├── jury_notes.jsonl        # Append-only live Jury feedback notes (queued -> seen_by_jury)
         ├── jury_attachments/       # Sanitized user image attachments referenced by Jury notes
         ├── visual_ab/              # Optional headless PNG A/B variants (stored outside target repo)

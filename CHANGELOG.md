@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Workspace Share Fast-Path & Direct Disjoint Resolver (`foxswarm_fastpath.py`)**: Added zero-side-effect `can_use_workspace_share()` and `resolve_direct_disjoint_write()` pre-checks so Stage 2 validates Git worktree eligibility and direct disjoint disk-write rollback protection before launching parallel builders.
+- **Pipelined Wave & Early 8-10 Group Synthesis (`foxswarm_pipeline.py`)**: Added `run_wave_with_pipelined_groups()` to overlap early 8-10 Group Synthesis with slower concurrent wave workers while preserving deterministic `wave_angles` ordering and safe exception/cancellation handling.
+- **Extended 0-Token Preflight Probes & Mechanical Blocker Triage (`foxswarm_probes_ext.py`)**: Added cached JS/MJS/CJS syntax probing (`probe_js_syntax_files`), bounded `CREATE_NO_WINDOW` TypeScript checking (`probe_typescript_tsc`), cross-platform personal path leak scanning (`scan_personal_path_leaks`), and deterministic mechanical blocker classification (`classify_mechanical_preflight_blockers`).
+- **Cross-Module Contract Drift Detector (`foxswarm_contracts.py`)**: Added sub-second pure-stdlib `check_cross_module_contracts()` and `format_contract_drift_block()` (`ast` + regex) across JS/MJS/CJS/TS/TSX and Python with zero false positives on external packages or TypeScript `import type` syntax.
+- **Stack-Aware Persistent Memory Ranking (`foxswarm_memory.py`)**: Added `extract_task_stack_tokens()` and `rank_memory_lessons()` to rank domain lessons by stack, studio, and touched-file relevance with deterministic tie-breaking and clean empty-memory fallback.
+- **Backstage-Only Round Visual Diff Sheets (`foxswarm_visual_diff.py`)**: Added `snapshot_round_visuals()`, `build_backstage_before_after_sheets()`, and `format_backstage_diff_block()` generating Round 1 vs Round 2+ comparison sheets strictly under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury judges only, never modifying `rendered_artifacts`, `final_render_ready`, or UI state.
+- **CWD-Independent Sibling Loading, Verification & Docs**: Added CWD-independent sibling module loading across `foxswarm_core.py`/`foxswarm_workflow.py`, comprehensive unit/integration/UI-isolation tests (`test_54` through `test_60` in `skills/foxswarm/scripts/test_foxswarm.py`), and updated `docs/ARCHITECTURE.md` and `docs/WORKFLOW_STAGES.md`.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added
