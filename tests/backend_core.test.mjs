@@ -5058,7 +5058,7 @@ describe('FoxSwarm P0 - security, mascot allowlist, MCP payload/cap, SEP-1865 br
       hasSidecar: false,
     });
     ok(httpsBundle.mode !== 'http' && httpsBundle.appCount >= 1, `HTTPS MCP App bundle must use MCP transport, got: ${JSON.stringify(httpsBundle)}`);
-    eq(httpsBundle.app?.info?.version, '1.0.0', 'SEP-1865 App client version must be aligned to 1.0.0');
+    eq(httpsBundle.app?.info?.version, '1.1.0', 'SEP-1865 App client version must be aligned to 1.1.0');
 
     // HTTP non-sidecar iframe (even without ARENA_MASCOTS) -> MUST use MCP App transport
     const httpIframe = await probeBridgeEnv({

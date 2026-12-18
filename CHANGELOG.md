@@ -7,20 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
 ### Added
 
-- **Sidecar Live SSE Stream (`GET /api/stream`)**: Real-time `text/event-stream` push notifications debounced (~120 ms) via `fs.watch` on the active run and runs directories with immediate watcher/timer teardown on disconnect, wired through `window.ArenaBridge.subscribe()` to trigger `refresh(false)` alongside `8000 ms` safety fallback polling (`800 ms`/`2500 ms` when SSE is unavailable or in MCP App mode).
+- **Single-Surface Dynamic Island**: Continuous liquid morph (`22px -> 28px`, `0px` CLS) with a rotating mascot halo and stepping fox paw cadence, `180 ms` hover-intent anti-accidental open, `0 ms` instant collapse on pointer leave, dual-layer crossfade, non-selectable pure-click surface, and exact `14px/14px` vertical symmetry.
+- **Needs-You Priority Alerts**: Detects agents awaiting user approval, questions, or blocked actions (`needs_user`, `needs_user_reason`, `needs_user_count` wired into ETag invalidation), ranks them #1 in an amber Dynamic Island state (1-click opens the exact blocked chat), pins a `NEEDS YOU` section at the top of `Overview` and `Members`, and highlights affected nodes in `Graph`.
+- **Current-Run Jury Isolation & Archive**: Isolates top-level Jury and Overview scores strictly to the latest run while archiving earlier continuous-chat runs inside a collapsible **Previous jury runs** drawer.
+- **Sidecar Live SSE Stream (`GET /api/stream`)**: Real-time `text/event-stream` push notifications debounced (~120 ms) via `fs.watch` on the active run and runs directories with immediate watcher/timer teardown on disconnect, wired through `window.ArenaBridge.subscribe()` alongside `8000 ms` safety fallback polling (`800 ms`/`2500 ms` when SSE is unavailable or in MCP App mode).
 - **Lossless Incremental Transcript Reader**: Bounded incremental byte-offset cache (`> 256 KB`) in `shared/backend_core.mjs` (`openSync`/`readSync`) that parses only newly appended bytes of growing `transcript.jsonl` logs and resets cleanly on file shrink, rotation, or head-fingerprint change.
-- **Hardened GitHub CI (`verify` + `windows-smoke`)**: Added a bundle size budget (`< 4 MiB`), mascot/asset inventory, `engines.node`, and zero-bell/zero-sound UI invariant check in `verify`, plus a `windows-smoke` job (`windows-latest`, Node 22, Python 3.12) running both Node.js and Python test suites.
+- **Hardened Cross-Platform GitHub CI (`verify` + `windows-smoke`)**: Added a bundle size budget (`< 4 MiB`), mascot/asset inventory, `engines.node`, and zero-bell/zero-sound UI invariant check in `verify` (`ubuntu-latest`), plus a `windows-smoke` job (`windows-latest`, Node 22, Python 3.12) running both Node.js and Python test suites.
 
 ### Changed
 
+- **Swarm Goal Parity & Larger Overview Mascots**: Aligned Goal card typography and spacing with Swarm, removed noisy verbatim `+ Follow-up:` echoes from the visual Goal card (keeping backend mid-run steering intact), and enlarged Overview mascot tiles (`52px` desktop, `48px` at `420px`, `44px` at `300px`).
 - **Recovered-by-Integrator Task Reconciliation**: Stalled or errored wave worker tasks transition to `status: "done"` with `recovered_by_integrator: true` and a calm `"Recovered by Integrator"` check row (`.task-row.is-recovered`) once Lead Integrator (`stage_2_synth`) or the run succeeds, while preserving honest `status: "error"` whenever Lead Integrator or the run fails or is cancelled.
-- **Node.js `>= 22.5.0` Engine Alignment & Documentation**: Raised `engines.node` to `>=22.5.0` (matching built-in `node:sqlite`), documented the `Bun` build prerequisite for `ui/build_ui.mjs`, and aligned mascot counts across documentation (`11` animated + `1` static awake, `11` sleeping, `23` embedded WebP sprites).
+- **Engine, Backend & UI Audit Hardening**: Non-blocking watchdog transcript scanning (`asyncio.to_thread`), parallel 0-token preflight probes (`ruff --no-cache`), bounded LRU caches, NTFS ADS and CSRF guards, and `1,280+` lines of dead legacy UI CSS/JS stripped (`ui/foxswarm.html` rebuilt at `0.76 MiB`).
+- **Node.js `>= 22.5.0` Alignment & Documentation**: Raised `engines.node` to `>=22.5.0` (matching built-in `node:sqlite`), documented Bun build prerequisites and Windows PowerShell install steps, curated the 4-domain `Optional Ecosystem Accelerators` table, and aligned mascot counts (`11` animated + `1` static awake, `11` sleeping, `23` embedded WebP sprites).
 
 ### Removed
 
 - Deleted 4 unused draft fox logo PNGs (`assets/logo_1B_renard.png`, `assets/logo_1B_renard_512.png`, `assets/logo_C_renard.png`, `assets/logo_C_renard_512.png`), keeping `assets/logo.svg` and all `assets/mascots/*` sprites intact.
+- Removed header bell button, Web Audio sound code, and noisy `+ Follow-up:` Goal card echoes to keep the monitor calm and silent.
 
 ## [1.0.0] - 2026-12-17
 
@@ -39,5 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Automated Node.js backend and UI invariant test suite (`tests/backend_core.test.mjs`) and Python orchestrator, Jury, and hygiene test suite (`skills/foxswarm/scripts/test_foxswarm.py`).
   - MIT license, launch visual kit, and initial open-source repository documentation.
 
-[Unreleased]: https://github.com/YanisYK/foxswarm/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/YanisYK/foxswarm/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/YanisYK/foxswarm/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0

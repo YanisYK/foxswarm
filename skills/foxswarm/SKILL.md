@@ -9,7 +9,7 @@ description: >
   in that same conversation (never auto-launch on a brand-new conversation).
 license: MIT
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   author: FoxSwarm
 ---
 

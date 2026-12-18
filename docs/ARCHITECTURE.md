@@ -66,7 +66,7 @@ flowchart TD
 
 | Path | Runtime / Stack | Role |
 | --- | --- | --- |
-| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.0.0), icon (`assets/logo.svg`), and suggested prompts. |
+| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.1.0), icon (`assets/logo.svg`), and suggested prompts. |
 | `mcp_config.json` | Antigravity MCP config | Registers the stdio MCP App server (`node ${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs`). |
 | `package.json` | Node.js `>=22.5.0` ESM (`"type": "module"`) | Declares `engines.node >=22.5.0` and only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
 | `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, same-conversation follow-up continuity, Turn-1 launch plan, and `run_workflow` defaults. |
@@ -234,7 +234,7 @@ The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
 - **Strict per-conversation scoping**: Passes `strict=1` with `window.sidecar.conversationId` (or `?conversationId=`). Conversations without FoxSwarm activity display a calm sleeping-fox empty state and never leak agents from unrelated chats.
 - **Dynamic Island (`#focusIslandShell`)**: Single-surface activity indicator below the tab bar that reveals live agent status, animated mascot media (automatically paused when hidden or off-tab), and one-click chat access.
 - **4 Synchronized Tabs**:
-  - `Overview`: Reformulated goal card (with queued mid-run follow-ups), Jury score hero card, and grouped agent status list (`Orchestrator`, `Active`, `Planned`, collapsible `Inactive`).
+  - `Overview`: Swarm-styled reformulated goal card with calm `Recovered by Integrator` task reconciliation, current-run Jury score hero card (shown only once the current run's Jury finishes), and grouped agent status list (`Needs you` pinned first, `Orchestrator`, `Active`, and completed agents) with enlarged pixel mascot tiles.
   - `Members`: Complete team directory with filters and compact wave accordions.
   - `Graph`: Interactive SVG renderer (`ui/graph.js`) supporting `Steps` (5-lane constellation: `Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) and `Network` (radial hub-and-spoke topology with exchange counters), playback timeline scrubbing, `Current`/`History` scope toggle, `Hide inactive` live filter, and `prefers-reduced-motion` compliance.
   - `Jury`: Output Quality summary card with 3 pillar bars (`Engineering`, `Design`, `Polish`), chronological round/verdict timeline, verified artifact previews, and collapsible `Previous jury runs` archive.
@@ -266,7 +266,7 @@ Every file-backed read is keyed by `statKey(path)` (`${mtimeMs}:${size}`) across
 | `runId` Format | Resolver | Behavior |
 | --- | --- | --- |
 | `chat_<rootConvId>` | `buildContinuousChatSnapshot` | Merges multiple sequential `/foxswarm` runs inside one conversation into a continuous timeline: merges agents, cumulative `experiment_log`, board posts, and artifacts, while keeping live status and active Jury verdicts scoped strictly to the latest run and archiving earlier runs in `previous_jury_runs`. |
-| `<run_id>` | `buildRawRunSnapshot` + `overlayLiveParentChat` | Builds a single-run snapshot from `live_events.jsonl`, `arena_state.json`, and correlated brain transcripts, then overlays live parent-chat cancellation and mid-run queued follow-ups. |
+| `<run_id>` | `buildRawRunSnapshot` + `overlayLiveParentChat` | Builds a single-run snapshot from `live_events.jsonl`, `arena_state.json`, and correlated brain transcripts, then overlays live parent-chat cancellation, `Needs you` blocked/approval status, and mid-run follow-up steering telemetry. |
 | `live_<convId>` | `buildLiveConversationSnapshot` | Live fallback when `/foxswarm` activity is detected in the parent transcript (`conversationHasFoxSwarmActivity`) before `run_started` hits disk. |
 | `demo_live_studio` | `buildDemoRunSnapshot` | Built-in offline demo snapshot supporting `demoStep` playback for UI testing. |
 

@@ -25,7 +25,7 @@
     <img src="https://img.shields.io/github/stars/YanisYK/foxswarm?style=flat-square&color=F5A623&label=Stars" alt="GitHub Stars" />
   </a>
   <a href="CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-181A1F?style=flat-square" alt="Release v1.0.0" />
+    <img src="https://img.shields.io/badge/Release-v1.1.0-181A1F?style=flat-square" alt="Release v1.1.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-5FB878?style=flat-square" alt="MIT License" />

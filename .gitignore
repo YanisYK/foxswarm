@@ -9,6 +9,7 @@ __pycache__/
 Thumbs.db
 package-lock.json
 bun.lock
+.tmp_*/
 
 # Keep heavy local production stems and scratch scripts out of Git history
 marketing/audio/

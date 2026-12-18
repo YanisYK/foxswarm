@@ -68,7 +68,7 @@ const MUTABLE_PREFS_ANNOTATIONS = {
 };
 
 const server = new Server(
-  { name: 'foxswarm', version: '1.0.0' },
+  { name: 'foxswarm', version: '1.1.0' },
   { capabilities: { tools: {}, resources: {} } }
 );
 

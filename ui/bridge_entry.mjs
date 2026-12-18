@@ -144,7 +144,7 @@ function createBridge() {
     // Path 3: Antigravity / SEP-1865 MCP App iframe (postMessage)
     let app = null;
     try {
-      app = new App({ name: 'FoxSwarm', version: '1.0.0' }, {});
+      app = new App({ name: 'FoxSwarm', version: '1.1.0' }, {});
 
       app.onhostcontextchanged = (ctx) => {
         applyMcpHostContext(ctx);
