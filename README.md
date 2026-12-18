@@ -40,7 +40,7 @@
 
 ## Launch Film
 
-https://github.com/user-attachments/assets/be8314cb-bbc7-492d-a9ab-e81a27c68c6e
+https://github.com/user-attachments/assets/0c39cf2d-faec-419a-96ff-415524d82204
 
 <sub>39s · 1080p60 launch film. Full-bitrate master also available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0">Release v1.0.0</a>.</sub>
 
