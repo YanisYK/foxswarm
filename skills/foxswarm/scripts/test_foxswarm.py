@@ -4126,6 +4126,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t53_brain_")
         orig_cwd, orig_sub, orig_which = os.getcwd(), arena_core.run_subprocess_bounded, shutil.which
         orig_node, orig_scandir, orig_batch = arena_core._resolve_stable_node_exe, os.scandir, arena_core.scan_agent_transcripts_batch
+        orig_rt = arena_core.detect_local_runtime_paths
         try:
             # 1. Incremental probe_cache: hit on unchanged, invalidate on edit/HTML dep/prior failure, None backward-compat
             files_map = {
@@ -4158,6 +4159,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             sub_calls = {"ruff": 0, "node": 0, "web": 0, "ffprobe": 0, "ffmpeg": 0}
             shutil.which = lambda n: f"fake_{n}" if n in ("ruff", "ffprobe", "ffmpeg") else orig_which(n)
             arena_core._resolve_stable_node_exe = lambda: "fake_node"
+            arena_core.detect_local_runtime_paths = lambda: {"python": sys.executable, "python_playwright": True}
 
             def _fake_sub(cmd, **kw):
                 exe = str(cmd[0])
@@ -4226,7 +4228,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             if has_pil:
                 self.assertEqual(len(pf_f2["animation_quality"]["low_fps_hits"]), 1)
 
-            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded = orig_which, orig_node, orig_sub
+            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded, arena_core.detect_local_runtime_paths = orig_which, orig_node, orig_sub, orig_rt
 
             # 2. E2E Stage 3: Round 2 cache reuse + DISCARD rollback clears preflight_probe_cache before Round 3
             stable_mjs, evolving_py = os.path.join(tmp_ws, "stable.mjs"), os.path.join(tmp_ws, "evolving.py")
@@ -4340,7 +4342,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             asyncio.run(_check_init_and_cancel())
         finally:
             os.chdir(orig_cwd)
-            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded = orig_which, orig_node, orig_sub
+            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded, arena_core.detect_local_runtime_paths = orig_which, orig_node, orig_sub, orig_rt
             os.scandir, arena_core.scan_agent_transcripts_batch = orig_scandir, orig_batch
             for d in (tmp_ws, tmp_runs, tmp_brain):
                 shutil.rmtree(d, ignore_errors=True)
