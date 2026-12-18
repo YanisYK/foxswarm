@@ -5198,24 +5198,25 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             for mod_name in expected_exports:
                 self.assertIn(mod_name, combined_engine, f"Module {mod_name} not wired into foxswarm_core/workflow")
 
-            # 3. Docs & CHANGELOG hygiene: zero BOM, zero long dashes, zero personal paths, all 6 modules documented
-            doc_paths = (
-                os.path.join(PLUGIN_ROOT, "docs", "ARCHITECTURE.md"),
-                os.path.join(PLUGIN_ROOT, "docs", "WORKFLOW_STAGES.md"),
-                os.path.join(PLUGIN_ROOT, "CHANGELOG.md"),
-            )
-            docs_combined = ""
-            for dp in doc_paths:
-                with open(dp, "rb") as f:
-                    db = f.read()
-                self.assertFalse(db.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {os.path.basename(dp)}")
-                dt = db.decode("utf-8")
-                self.assertFalse(arena_core.detect_long_dashes(dt)["found"], f"Long dash in {os.path.basename(dp)}")
-                self.assertNotIn(personal_user, dt.lower(), f"Personal user token in {os.path.basename(dp)}")
-                self.assertIsNone(concrete_user_path_re.search(dt), f"Concrete personal path in {os.path.basename(dp)}")
-                docs_combined += "\n" + dt
-            for mod_name in expected_exports:
-                self.assertIn(mod_name, docs_combined, f"Module {mod_name} not documented in docs/CHANGELOG")
+            # 3. Docs & CHANGELOG hygiene (when full repo docs/ are present alongside plugin scripts)
+            if os.path.isdir(os.path.join(PLUGIN_ROOT, "docs")):
+                doc_paths = (
+                    os.path.join(PLUGIN_ROOT, "docs", "ARCHITECTURE.md"),
+                    os.path.join(PLUGIN_ROOT, "docs", "WORKFLOW_STAGES.md"),
+                    os.path.join(PLUGIN_ROOT, "CHANGELOG.md"),
+                )
+                docs_combined = ""
+                for dp in doc_paths:
+                    with open(dp, "rb") as f:
+                        db = f.read()
+                    self.assertFalse(db.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {os.path.basename(dp)}")
+                    dt = db.decode("utf-8")
+                    self.assertFalse(arena_core.detect_long_dashes(dt)["found"], f"Long dash in {os.path.basename(dp)}")
+                    self.assertNotIn(personal_user, dt.lower(), f"Personal user token in {os.path.basename(dp)}")
+                    self.assertIsNone(concrete_user_path_re.search(dt), f"Concrete personal path in {os.path.basename(dp)}")
+                    docs_combined += "\n" + dt
+                for mod_name in expected_exports:
+                    self.assertIn(mod_name, docs_combined, f"Module {mod_name} not documented in docs/CHANGELOG")
 
             # 4. E2E Visual 2-round workflow run: strict backstage-only invariant for visual diffs
             hero_png = os.path.join(tmp_ws, "hero_final.png")

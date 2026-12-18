@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import bisect
 import json
+import os
 import re
 import sys
 from collections.abc import Iterable, Iterator
@@ -367,7 +368,10 @@ def _normalize_touched_files(
     for raw in files_touched:
         if not raw:
             continue
-        candidate = Path(raw)
+        raw_str = os.fspath(raw) if isinstance(raw, (str, os.PathLike)) else str(raw)
+        if os.sep == "/" and "\\" in raw_str and not os.path.exists(raw_str):
+            raw_str = raw_str.replace("\\", "/")
+        candidate = Path(raw_str)
         if not candidate.is_absolute():
             candidate = work_root / candidate
         if not _is_within_root(candidate, work_root):

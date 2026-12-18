@@ -239,6 +239,8 @@ def _resolve_workspace_file(raw_path, work_dir):
     s = os.fspath(raw_path).strip() if isinstance(raw_path, (str, os.PathLike)) else str(raw_path).strip()
     if not s:
         return ""
+    if os.sep == "/" and "\\" in s and not os.path.exists(s):
+        s = s.replace("\\", "/")
     if os.path.isabs(s):
         return os.path.abspath(s)
     if work_dir:
