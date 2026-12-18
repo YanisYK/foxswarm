@@ -1,0 +1,25 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      foxswarmDataDir:
+        type: string
+        description: "Optional override for local FoxSwarm runs and memory (default: ~/.gemini/foxswarm)."
+      foxswarmBrainDir:
+        type: string
+        description: "Optional override for Antigravity agent transcripts (default: ~/.gemini/antigravity/brain)."
+      foxswarmPrefsFile:
+        type: string
+        description: "Optional override for synced UI preferences JSON path."
+  commandFunction: |-
+    (config) => ({
+      command: "node",
+      args: ["mcp/foxswarm_app_server.mjs"],
+      env: {
+        ...(config.foxswarmDataDir ? { FOXSWARM_DATA_DIR: config.foxswarmDataDir } : {}),
+        ...(config.foxswarmBrainDir ? { FOXSWARM_BRAIN_DIR: config.foxswarmBrainDir } : {}),
+        ...(config.foxswarmPrefsFile ? { FOXSWARM_PREFS_FILE: config.foxswarmPrefsFile } : {})
+      }
+    })
+  exampleConfig: {}
