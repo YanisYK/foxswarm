@@ -82,7 +82,7 @@ const MUTABLE_NOTE_DELETE_ANNOTATIONS = {
 };
 
 const server = new Server(
-  { name: 'foxswarm', version: '1.1.0' },
+  { name: 'foxswarm', version: '1.2.0' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -326,7 +326,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
 
     if (name === 'foxswarm_list_runs') {
-      const convId = String(args.convId || args.conversationId || '').trim();
+      const rawConvId = String(args.convId || args.conversationId || '').trim();
+      const convId = isValidConvId(rawConvId) ? rawConvId : '';
       const rootConvId = convId ? resolveRootConversationId(convId) : '';
       const strict = Boolean(args.strict);
       const runs = strict
@@ -359,7 +360,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     if (name === 'foxswarm_get_run') {
       const runId = String(args.runId || '').trim();
-      const clientEtag = String(args.etag || '');
+      const clientEtag = String(args.etag || '').trim().replace(/^W\//, '').replace(/^"|"$/g, '');
       const rawStep = args.demoStep;
       const demoStep =
         rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep))
@@ -509,7 +510,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         return {
           isError: true,
           content: [{ type: 'text', text: res.message || `Failed to save Jury note (${res.error}).` }],
-          structuredContent: { ok: false, error: res.error },
+          structuredContent: { ok: false, error: res.error, ...(res.message ? { message: res.message } : {}) },
         };
       }
       const payload = {
@@ -533,6 +534,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           structuredContent: {
             ok: false,
             error: res.error,
+            ...(res.message ? { message: res.message } : {}),
             ...(res.note_status ? { note_status: res.note_status } : {}),
           },
         };
@@ -568,6 +570,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 async function main() {
   await ensureSqliteReady();
   const transport = new StdioServerTransport();
+  server.onclose = () => { closeSummariesDb(); };
   await server.connect(transport);
   setImmediate(() => {
     try {

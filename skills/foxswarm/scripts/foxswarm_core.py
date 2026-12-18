@@ -18,6 +18,7 @@ Provides:
 
 import ast
 import concurrent.futures
+import copy
 import ctypes
 import datetime
 import difflib
@@ -35,6 +36,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -782,7 +784,7 @@ def _load_plugin_enablement_overrides(config_root=None, plugins_dir=None):
     return overrides
 
 
-def _is_plugin_disabled(plugin_dir, overrides=None):
+def _is_plugin_disabled(plugin_dir, overrides=None, manifest=None):
     pname = os.path.basename(os.path.normpath(plugin_dir))
     if isinstance(overrides, dict) and overrides:
         if pname in overrides:
@@ -793,7 +795,7 @@ def _is_plugin_disabled(plugin_dir, overrides=None):
                 return not bool(v)
     if pname.endswith(".disabled") or os.path.isfile(os.path.join(plugin_dir, ".disabled")):
         return True
-    data = _read_plugin_manifest(plugin_dir)
+    data = manifest if isinstance(manifest, dict) else _read_plugin_manifest(plugin_dir)
     if isinstance(data, dict) and (data.get("disabled") is True or data.get("enabled") is False):
         return True
     return False
@@ -808,6 +810,8 @@ def discover_installed_skills(
     plugins_dir=None,
     global_skills_dir=None,
     config_root=None,
+    _plugin_overrides=None,
+    _plugin_manifests=None,
 ):
     """
     Dynamically scan ALL installed SKILL.md files with Antigravity precedence:
@@ -864,12 +868,24 @@ def discover_installed_skills(
 
     # 2. Plugin skills (override global on collision; honor config.json and manifest disablement)
     p_dir = PLUGINS_DIR_PATH if plugins_dir is None else plugins_dir
-    plugin_overrides = _load_plugin_enablement_overrides(config_root=config_root, plugins_dir=p_dir)
+    plugin_overrides = (
+        _plugin_overrides
+        if isinstance(_plugin_overrides, dict)
+        else _load_plugin_enablement_overrides(config_root=config_root, plugins_dir=p_dir)
+    )
     if p_dir and os.path.isdir(p_dir):
         try:
             for pname in sorted(os.listdir(p_dir)):
                 pdir = os.path.join(p_dir, pname)
-                if os.path.isdir(pdir) and not _is_plugin_disabled(pdir, overrides=plugin_overrides):
+                if not os.path.isdir(pdir):
+                    continue
+                if isinstance(_plugin_manifests, dict):
+                    if pdir not in _plugin_manifests:
+                        _plugin_manifests[pdir] = _read_plugin_manifest(pdir)
+                    pjson = _plugin_manifests[pdir]
+                else:
+                    pjson = _read_plugin_manifest(pdir)
+                if not _is_plugin_disabled(pdir, overrides=plugin_overrides, manifest=pjson):
                     _scan_root(os.path.join(pdir, "skills"), "plugin", f"plugin:{pname}")
         except OSError:
             pass
@@ -1006,6 +1022,8 @@ def discover_installed_mcps(
     gateway_registry_path=None,
     plugins_dir=None,
     gateway_cache_path=None,
+    _plugin_overrides=None,
+    _plugin_manifests=None,
 ):
     """
     Dynamically discover installed MCP servers from:
@@ -1021,7 +1039,11 @@ def discover_installed_mcps(
     else:
         p_dir = PLUGINS_DIR_PATH
     gw_path = GATEWAY_REGISTRY_PATH if gateway_registry_path is None else gateway_registry_path
-    plugin_overrides = _load_plugin_enablement_overrides(config_root=cfg_root, plugins_dir=p_dir)
+    plugin_overrides = (
+        _plugin_overrides
+        if isinstance(_plugin_overrides, dict)
+        else _load_plugin_enablement_overrides(config_root=cfg_root, plugins_dir=p_dir)
+    )
 
     names = set()
     display = []
@@ -1058,9 +1080,16 @@ def discover_installed_mcps(
             plugin_entries = []
         for pname in plugin_entries:
             pdir = os.path.join(p_dir, pname)
-            if not os.path.isdir(pdir) or _is_plugin_disabled(pdir, overrides=plugin_overrides):
+            if not os.path.isdir(pdir):
                 continue
-            pjson = _read_plugin_manifest(pdir)
+            if isinstance(_plugin_manifests, dict):
+                if pdir not in _plugin_manifests:
+                    _plugin_manifests[pdir] = _read_plugin_manifest(pdir)
+                pjson = _plugin_manifests[pdir]
+            else:
+                pjson = _read_plugin_manifest(pdir)
+            if _is_plugin_disabled(pdir, overrides=plugin_overrides, manifest=pjson):
+                continue
             plugin_id = str((pjson.get("name") if isinstance(pjson, dict) else "") or pname).strip()
             found_srvs = []
             if isinstance(pjson, dict):
@@ -1592,12 +1621,18 @@ def load_local_ecosystem_context(
     (mcp_config.json + plugins + optional lazy-gateway registry), workspace signals, and raw facts.
     Preserves exact 5-tuple return: (skills_index_text, enabled_mcps, signals, facts, enabled_mcp_names).
     """
+    cfg_root = os.path.join(_GEMINI_DIR, "config") if config_root is None else config_root
+    eff_plugins = plugins_dir if plugins_dir is not None else (os.path.join(cfg_root, "plugins") if config_root is not None else PLUGINS_DIR_PATH)
+    shared_overrides = _load_plugin_enablement_overrides(config_root=cfg_root, plugins_dir=eff_plugins)
+    shared_manifests = {}
     discovered_skills = discover_installed_skills(
         work_dir=work_dir,
         extra_roots=extra_skill_roots,
         plugins_dir=plugins_dir,
         global_skills_dir=global_skills_dir,
         config_root=config_root,
+        _plugin_overrides=shared_overrides,
+        _plugin_manifests=shared_manifests,
     )
     skills_index_text = format_discovered_skills_index(discovered_skills)
     if not skills_index_text and skills_index_path and os.path.isfile(skills_index_path):
@@ -1611,6 +1646,8 @@ def load_local_ecosystem_context(
         config_root=config_root,
         gateway_registry_path=registry_path,
         plugins_dir=plugins_dir,
+        _plugin_overrides=shared_overrides,
+        _plugin_manifests=shared_manifests,
     )
     enabled_mcps = mcp_info["display"]
     enabled_mcp_names = mcp_info["names"]
@@ -2162,8 +2199,13 @@ def compute_optimal_wave_size(
       `partition_synthesis_groups()` (parallel intermediate synthesis in groups of 8-10).
     """
     total = max(1, int(total_competitors))
-    if override is not None:
-        return max(1, min(total, int(override)))
+    if override is not None and str(override).strip() != "":
+        try:
+            ov = int(override)
+            if ov > 0:
+                return max(1, min(total, ov))
+        except (TypeError, ValueError):
+            pass
     try:
         ram = float(free_ram_gb) if free_ram_gb is not None else 6.0
     except (TypeError, ValueError):
@@ -3481,8 +3523,9 @@ def format_track_index_for_prompt(track_entries, heading_prefix="Track"):
     if not track_entries:
         return "(none)\n"
     clean_prefix = _strip_prompt_md_noise(heading_prefix or "Track", single_line=True) or "Track"
+    ultra_dense = len(track_entries) >= 13
     dense_mode = len(track_entries) >= 6
-    sum_cap = 110 if dense_mode else 160
+    sum_cap = 85 if ultra_dense else (110 if dense_mode else 160)
     dec_cap = 110 if dense_mode else 180
     str_cap = 130
     blocks = []
@@ -3498,7 +3541,7 @@ def format_track_index_for_prompt(track_entries, heading_prefix="Track"):
         if summary:
             lines.append(f"- Summary: {truncate_clean_boundary(summary, sum_cap)}")
         decisions = _clean_prompt_str_list(entry.get("key_decisions"))
-        if decisions:
+        if decisions and not ultra_dense:
             joined_dec = "; ".join(decisions[: (2 if dense_mode else 3)])
             lines.append(f"- Key decisions: {truncate_clean_boundary(joined_dec, dec_cap)}")
         strengths = _clean_prompt_str_list(entry.get("strengths"))
@@ -3947,8 +3990,7 @@ def mark_jury_notes_status(run_dir, ids, status):
 
     ordered_ids = []
     records_by_id = {}
-    anon_records = []
-    for line in raw_lines:
+    for idx, line in enumerate(raw_lines, start=1):
         s = line.strip()
         if not s:
             continue
@@ -3958,10 +4000,7 @@ def mark_jury_notes_status(run_dir, ids, status):
             continue
         if not isinstance(obj, dict):
             continue
-        nid = str(obj.get("id") or "").strip()
-        if not nid:
-            anon_records.append(obj)
-            continue
+        nid = str(obj.get("id") or "").strip() or f"note_{idx}"
         if obj.get("deleted") is True:
             records_by_id.pop(nid, None)
             if nid in ordered_ids:
@@ -3978,6 +4017,8 @@ def mark_jury_notes_status(run_dir, ids, status):
         if nid in id_set:
             cur_status = str(rec.get("status") or "queued").strip().lower()
             if cur_status != target_status:
+                if not str(rec.get("id") or "").strip():
+                    rec["id"] = nid
                 rec["status"] = target_status
                 rec["updated_at"] = now_iso
                 updated += 1
@@ -3985,7 +4026,7 @@ def mark_jury_notes_status(run_dir, ids, status):
     if updated == 0:
         return 0
 
-    final_records = [records_by_id[nid] for nid in ordered_ids] + anon_records
+    final_records = [records_by_id[nid] for nid in ordered_ids]
     serialized = "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in final_records) + "\n"
     _atomic_write_text(notes_path, serialized)
     return updated
@@ -4043,6 +4084,9 @@ def format_jury_notes_block(notes, include_resolved=False):
         lines.append(
             "- Attachment rule: You MUST call read_file on every attachment path listed above before judging, editing, or rendering."
         )
+    lines.append(
+        "- Verification rule: Treat every unsatisfied Live Jury Note above as a blocking issue; never approve until honored."
+    )
     return "\n" + "\n".join(lines) + "\n"
 
 
@@ -4251,7 +4295,7 @@ ANIMATION_TASK_HINTS = (
 
 def is_animation_quality_task(raw_task):
     norm = normalize_text(raw_task or "")
-    return any(tok in norm for tok in ANIMATION_TASK_HINTS)
+    return any(keyword_matches_text(tok, norm) for tok in ANIMATION_TASK_HINTS)
 
 
 def _parse_webp_animation_header(abs_path):
@@ -4304,6 +4348,102 @@ def _parse_ffprobe_fps(stream_dict, decimals=2):
     return 0.0
 
 
+_HTML_LOCAL_REF_RE = re.compile(r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""", re.I)
+_RUFF_LINE_RE = re.compile(r"^(.+?):\d+:\d+:\s")
+
+
+def _file_fingerprint(abs_path):
+    if not abs_path:
+        return None
+    try:
+        real_p = os.path.realpath(abs_path)
+        st = os.stat(real_p)
+        return (os.path.normcase(real_p), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _probe_cache_bucket(probe_cache, ns):
+    if not isinstance(probe_cache, dict):
+        return None
+    b = probe_cache.get(ns)
+    if not isinstance(b, dict):
+        b = {}
+        probe_cache[ns] = b
+    return b
+
+
+def _mark_probe_fail(bucket, fp, failed_set):
+    if fp is None:
+        return
+    if bucket is not None:
+        bucket.pop(fp, None)
+    if failed_set is not None:
+        failed_set.add(fp)
+
+
+def _collect_html_local_dep_fps(abs_html, work_dir):
+    deps, seen = [], set()
+    try:
+        with open(abs_html, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(131072)
+    except OSError:
+        return ()
+    h_dir = os.path.dirname(os.path.realpath(abs_html))
+    real_w = os.path.realpath(work_dir) if work_dir and os.path.isdir(work_dir) else h_dir
+    for raw_ref in _HTML_LOCAL_REF_RE.findall(head):
+        clean = raw_ref.split("#", 1)[0].split("?", 1)[0].strip()
+        if not clean or clean.startswith(("//", "http://", "https://", "data:", "blob:", "mailto:", "javascript:")):
+            continue
+        cand = os.path.join(real_w, *clean.lstrip("/").split("/")) if clean.startswith("/") else os.path.join(h_dir, *clean.split("/"))
+        real_c = os.path.realpath(cand)
+        try:
+            if os.path.commonpath([real_w, real_c]) != real_w and os.path.commonpath([h_dir, real_c]) != h_dir:
+                continue
+        except ValueError:
+            continue
+        nc = os.path.normcase(real_c)
+        if nc in seen:
+            continue
+        seen.add(nc)
+        fp = _file_fingerprint(real_c)
+        deps.append(fp if fp is not None else (nc, None, None))
+        if len(deps) >= 32:
+            break
+    deps.sort()
+    return tuple(deps)
+
+
+def _html_deps_match(dep_fps):
+    for nr, m_ns, sz in dep_fps or ():
+        cur = _file_fingerprint(nr)
+        if (cur is not None) if m_ns is None else (cur != (nr, m_ns, sz)):
+            return False
+    return True
+
+
+def _parse_ruff_failed_reals(stdout_text, entries, work_dir):
+    by_real = {fp[0]: fp for _, fp in entries if fp is not None}
+    by_base = {}
+    for nr in by_real:
+        by_base.setdefault(os.path.basename(nr), []).append(nr)
+    failed, unmatched = set(), False
+    for raw_ln in (stdout_text or "").splitlines():
+        m = _RUFF_LINE_RE.match(raw_ln.strip())
+        if not m:
+            continue
+        pp = m.group(1).strip()
+        cand = pp if os.path.isabs(pp) else (os.path.join(work_dir, pp) if work_dir else pp)
+        nc = os.path.normcase(os.path.realpath(cand))
+        if nc in by_real:
+            failed.add(nc)
+        elif len(by_base.get(os.path.basename(nc), [])) == 1:
+            failed.add(by_base[os.path.basename(nc)][0])
+        else:
+            unmatched = True
+    return failed, (not unmatched and bool(failed))
+
+
 def probe_animated_media_assets(
     files_touched=None,
     rendered_artifacts=None,
@@ -4311,6 +4451,9 @@ def probe_animated_media_assets(
     require_fluid=False,
     min_frames=20,
     min_fps=15.0,
+    probe_cache=None,
+    _cache_stats=None,
+    _failed_fps=None,
 ):
     """
     Deterministic 0-token animation fluidity probe (RIFF/ANMF + Pillow + ffprobe).
@@ -4318,6 +4461,7 @@ def probe_animated_media_assets(
     so visual/animation benchmarks can never be fooled by a single static screenshot.
     """
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    anim_cache = _probe_cache_bucket(probe_cache, "animation")
     probed = []
     low_fps_hits = []
     seen_abs = set()
@@ -4332,7 +4476,8 @@ def probe_animated_media_assets(
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
-        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        fp = _file_fingerprint(abs_p)
+        canon_key = fp[0] if fp is not None else os.path.normcase(os.path.realpath(abs_p))
         if canon_key in seen_abs:
             continue
         seen_abs.add(canon_key)
@@ -4340,7 +4485,16 @@ def probe_animated_media_assets(
         ext_low = ext.lower()
         if ext_low not in ANIMATION_MEDIA_EXTS:
             continue
+        cached = anim_cache.get(fp) if (anim_cache is not None and fp is not None) else None
+        if isinstance(cached, dict) and not (require_fluid and cached.get("is_animated") and (cached.get("n_frames", 1) < min_frames or cached.get("fps", 0.0) < min_fps)):
+            probed.append({**cached, "path": raw_p})
+            if isinstance(_cache_stats, dict):
+                _cache_stats["hits"] = _cache_stats.get("hits", 0) + 1
+            continue
+        if isinstance(_cache_stats, dict):
+            _cache_stats["misses"] = _cache_stats.get("misses", 0) + 1
 
+        parsed_ok = False
         info = {
             "path": raw_p,
             "ext": ext_low,
@@ -4357,6 +4511,7 @@ def probe_animated_media_assets(
             except OSError:
                 continue
             parsed_webp = _parse_webp_animation_header(abs_p)
+            parsed_ok = True
             if parsed_webp is not None:
                 n_fr, total_ms = parsed_webp
                 is_anim = n_fr > 1
@@ -4393,6 +4548,7 @@ def probe_animated_media_assets(
                         "fps": fps,
                         "duration_s": dur_s,
                     })
+                    parsed_ok = True
             except Exception:
                 continue
         elif ext_low in (".mp4", ".webm", ".mov") and ffprobe_exe:
@@ -4430,15 +4586,21 @@ def probe_animated_media_assets(
                         "fps": fps,
                         "duration_s": round(dur_s, 3),
                     })
+                    parsed_ok = True
             except Exception:
                 continue
 
         probed.append(info)
+        low0 = len(low_fps_hits)
         if require_fluid and info["is_animated"]:
             if info["n_frames"] < min_frames or info["fps"] < min_fps:
                 low_fps_hits.append(
                     f"{raw_p} ({info['n_frames']} frames, {info['fps']} fps < minimum {min_frames} frames / {int(min_fps)} fps)"
                 )
+        if len(low_fps_hits) > low0:
+            _mark_probe_fail(anim_cache, fp, _failed_fps)
+        elif parsed_ok and anim_cache is not None and fp is not None:
+            anim_cache[fp] = dict(info)
 
     return {
         "required_fluid": bool(require_fluid),
@@ -4582,6 +4744,9 @@ def probe_web_deliverable_headless(
     rendered_artifacts=None,
     timeout=25,
     _playwright_available=None,
+    probe_cache=None,
+    _cache_stats=None,
+    _failed_fps=None,
 ):
     """
     Opportunistic 0-token SILENT headless Chromium check for HTML/web deliverables.
@@ -4597,31 +4762,41 @@ def probe_web_deliverable_headless(
         "horizontal_overflow": [],
         "severe_overflow_hits": [],
     }
+    web_cache = _probe_cache_bucket(probe_cache, "web")
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
-    targets = []
-    seen_abs = set()
+    targets, seen_abs = [], set()
     for raw_p in candidates:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
-        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        fp = _file_fingerprint(abs_p)
+        canon_key = fp[0] if fp is not None else os.path.normcase(os.path.realpath(abs_p))
         if canon_key in seen_abs:
             continue
         seen_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
-        if ext.lower() not in WEB_PROBE_EXTS:
+        if ext.lower() not in WEB_PROBE_EXTS or (fp is not None and fp[2] > 20 * 1024 * 1024):
             continue
-        try:
-            if os.path.getsize(abs_p) > 20 * 1024 * 1024:
-                continue
-        except OSError:
-            continue
-        targets.append({"raw": raw_p, "abs": abs_p})
+        targets.append({"raw": raw_p, "abs": abs_p, "fp": fp})
         if len(targets) >= 6:
             break
 
     if not targets:
         return empty
+
+    cached_by_raw, uncached = {}, []
+    for t in targets:
+        entry = web_cache.get(t["fp"]) if (web_cache is not None and t["fp"] is not None) else None
+        if isinstance(entry, dict) and isinstance(entry.get("rec"), dict) and _html_deps_match(entry.get("deps")):
+            cached_by_raw[t["raw"]] = {**copy.deepcopy(entry["rec"]), "path": t["raw"]}
+            if isinstance(_cache_stats, dict):
+                _cache_stats["hits"] = _cache_stats.get("hits", 0) + 1
+        else:
+            uncached.append(t)
+            if isinstance(_cache_stats, dict):
+                _cache_stats["misses"] = _cache_stats.get("misses", 0) + 1
+    if not uncached:
+        return {**empty, "status": "ok", "reason": "", "files": [cached_by_raw[t["raw"]] for t in targets]}
 
     py_exe = sys.executable
     if _playwright_available is not None:
@@ -4635,8 +4810,9 @@ def probe_web_deliverable_headless(
             has_pw = True
         else:
             has_pw = False
+    cached_files = [cached_by_raw[t["raw"]] for t in targets if t["raw"] in cached_by_raw]
     if not has_pw:
-        return {**empty, "reason": "tool_not_installed"}
+        return {**empty, "reason": "tool_not_installed", "files": cached_files}
 
     bound_s = max(5, int(timeout))
     try:
@@ -4644,7 +4820,7 @@ def probe_web_deliverable_headless(
             [py_exe, "-B", "-c", _WEB_PROBE_CHILD_SCRIPT],
             input_data=json.dumps({
                 "work_dir": os.path.abspath(work_dir) if work_dir and os.path.isdir(work_dir) else "",
-                "files": targets,
+                "files": [{"raw": t["raw"], "abs": t["abs"]} for t in uncached],
                 "budget_s": max(3.5, bound_s - 2.5),
             }),
             timeout=bound_s,
@@ -4653,12 +4829,31 @@ def probe_web_deliverable_headless(
         if pr.returncode == 0 and pr.stdout.strip():
             data = json.loads(pr.stdout.strip().splitlines()[-1])
             if isinstance(data, dict) and data.get("status"):
-                return sanitize_payload_dashes(data)
-        return {**empty, "reason": "probe_failed"}
+                cd = sanitize_payload_dashes(data)
+                if cd.get("status") not in ("ok", "issues_found"):
+                    return {**cd, "files": cached_files}
+                ce, pe = list(cd.get("console_errors") or []), list(cd.get("page_errors") or [])
+                ho, so = list(cd.get("horizontal_overflow") or []), list(cd.get("severe_overflow_hits") or [])
+                fresh = {f.get("path"): f for f in (cd.get("files") or []) if isinstance(f, dict) and f.get("path")}
+                for t in uncached:
+                    rp, fp = t["raw"], t["fp"]
+                    rec = fresh.get(rp)
+                    bad = (
+                        rec is None or len(rec.get("viewports") or {}) < 2
+                        or any(e.startswith(f"{rp}: ") for e in ce + pe)
+                        or any(h.startswith(f"{rp} (") for h in ho + so)
+                    )
+                    if bad:
+                        _mark_probe_fail(web_cache, fp, _failed_fps)
+                    elif web_cache is not None and fp is not None:
+                        web_cache[fp] = {"rec": copy.deepcopy(rec), "deps": _collect_html_local_dep_fps(t["abs"], work_dir)}
+                merged = [cached_by_raw[t["raw"]] if t["raw"] in cached_by_raw else fresh[t["raw"]] for t in targets if (t["raw"] in cached_by_raw or t["raw"] in fresh)]
+                return {"status": "issues_found" if (ce or pe or ho) else "ok", "reason": "", "files": merged, "console_errors": ce, "page_errors": pe, "horizontal_overflow": ho, "severe_overflow_hits": so}
+        return {**empty, "reason": "probe_failed", "files": cached_files}
     except subprocess.TimeoutExpired:
-        return {**empty, "reason": "probe_timeout"}
+        return {**empty, "reason": "probe_timeout", "files": cached_files}
     except Exception:
-        return {**empty, "reason": "probe_failed"}
+        return {**empty, "reason": "probe_failed", "files": cached_files}
 
 
 def _parse_ebur128_integrated_lufs(stderr_text):
@@ -4691,6 +4886,9 @@ def probe_video_audio_ffmpeg(
     timeout=25,
     _ffprobe_path=None,
     _ffmpeg_path=None,
+    probe_cache=None,
+    _cache_stats=None,
+    _failed_fps=None,
 ):
     """
     Opportunistic 0-token SILENT FFprobe/FFmpeg probe for video/audio deliverables.
@@ -4704,43 +4902,59 @@ def probe_video_audio_ffmpeg(
         "loudness_warnings": [],
         "errors": [],
     }
+    media_cache = _probe_cache_bucket(probe_cache, "media")
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
-    targets = []
-    seen_abs = set()
+    targets, seen_abs = [], set()
     for raw_p in candidates:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
-        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        fp = _file_fingerprint(abs_p)
+        canon_key = fp[0] if fp is not None else os.path.normcase(os.path.realpath(abs_p))
         if canon_key in seen_abs:
             continue
         seen_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         if ext.lower() not in MEDIA_PROBE_EXTS:
             continue
-        targets.append((raw_p, abs_p, ext.lower()))
+        targets.append((raw_p, abs_p, ext.lower(), fp))
         if len(targets) >= 6:
             break
 
     if not targets:
         return empty
 
+    cached_by_raw, uncached = {}, []
+    for item in targets:
+        hit = media_cache.get(item[3]) if (media_cache is not None and item[3] is not None) else None
+        if isinstance(hit, dict):
+            cached_by_raw[item[0]] = {**hit, "path": item[0]}
+            if isinstance(_cache_stats, dict):
+                _cache_stats["hits"] = _cache_stats.get("hits", 0) + 1
+        else:
+            uncached.append(item)
+            if isinstance(_cache_stats, dict):
+                _cache_stats["misses"] = _cache_stats.get("misses", 0) + 1
+    if not uncached:
+        return {**empty, "status": "ok", "reason": "", "files": [cached_by_raw[t[0]] for t in targets]}
+
     ffprobe_exe = shutil.which("ffprobe") if _ffprobe_path is None else (_ffprobe_path or None)
     ffmpeg_exe = shutil.which("ffmpeg") if _ffmpeg_path is None else (_ffmpeg_path or None)
     if not ffprobe_exe and not ffmpeg_exe:
-        return {**empty, "reason": "tool_not_installed"}
+        return {**empty, "reason": "tool_not_installed", "files": [cached_by_raw[t[0]] for t in targets if t[0] in cached_by_raw]}
 
-    probed_files = []
+    fresh_by_raw = {}
     loudness_warnings = []
     errors = []
     total_budget = max(5.0, float(timeout))
     per_cmd_timeout = max(5.0, min(15.0, total_budget))
     deadline = time.monotonic() + total_budget
 
-    for raw_p, abs_p, ext_low in targets:
+    for raw_p, abs_p, ext_low, fp in uncached:
         rem = deadline - time.monotonic()
         if rem < 1.5:
             break
+        err0, warn0 = len(errors), len(loudness_warnings)
         rec = {
             "path": raw_p,
             "ext": ext_low,
@@ -4772,7 +4986,8 @@ def probe_video_audio_ffmpeg(
                 )
                 if pr.returncode != 0 or not pr.stdout.strip():
                     errors.append(f"{raw_p}: ffprobe failed to read media stream")
-                    probed_files.append(rec)
+                    fresh_by_raw[raw_p] = rec
+                    _mark_probe_fail(media_cache, fp, _failed_fps)
                     continue
                 data = json.loads(pr.stdout)
                 fmt = data.get("format") or {}
@@ -4791,7 +5006,8 @@ def probe_video_audio_ffmpeg(
                         rec["audio_codec"] = str(st.get("codec_name") or "")
             except Exception as exc:
                 errors.append(f"{raw_p}: ffprobe error ({str(exc)[:100]})")
-                probed_files.append(rec)
+                fresh_by_raw[raw_p] = rec
+                _mark_probe_fail(media_cache, fp, _failed_fps)
                 continue
         else:
             rec["has_audio"] = ext_low in (".wav", ".mp3", ".m4a", ".mp4", ".mov", ".webm", ".mkv")
@@ -4829,8 +5045,13 @@ def probe_video_audio_ffmpeg(
             except Exception as exc:
                 errors.append(f"{raw_p}: ffmpeg loudness error ({str(exc)[:100]})")
 
-        probed_files.append(rec)
+        fresh_by_raw[raw_p] = rec
+        if len(errors) > err0 or len(loudness_warnings) > warn0:
+            _mark_probe_fail(media_cache, fp, _failed_fps)
+        elif not (rec["has_audio"] and ffmpeg_exe and rem_lufs < 1.5) and media_cache is not None and fp is not None:
+            media_cache[fp] = dict(rec)
 
+    probed_files = [cached_by_raw[t[0]] if t[0] in cached_by_raw else fresh_by_raw[t[0]] for t in targets if (t[0] in cached_by_raw or t[0] in fresh_by_raw)]
     status = "issues_found" if (errors or loudness_warnings) else "ok"
     return {
         "status": status,
@@ -4901,7 +5122,7 @@ def build_preflight_change_digest(
 
     if git_root and temp_git_index and base_tree_sha:
         try:
-            cur_tree, _ = snapshot_git_tree(git_root, temp_git_index, timeout=15)
+            cur_tree, _ = snapshot_git_tree(git_root, temp_git_index, timeout=15, include_files=False)
             if cur_tree:
                 git_checked = True
                 if cur_tree == base_tree_sha:
@@ -5061,6 +5282,7 @@ def run_local_preflight_probes(
     round_idx=1,
     runs_dir=RUNS_DIR_PATH,
     require_visual_proof=None,
+    probe_cache=None,
 ):
     """
     Deterministic 0-token local probes executed in Python BEFORE Stage 3 Judges:
@@ -5071,6 +5293,12 @@ def run_local_preflight_probes(
     """
     studios_set = set(active_studios or [])
     is_visual_studio = bool(studios_set & VISUAL_STUDIO_IDS)
+    cache_enabled = isinstance(probe_cache, dict)
+    cache_ns = ("text_scan", "ruff", "node_js", "animation", "web", "media")
+    buckets = {ns: (_probe_cache_bucket(probe_cache, ns) if cache_enabled else None) for ns in cache_ns}
+    by_probe = {ns: {"hits": 0, "misses": 0} for ns in cache_ns}
+    text_cache, ruff_cache, node_cache = buckets["text_scan"], buckets["ruff"], buckets["node_js"]
+    text_failed_fps = set()
 
     disk_dash_files = []
     disk_dash_total = 0
@@ -5087,22 +5315,30 @@ def run_local_preflight_probes(
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
             continue
-        canon_key = os.path.normcase(os.path.realpath(abs_p))
+        fp = _file_fingerprint(abs_p)
+        canon_key = fp[0] if fp is not None else os.path.normcase(os.path.realpath(abs_p))
         if canon_key in seen_checked_abs:
             continue
         seen_checked_abs.add(canon_key)
         _, ext = os.path.splitext(abs_p)
         ext_low = ext.lower()
         checked_files.append(raw_p)
-        if ext_low not in TEXT_SCAN_EXTS:
+        if ext_low not in TEXT_SCAN_EXTS or (fp is not None and fp[2] > 512 * 1024):
             continue
+        if ext_low == ".py":
+            py_files_for_ruff.append((abs_p, fp))
+        elif ext_low in (".mjs", ".cjs"):
+            js_files_for_node.append((raw_p, abs_p, fp))
+        if text_cache is not None and fp is not None and text_cache.get(fp) is True:
+            by_probe["text_scan"]["hits"] += 1
+            continue
+        by_probe["text_scan"]["misses"] += 1
         try:
-            if os.path.getsize(abs_p) > 512 * 1024:
-                continue
             with open(abs_p, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
         except OSError:
             continue
+        d0, s0, j0, p0 = disk_dash_total, len(secret_hits), len(json_errors), len(py_syntax_errors)
 
         dscan = detect_long_dashes(content)
         if dscan["found"]:
@@ -5123,41 +5359,74 @@ def run_local_preflight_probes(
             except Exception as exc:
                 json_errors.append(f"{raw_p}: {str(exc)[:120]}")
         elif ext_low == ".py":
-            py_files_for_ruff.append(abs_p)
             try:
                 ast.parse(content, filename=abs_p)
             except SyntaxError as exc:
                 py_syntax_errors.append(f"{raw_p}:{exc.lineno}: {exc.msg}")
-        elif ext_low in (".mjs", ".cjs"):
-            js_files_for_node.append((raw_p, abs_p))
+        if disk_dash_total > d0 or len(secret_hits) > s0 or len(json_errors) > j0 or len(py_syntax_errors) > p0:
+            _mark_probe_fail(text_cache, fp, text_failed_fps)
+        elif text_cache is not None and fp is not None:
+            text_cache[fp] = True
+
+    uncached_py, uncached_js = [], []
+    for abs_p, fp in py_files_for_ruff[:12]:
+        if ruff_cache is not None and fp is not None and ruff_cache.get(fp) is True and fp not in text_failed_fps:
+            by_probe["ruff"]["hits"] += 1
+        else:
+            uncached_py.append((abs_p, fp))
+            by_probe["ruff"]["misses"] += 1
+    for raw_p, abs_p, fp in js_files_for_node[:8]:
+        if node_cache is not None and fp is not None and node_cache.get(fp) is True and fp not in text_failed_fps:
+            by_probe["node_js"]["hits"] += 1
+        else:
+            uncached_js.append((raw_p, abs_p, fp))
+            by_probe["node_js"]["misses"] += 1
+    ruff_failed_fps, node_failed_fps, anim_failed_fps, web_failed_fps, media_failed_fps = set(), set(), set(), set(), set()
 
     def _run_ruff_check():
-        if not py_files_for_ruff:
+        if not uncached_py:
             return []
         ruff_exe = shutil.which("ruff")
         if not ruff_exe:
             return []
         try:
             pr = run_subprocess_bounded(
-                [ruff_exe, "check", "--no-cache", "--output-format", "concise", *py_files_for_ruff[:12]],
+                [ruff_exe, "check", "--no-cache", "--output-format", "concise", *[p for p, _ in uncached_py]],
                 cwd=work_dir if os.path.isdir(work_dir) else None,
                 timeout=12,
                 text=True,
             )
+            if pr.returncode == 0:
+                if ruff_cache is not None:
+                    for _, fp in uncached_py:
+                        if fp is not None and fp not in text_failed_fps:
+                            ruff_cache[fp] = True
+                return []
+            if pr.returncode == 1 and pr.stdout.strip():
+                failed_reals, clean_parse = _parse_ruff_failed_reals(pr.stdout, uncached_py, work_dir)
+                for _, fp in uncached_py:
+                    if not clean_parse or (fp is not None and (fp[0] in failed_reals or fp in text_failed_fps)):
+                        _mark_probe_fail(ruff_cache, fp, ruff_failed_fps)
+                    elif ruff_cache is not None and fp is not None:
+                        ruff_cache[fp] = True
+                return [ln.strip() for ln in pr.stdout.strip().splitlines()[:8]]
+            for _, fp in uncached_py:
+                _mark_probe_fail(ruff_cache, fp, ruff_failed_fps)
             if pr.returncode != 0 and pr.stdout.strip():
                 return [ln.strip() for ln in pr.stdout.strip().splitlines()[:8]]
         except Exception:
-            pass
+            for _, fp in uncached_py:
+                _mark_probe_fail(ruff_cache, fp, ruff_failed_fps)
         return []
 
     def _run_node_js_syntax():
-        if not js_files_for_node:
+        if not uncached_js:
             return []
         node_exe = _resolve_stable_node_exe()
         if not node_exe:
             return []
         errs = []
-        for raw_p, abs_p in js_files_for_node[:8]:
+        for raw_p, abs_p, fp in uncached_js:
             try:
                 pr = run_subprocess_bounded(
                     [node_exe, "--check", abs_p],
@@ -5168,8 +5437,11 @@ def run_local_preflight_probes(
                 if pr.returncode != 0:
                     detail = ((pr.stderr or pr.stdout or "").strip().splitlines() or ["SyntaxError"])[-1]
                     errs.append(f"{raw_p}: {strip_long_dashes(detail)[:140]}")
+                    _mark_probe_fail(node_cache, fp, node_failed_fps)
+                elif node_cache is not None and fp is not None and fp not in text_failed_fps:
+                    node_cache[fp] = True
             except Exception:
-                continue
+                _mark_probe_fail(node_cache, fp, node_failed_fps)
         return errs
 
     verified_artifacts = []
@@ -5186,69 +5458,73 @@ def run_local_preflight_probes(
         else:
             missing_artifacts.append(raw_a)
 
-    change_digest = build_preflight_change_digest(
-        work_dir,
-        files_touched=files_touched,
-        backup_entries=backup_entries,
-        git_root=git_root,
-        temp_git_index=temp_git_index,
-        base_tree_sha=base_tree_sha,
-        run_id=run_id,
-        round_idx=round_idx,
-        runs_dir=runs_dir,
+    def _run_digest():
+        return build_preflight_change_digest(
+            work_dir,
+            files_touched=files_touched,
+            backup_entries=backup_entries,
+            git_root=git_root,
+            temp_git_index=temp_git_index,
+            base_tree_sha=base_tree_sha,
+            run_id=run_id,
+            round_idx=round_idx,
+            runs_dir=runs_dir,
+        )
+
+    def _run_anim():
+        return probe_animated_media_assets(
+            files_touched=files_touched, rendered_artifacts=rendered_artifacts, work_dir=work_dir,
+            require_fluid=is_animation_quality_task(raw_task), probe_cache=probe_cache,
+            _cache_stats=by_probe["animation"], _failed_fps=anim_failed_fps,
+        )
+
+    def _run_web():
+        return probe_web_deliverable_headless(
+            work_dir=work_dir, files_touched=files_touched, rendered_artifacts=rendered_artifacts,
+            probe_cache=probe_cache, _cache_stats=by_probe["web"], _failed_fps=web_failed_fps,
+        )
+
+    def _run_media():
+        return probe_video_audio_ffmpeg(
+            work_dir=work_dir, files_touched=files_touched, rendered_artifacts=rendered_artifacts,
+            probe_cache=probe_cache, _cache_stats=by_probe["media"], _failed_fps=media_failed_fps,
+        )
+
+    all_probe_candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
+    has_digest_work = bool((git_root and temp_git_index and base_tree_sha) or backup_entries)
+    has_anim_targets = any(os.path.splitext(p)[1].lower() in ANIMATION_MEDIA_EXTS for p in all_probe_candidates)
+    has_web_targets = any(os.path.splitext(p)[1].lower() in WEB_PROBE_EXTS for p in all_probe_candidates)
+    has_media_targets = any(os.path.splitext(p)[1].lower() in MEDIA_PROBE_EXTS for p in all_probe_candidates)
+    active_subproc_tasks = (
+        int(has_digest_work) + int(has_anim_targets) + int(bool(uncached_py))
+        + int(bool(uncached_js)) + int(has_web_targets) + int(has_media_targets)
     )
+
+    if active_subproc_tasks >= 2:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, active_subproc_tasks)) as pool:
+            f_digest, f_anim, f_ruff, f_js, f_web, f_media = (
+                pool.submit(_run_digest), pool.submit(_run_anim), pool.submit(_run_ruff_check),
+                pool.submit(_run_node_js_syntax), pool.submit(_run_web), pool.submit(_run_media),
+            )
+            change_digest, anim_probe, ruff_issues, js_syntax_errors, web_probe, media_probe = (
+                f_digest.result(), f_anim.result(), f_ruff.result(), f_js.result(), f_web.result(), f_media.result()
+            )
+    else:
+        change_digest, anim_probe, ruff_issues, js_syntax_errors, web_probe, media_probe = (
+            _run_digest(), _run_anim(), _run_ruff_check(), _run_node_js_syntax(), _run_web(), _run_media()
+        )
+    if cache_enabled:
+        for ffp in (text_failed_fps | ruff_failed_fps | node_failed_fps | anim_failed_fps | web_failed_fps | media_failed_fps):
+            for b in buckets.values():
+                if b is not None:
+                    b.pop(ffp, None)
+
     diff_stat = change_digest.get("git_diff_stat") or ""
     if not diff_stat and not change_digest.get("git_checked") and git_root and temp_git_index and base_tree_sha:
         try:
             diff_stat = get_git_diff_stat(git_root, temp_git_index, base_tree_sha, timeout=15)
         except Exception:
             diff_stat = ""
-
-    anim_probe = probe_animated_media_assets(
-        files_touched=files_touched,
-        rendered_artifacts=rendered_artifacts,
-        work_dir=work_dir,
-        require_fluid=is_animation_quality_task(raw_task),
-    )
-
-    all_probe_candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
-    has_web_targets = any(os.path.splitext(p)[1].lower() in WEB_PROBE_EXTS for p in all_probe_candidates)
-    has_media_targets = any(os.path.splitext(p)[1].lower() in MEDIA_PROBE_EXTS for p in all_probe_candidates)
-    active_subproc_tasks = int(bool(py_files_for_ruff)) + int(bool(js_files_for_node)) + int(has_web_targets) + int(has_media_targets)
-
-    if active_subproc_tasks >= 2:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, active_subproc_tasks)) as pool:
-            f_ruff = pool.submit(_run_ruff_check)
-            f_js = pool.submit(_run_node_js_syntax)
-            f_web = pool.submit(
-                probe_web_deliverable_headless,
-                work_dir=work_dir,
-                files_touched=files_touched,
-                rendered_artifacts=rendered_artifacts,
-            )
-            f_media = pool.submit(
-                probe_video_audio_ffmpeg,
-                work_dir=work_dir,
-                files_touched=files_touched,
-                rendered_artifacts=rendered_artifacts,
-            )
-            ruff_issues = f_ruff.result()
-            js_syntax_errors = f_js.result()
-            web_probe = f_web.result()
-            media_probe = f_media.result()
-    else:
-        ruff_issues = _run_ruff_check()
-        js_syntax_errors = _run_node_js_syntax()
-        web_probe = probe_web_deliverable_headless(
-            work_dir=work_dir,
-            files_touched=files_touched,
-            rendered_artifacts=rendered_artifacts,
-        )
-        media_probe = probe_video_audio_ffmpeg(
-            work_dir=work_dir,
-            files_touched=files_touched,
-            rendered_artifacts=rendered_artifacts,
-        )
 
     return {
         "files_checked_count": len(checked_files),
@@ -5283,6 +5559,12 @@ def run_local_preflight_probes(
             "summary": change_digest.get("summary", ""),
             "inline_diff": change_digest.get("inline_diff", ""),
             "diff_file_path": change_digest.get("diff_file_path", ""),
+        },
+        "probe_cache_stats": {
+            "enabled": cache_enabled,
+            "hits": sum(v["hits"] for v in by_probe.values()),
+            "misses": sum(v["misses"] for v in by_probe.values()),
+            "by_probe": by_probe,
         },
     }
 
@@ -5784,8 +6066,28 @@ def get_git_root(work_dir):
         return work_dir
 
 
+def detect_git_repo_root(work_dir):
+    """Detect Git work-tree and toplevel root in ONE subprocess spawn."""
+    try:
+        p = run_subprocess_bounded(
+            ["git", "rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+            cwd=work_dir,
+            timeout=15,
+            text=True,
+        )
+        lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+        if p.returncode == 0 and len(lines) >= 2 and lines[0].lower() == "true":
+            return True, lines[1]
+    except Exception:
+        pass
+    return False, None
+
+
 def _resolve_git_index_path(repo_root, timeout=15):
     """Resolve real Git index path safely across normal repos, worktrees, and submodules."""
+    direct_git = os.path.join(repo_root, ".git")
+    if os.path.isdir(direct_git) and os.path.isfile(os.path.join(direct_git, "index")):
+        return os.path.join(direct_git, "index")
     env = os.environ.copy()
     env.pop("GIT_INDEX_FILE", None)
     try:
@@ -5804,7 +6106,7 @@ def _resolve_git_index_path(repo_root, timeout=15):
     return os.path.join(repo_root, ".git", "index")
 
 
-def snapshot_git_tree(repo_root, temp_index_path, timeout=60):
+def snapshot_git_tree(repo_root, temp_index_path, timeout=60, include_files=True):
     """Capture full working-tree snapshot (tracked + untracked) without touching real Git index or git log."""
     env = os.environ.copy()
     env["GIT_INDEX_FILE"] = temp_index_path
@@ -5834,6 +6136,8 @@ def snapshot_git_tree(repo_root, temp_index_path, timeout=60):
         if p_tree.returncode != 0:
             return None, set()
         tree_sha = p_tree.stdout.strip()
+        if not include_files:
+            return tree_sha, set()
         p_ls = run_subprocess_bounded(
             ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", tree_sha],
             cwd=repo_root,
@@ -5913,7 +6217,7 @@ def get_git_diff_stat(repo_root, temp_index_path, base_tree_sha, timeout=30):
     """Return compact git diff --stat between base_tree_sha and current working tree."""
     if not base_tree_sha:
         return ""
-    cur_tree, _ = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout)
+    cur_tree, _ = snapshot_git_tree(repo_root, temp_index_path, timeout=timeout, include_files=False)
     if not cur_tree or cur_tree == base_tree_sha:
         return ""
     try:
@@ -6390,32 +6694,50 @@ def resolve_agent_timeouts(
     stall_override=None,
     hard_override=None,
     poll_override=None,
+    initial_think_override=None,
+    is_focused=False,
 ):
     """Return stage- and studio-calibrated anti-hang stall and hard timeout ceilings in seconds."""
     p = str(phase_name or "").lower()
     studios = {str(s).lower() for s in (active_studios or [])}
     heavy_media = bool(studios & {"video_motion", "3d_webgl"})
+    focused = bool(is_focused) or ("focused" in p)
 
     if "judge" in p:
-        stall_s, hard_s = 240.0, 480.0
+        stall_s = 330.0 if heavy_media else 270.0
+        init_s = 420.0 if heavy_media else 360.0
+        hard_s = 900.0 if heavy_media else 720.0
     elif "stage_1" in p or "director" in p or "grounding" in p:
-        stall_s, hard_s = 300.0, 600.0
+        stall_s, init_s, hard_s = 300.0, 420.0, 780.0
     elif "semi" in p:
-        stall_s, hard_s = 360.0, 900.0
-    elif "synth" in p or "visual_ab" in p:
+        stall_s, init_s, hard_s = 360.0, 480.0, 1080.0
+    elif "synth" in p or "visual_ab" in p or (focused and "compete" in p):
         stall_s = 660.0 if heavy_media else 480.0
+        init_s = 780.0 if heavy_media else 600.0
         hard_s = 2700.0 if heavy_media else 1800.0
     elif "compete" in p or "improve" in p:
         stall_s = 600.0 if heavy_media else 420.0
+        init_s = 720.0 if heavy_media else 540.0
         hard_s = 2400.0 if heavy_media else 1500.0
     else:
-        stall_s, hard_s = 360.0, 1200.0
+        stall_s, init_s, hard_s = 360.0, 480.0, 1200.0
 
+    stall_was_overridden = False
     if stall_override is not None:
         try:
             v = float(stall_override)
             if v > 0:
                 stall_s = v
+                stall_was_overridden = True
+        except (TypeError, ValueError):
+            pass
+    if stall_was_overridden:
+        init_s = stall_s
+    if initial_think_override is not None:
+        try:
+            v = float(initial_think_override)
+            if v > 0:
+                init_s = v
         except (TypeError, ValueError):
             pass
     if hard_override is not None:
@@ -6427,6 +6749,7 @@ def resolve_agent_timeouts(
             pass
     if hard_s < stall_s:
         hard_s = stall_s
+    init_s = min(max(stall_s, init_s), hard_s)
 
     poll_s = 10.0
     if poll_override is not None:
@@ -6440,9 +6763,15 @@ def resolve_agent_timeouts(
 
     return {
         "stall_timeout_s": round(stall_s, 3),
+        "initial_think_timeout_s": round(init_s, 3),
         "hard_timeout_s": round(hard_s, 3),
         "poll_interval_s": round(poll_s, 3),
     }
+
+
+_ARENA_TAG_SCAN_RE = re.compile(r"\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\]]+)\]")
+_TRANSCRIPT_HEAD_TAG_CACHE = {}
+_TRANSCRIPT_HEAD_TAG_LOCK = threading.Lock()
 
 
 def find_agent_transcript_file(
@@ -6471,19 +6800,36 @@ def find_agent_transcript_file(
 
     if not run_id or not (agent_key or fallback_agent_key):
         return None
-    tag_needle = f"[ARENA_TAG run={run_id} agent={agent_key}]" if agent_key else ""
-    fb_needle = (
-        f"[ARENA_TAG run={run_id} agent={fallback_agent_key}]"
-        if fallback_agent_key and fallback_agent_key != agent_key
-        else ""
-    )
+    want_tag = (str(run_id), str(agent_key)) if agent_key else None
+    want_fb = (str(run_id), str(fallback_agent_key)) if (fallback_agent_key and fallback_agent_key != agent_key) else None
     mtime_floor = float(min_mtime) if min_mtime is not None else None
+    dirs = _scan_brain_transcript_dirs(brain_dir, mtime_floor=mtime_floor)
+    if dirs is None:
+        return None
+
+    min_head = max(65536, int(head_bytes or 65536))
+    fallback_hit = None
+    for _, mtime_ns, fsize, tr_path in dirs[:max_dirs]:
+        try:
+            real_tr = os.path.realpath(tr_path)
+            if os.path.commonpath([real_base, real_tr]) != real_base:
+                continue
+            tags = _read_transcript_head_tags(real_tr, mtime_ns, fsize, min_head=min_head)
+            if want_tag and want_tag in tags:
+                return real_tr
+            if want_fb and fallback_hit is None and want_fb in tags:
+                fallback_hit = real_tr
+        except (OSError, ValueError):
+            continue
+    return fallback_hit
+
+
+def _scan_brain_transcript_dirs(brain_dir, mtime_floor=None):
     try:
         dirs = []
         with os.scandir(brain_dir) as it:
             for entry in it:
-                name = entry.name
-                if not _CONV_ID_SAFE_RE.match(name):
+                if not _CONV_ID_SAFE_RE.match(entry.name):
                     continue
                 try:
                     if not entry.is_dir(follow_symlinks=False):
@@ -6495,47 +6841,122 @@ def find_agent_transcript_file(
                     tr_st = os.stat(tr_path)
                 except OSError:
                     continue
-                tr_mtime = tr_st.st_mtime
-                if mtime_floor is not None and tr_mtime < mtime_floor:
+                if mtime_floor is not None and tr_st.st_mtime < mtime_floor:
                     continue
-                dirs.append((tr_mtime, tr_path))
+                dirs.append((tr_st.st_mtime, tr_st.st_mtime_ns, tr_st.st_size, tr_path))
         dirs.sort(reverse=True)
+        return dirs
     except OSError:
         return None
 
+
+def _read_transcript_head_tags(real_tr, mtime_ns, fsize, min_head=65536):
+    max_first = max(min_head, 262144)
+    ck = (os.path.normcase(real_tr), mtime_ns, fsize, min_head)
+    with _TRANSCRIPT_HEAD_TAG_LOCK:
+        tags = _TRANSCRIPT_HEAD_TAG_CACHE.get(ck)
+    if tags is not None:
+        return tags
+    with open(real_tr, "rb") as f:
+        fl = f.readline(max_first)
+        raw_head = fl + f.read(min_head - len(fl)) if len(fl) < min_head else fl
+    tags = frozenset(_ARENA_TAG_SCAN_RE.findall(raw_head.decode("utf-8", errors="ignore")))
+    with _TRANSCRIPT_HEAD_TAG_LOCK:
+        if len(_TRANSCRIPT_HEAD_TAG_CACHE) >= 1024:
+            _TRANSCRIPT_HEAD_TAG_CACHE.clear()
+        _TRANSCRIPT_HEAD_TAG_CACHE[ck] = tags
+    return tags
+
+
+def scan_agent_transcripts_batch(run_id, requests, brain_dir=None, max_dirs=160, head_bytes=65536):
+    """Locate transcripts for many concurrent waiters in at most ONE os.scandir(brain_dir) pass."""
+    if brain_dir is None:
+        brain_dir = os.environ.get("FOXSWARM_BRAIN_DIR") or BRAIN_DIR_PATH
+    if not brain_dir or not os.path.isdir(brain_dir) or not requests:
+        return {}
+    real_base = os.path.realpath(brain_dir)
+    resolved, pending = {}, []
+    for req in requests:
+        if not isinstance(req, dict) or req.get("id") is None:
+            continue
+        wid, cid = req["id"], str(req.get("conv_id") or "").strip()
+        if cid and _CONV_ID_SAFE_RE.match(cid) and ".." not in cid:
+            cand = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+            try:
+                real_c = os.path.realpath(cand)
+                if os.path.commonpath([real_base, real_c]) == real_base and os.path.isfile(real_c):
+                    resolved[wid] = real_c
+                    continue
+            except (OSError, ValueError):
+                pass
+        ak, fk = req.get("agent_key"), req.get("fallback_agent_key")
+        if run_id and (ak or fk):
+            pending.append({
+                "id": wid,
+                "want_p": (str(run_id), str(ak)) if ak else None,
+                "want_fb": (str(run_id), str(fk)) if (fk and fk != ak) else None,
+                "min_mtime": float(req["min_mtime"]) if req.get("min_mtime") is not None else None,
+            })
+    if not pending:
+        return resolved
+    by_p, by_fb = {}, {}
+    floors = [x["min_mtime"] for x in pending]
+    global_floor = None if any(m is None for m in floors) else min(floors)
+    for it in pending:
+        if it["want_p"]:
+            by_p.setdefault(it["want_p"], []).append(it)
+        if it["want_fb"]:
+            by_fb.setdefault(it["want_fb"], []).append(it)
+    dirs = _scan_brain_transcript_dirs(brain_dir, mtime_floor=global_floor)
+    if not dirs:
+        return resolved
     min_head = max(65536, int(head_bytes or 65536))
-    max_first_line = max(min_head, 262144)
-    fallback_hit = None
-    for _, tr_path in dirs[:max_dirs]:
+    scan_limit = max(int(max_dirs or 160), len(pending) + 64)
+    rem_p = {it["id"] for it in pending if it["want_p"]}
+    fb_hits = {}
+    for tr_mtime, mtime_ns, fsize, tr_path in dirs[:scan_limit]:
         try:
             real_tr = os.path.realpath(tr_path)
             if os.path.commonpath([real_base, real_tr]) != real_base:
                 continue
-            with open(real_tr, "rb") as f:
-                first_line = f.readline(max_first_line)
-                if len(first_line) < min_head:
-                    raw_head = first_line + f.read(min_head - len(first_line))
-                else:
-                    raw_head = first_line
-            head = raw_head.decode("utf-8", errors="ignore")
-            if tag_needle and tag_needle in head:
-                return real_tr
-            if fb_needle and fallback_hit is None and fb_needle in head:
-                fallback_hit = real_tr
+            tags = _read_transcript_head_tags(real_tr, mtime_ns, fsize, min_head=min_head)
+            for tag in tags:
+                for it in by_p.get(tag, ()):
+                    wid = it["id"]
+                    if wid not in resolved and (it["min_mtime"] is None or tr_mtime >= it["min_mtime"]):
+                        resolved[wid] = real_tr
+                        rem_p.discard(wid)
+                for it in by_fb.get(tag, ()):
+                    wid = it["id"]
+                    if wid not in resolved and wid not in fb_hits and (it["min_mtime"] is None or tr_mtime >= it["min_mtime"]):
+                        fb_hits[wid] = real_tr
+            if not rem_p and all((it["id"] in resolved or it["id"] in fb_hits) for it in pending):
+                break
         except (OSError, ValueError):
             continue
-    return fallback_hit
+    for wid, path in fb_hits.items():
+        resolved.setdefault(wid, path)
+    return resolved
 
 
 def read_transcript_progress_signature(transcript_path):
-    """Return lightweight (mtime_ns, size) signature for an agent transcript (None if unavailable)."""
+    """Return lightweight (mtime_ns, size) signature across transcript.jsonl and sibling transcript_full.jsonl."""
     if not transcript_path:
         return None
     try:
         st = os.stat(transcript_path)
-        return (int(st.st_mtime_ns), int(st.st_size))
+        m_ns, sz = int(st.st_mtime_ns), int(st.st_size)
     except OSError:
         return None
+    full_p = os.path.join(os.path.dirname(transcript_path), "transcript_full.jsonl")
+    if full_p != transcript_path:
+        try:
+            fst = os.stat(full_p)
+            m_ns = max(m_ns, int(fst.st_mtime_ns))
+            sz += int(fst.st_size)
+        except OSError:
+            pass
+    return (m_ns, sz)
 
 
 def _kill_process_tree_silent(proc):

@@ -40,8 +40,8 @@ Maintainers aim to meet the following target response milestones:
 FoxSwarm is designed around a minimal local attack surface:
 
 - **Local stdio MCP transport**: `mcp/foxswarm_app_server.mjs` communicates exclusively over local `stdio` and serves a self-contained offline HTML resource (`ui://foxswarm/app.html`) with zero external network fetches.
-- **Loopback-only standalone HTTP server**: When launched with `--standalone`, `sidecars/foxswarm/main.mjs` binds strictly to `127.0.0.1` and serves static assets from memory alongside read-only run inspection routes (`/api/health`, `/api/runs`, `/api/run`, `/api/chat`, `/api/artifact`) and local UI preference toggles (`/api/prefs`).
-- **Scoped artifact access**: Artifact endpoints (`readSafeArtifact` in `shared/backend_core.mjs`) constrain reads to validated run artifacts rather than arbitrary filesystem paths.
+- **Loopback-only standalone HTTP server**: When launched with `--standalone`, `sidecars/foxswarm/main.mjs` binds strictly to `127.0.0.1` with Host/Origin port validation and serves static assets from memory alongside read-only run inspection and streaming routes (`/api/health`, `/api/runs`, `/api/run`, `/api/stream` SSE, `/api/chat`, `/api/artifact` with HTTP `206` Range), local UI preference toggles (`/api/prefs`), and CSRF-protected Jury notes endpoints (`POST`/`DELETE /api/jury-note`).
+- **Scoped artifact access**: Artifact endpoints (`readSafeArtifact` and `resolveSafeArtifactFile` in `shared/backend_core.mjs`) constrain reads to validated run artifacts rather than arbitrary filesystem paths, reject NTFS alternate data streams (ADS) and traversal/symlink escapes, and enforce strict `Content-Security-Policy` sandboxing on SVG previews.
 - **Read-only Sidecar posture**: `sidecars/foxswarm/sidecar.json` configures `allows_user_interactions: false` so the monitor remains observational.
 
 ## Scope

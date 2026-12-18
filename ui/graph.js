@@ -144,7 +144,9 @@
       r.startsWith('v2') ||
       r.startsWith('v3') ||
       r.includes('piste') ||
-      r.includes('track')
+      r.includes('track') ||
+      st.includes('specialist') ||
+      r.includes('specialist')
     ) {
       return 'tracks';
     }
@@ -859,7 +861,7 @@
     }
     const lbl = shortName(ag.role);
     const scoreMatch = String(ag.detail_fr || ag.summary_fr || '').match(/\b(\d{2,3})\/100\b/);
-    if (scoreMatch) {
+    if (scoreMatch && laneOfAgent(ag) === 'jury') {
       const jl = String(ag.role || '').toLowerCase();
       const jTag = jl.includes('diable') || jl.includes('avocat') || jl.includes('devil') || jl.includes('advocate')
         ? 'Advocate'
@@ -993,9 +995,11 @@
       const lane = laneOfAgent(ag);
       if (lane === 'prep') {
         const n = scopedBuckets.tracks.length;
-        if (n > 0) return `Tracks (${n} parallel)`;
+        if (n === 1) return `${shortName(scopedBuckets.tracks[0].role)} (1 track)`;
+        if (n > 1) return `Tracks (${n} parallel)`;
         if (scopedBuckets.groups.length > 0) return `Groups (${scopedBuckets.groups.length})`;
         if (scopedBuckets.champion.length > 0) return 'Champion';
+        if (scopedBuckets.jury.length > 0) return `Jury (${scopedBuckets.jury.length} judge${scopedBuckets.jury.length > 1 ? 's' : ''})`;
         return 'FoxSwarm Squad';
       }
       if (lane === 'tracks') {
@@ -1003,11 +1007,11 @@
           return `Groups (${scopedBuckets.groups.length} synth${scopedBuckets.groups.length > 1 ? 's' : ''})`;
         }
         const champs = scopedBuckets.champion.map((c) => shortName(c.role)).slice(0, 2);
-        return champs.length
-          ? champs.join(', ')
-          : snap?.is_live_chat || ag?.source_run_id === '__live_followup__'
-            ? 'Orchestrator'
-            : 'Synthesizer';
+        if (champs.length) return champs.join(', ');
+        if (scopedBuckets.jury.length > 0) {
+          return `Jury (${scopedBuckets.jury.length} judge${scopedBuckets.jury.length > 1 ? 's' : ''})`;
+        }
+        return snap?.is_live_chat || ag?.source_run_id === '__live_followup__' ? 'Orchestrator' : 'Synthesizer';
       }
       if (lane === 'groups') {
         const champs = scopedBuckets.champion.map((c) => shortName(c.role)).slice(0, 2);
@@ -1020,6 +1024,9 @@
       const rounds = currentRunRoundsCount(snap);
       if (rounds >= 2 && scopedBuckets.champion.length > 0) {
         return `Champion (revision loop · ${rounds} rounds)`;
+      }
+      if (rounds >= 2 && scopedBuckets.tracks.length > 0) {
+        return `${scopedBuckets.tracks.length === 1 ? 'Specialist' : 'Tracks'} (revision loop · ${rounds} rounds)`;
       }
       return 'Final verdict';
     }
@@ -1293,9 +1300,13 @@
       if (btnNetwork) btnNetwork.setAttribute('aria-pressed', String(gState.viewMode === 'network'));
       syncHideInactiveButton(isLive);
 
-      btnPlay.innerHTML = gState.playing
-        ? '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect class="fill" x="4" y="3.5" width="2.8" height="9" rx="0.8"/><rect class="fill" x="9.2" y="3.5" width="2.8" height="9" rx="0.8"/></svg>'
-        : '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="fill" d="M5 3.6v8.8a.45.45 0 0 0 .7.37l6.6-4.4a.45.45 0 0 0 0-.74L5.7 3.23a.45.45 0 0 0-.7.37z"/></svg>';
+      const playKey = gState.playing ? '1' : '0';
+      if (btnPlay.dataset.playState !== playKey) {
+        btnPlay.dataset.playState = playKey;
+        btnPlay.innerHTML = gState.playing
+          ? '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect class="fill" x="4" y="3.5" width="2.8" height="9" rx="0.8"/><rect class="fill" x="9.2" y="3.5" width="2.8" height="9" rx="0.8"/></svg>'
+          : '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path class="fill" d="M5 3.6v8.8a.45.45 0 0 0 .7.37l6.6-4.4a.45.45 0 0 0 0-.74L5.7 3.23a.45.45 0 0 0-.7.37z"/></svg>';
+      }
 
       if (meta) {
         if (total === 0) {
@@ -1375,7 +1386,7 @@
       card.classList.remove('hidden');
       card.classList.toggle('is-needs-you', isNeeds);
       const needsBadgeHtml = isNeeds
-        ? '<span class="row-needs-badge"><span class="row-needs-dot" aria-hidden="true"></span>Needs you</span>'
+        ? '<span class="row-needs-badge">Needs you</span>'
         : '';
       card.innerHTML = `
         <div class="msg-head">
@@ -1533,10 +1544,24 @@
       const isCancelledRun = snap?.status === 'cancelled';
       const soloOnlyDrawn = drawnSteps.length === 1 && isSoloAgent(drawnSteps[0]);
       const suppressGhosts = Boolean(scopeInfo?.isSoloTurn || soloOnlyDrawn);
-      const showGhostSlots = !hideInactiveActive && !suppressGhosts && (Boolean(snap.is_live_chat) || drawnSteps.length <= 3);
-      const activeLanes = LANES.filter((l) =>
-        l.id === 'groups' ? buckets.groups.length > 0 : showGhostSlots || buckets[l.id].length > 0
-      );
+      const isDoneOrCancelled = snap?.status === 'done' || isCancelledRun;
+      const showGhostSlots =
+        !hideInactiveActive &&
+        !suppressGhosts &&
+        !isDoneOrCancelled &&
+        (Boolean(snap.is_live_chat) || drawnSteps.length <= 3);
+      const hasDownstream = {
+        prep: buckets.tracks.length + buckets.groups.length + buckets.champion.length + buckets.jury.length > 0,
+        tracks: buckets.groups.length + buckets.champion.length + buckets.jury.length > 0,
+        groups: buckets.champion.length + buckets.jury.length > 0,
+        champion: buckets.jury.length > 0,
+        jury: false,
+      };
+      const activeLanes = LANES.filter((l) => {
+        if (l.id === 'groups') return buckets.groups.length > 0;
+        if (buckets[l.id].length > 0) return true;
+        return showGhostSlots && !hasDownstream[l.id];
+      });
       const colCount = activeLanes.length;
       const trackLayout = computeStepsTrackLayout(buckets.tracks.length, W, colCount);
       const isGridTracks = trackLayout.mode === 'grid';
@@ -1581,9 +1606,10 @@
       const laneWeights = activeLanes.map((l) => (l.id === 'tracks' ? tracksLaneWeight : 1));
       const totalWeight = laneWeights.reduce((s, w) => s + w, 0);
       const availLaneSpan = W - padX * 2 - gapX * Math.max(0, colCount - 1);
+      const maxSingleLaneW = colCount <= 2 ? 220 : colCount === 3 ? 248 : colCount === 4 ? 268 : Infinity;
       const laneWidths = activeLanes.map((l, idx) => {
         const raw = (availLaneSpan * laneWeights[idx]) / Math.max(1, totalWeight);
-        return colCount <= 2 && trackLayout.mode === 'single' ? Math.min(raw, 220) : raw;
+        return trackLayout.mode === 'single' ? Math.min(raw, maxSingleLaneW) : raw;
       });
       const totalColsW = laneWidths.reduce((s, w) => s + w, 0) + Math.max(0, colCount - 1) * gapX;
       const startX = (W - totalColsW) / 2;
@@ -1611,13 +1637,15 @@
       const gridRowPitch = trackLayout.cellH + 6;
       const roundsCount = currentRunRoundsCount(snap);
       const lastChampAg = buckets.champion.length > 0 ? buckets.champion[buckets.champion.length - 1] : null;
+      const lastRevTargetAg = lastChampAg || (buckets.tracks.length > 0 ? buckets.tracks[buckets.tracks.length - 1] : null);
+      const revLaneId = lastChampAg ? 'champion' : 'tracks';
       const lastJuryAg = buckets.jury.length > 0 ? buckets.jury[buckets.jury.length - 1] : null;
       const hasLoop =
         roundsCount >= 2 &&
-        Boolean(lastJuryAg && lastChampAg) &&
+        Boolean(lastJuryAg && lastRevTargetAg) &&
         visibleIds.has(lastJuryAg.id) &&
-        visibleIds.has(lastChampAg.id) &&
-        canConnectCrossRun(lastJuryAg, lastChampAg, suppressGhosts);
+        visibleIds.has(lastRevTargetAg.id) &&
+        canConnectCrossRun(lastJuryAg, lastRevTargetAg, suppressGhosts);
       const laneColHeight = (l) => {
         const arr = displayBuckets[l.id] || [];
         if (arr.length === 0) return nodeH;
@@ -1636,7 +1664,7 @@
       const labelDrop = bottomK > 0.05 ? 16 : 4;
       const baseBottom = contentTop + colBodyH + labelDrop;
       const cjColH = Math.max(
-        displayBuckets.champion ? laneColHeight({ id: 'champion' }) : nodeH,
+        displayBuckets[revLaneId] ? laneColHeight({ id: revLaneId }) : nodeH,
         displayBuckets.jury ? laneColHeight({ id: 'jury' }) : nodeH
       );
       const cjStartY = isLargeSteps ? contentTop : contentTop + Math.max(0, (colBodyH - cjColH) / 2);
@@ -1661,15 +1689,15 @@
         }
 
         const baseTitle =
-          colCount >= 5 && thisLaneW < 62
+          thisLaneW < 60
             ? lane.mini
-            : colCount >= 5 && thisLaneW < 84
+            : thisLaneW < 84
               ? lane.tight
               : thisLaneW >= 124
                 ? lane.label
                 : lane.short;
-        const titleTxt = colCount >= 5 && thisLaneW < 52 ? `${baseTitle} ${realCount}` : `${baseTitle} · ${realCount}`;
-        const titleCls = colCount >= 5 && W < 440 ? 'g-col-title is-compact' : 'g-col-title';
+        const titleTxt = thisLaneW < 56 ? `${baseTitle} ${realCount}` : `${baseTitle} · ${realCount}`;
+        const titleCls = thisLaneW < 68 ? 'g-col-title is-compact' : 'g-col-title';
         colsSvg += `<text class="${titleCls}" data-g-col-title="${esc(lane.id)}" x="${cx.toFixed(1)}" y="${TITLE_Y}" text-anchor="middle">${esc(titleTxt)}</text>`;
 
         if (lane.id === 'tracks' && isGridTracks) {
@@ -1831,8 +1859,8 @@
           pos.get(lastJuryAg.id) ||
           (displayBuckets.jury || []).map((x) => pos.get(x.id)).filter(Boolean).pop();
         const cLast =
-          pos.get(lastChampAg.id) ||
-          (displayBuckets.champion || []).map((x) => pos.get(x.id)).filter(Boolean).pop();
+          pos.get(lastRevTargetAg.id) ||
+          (displayBuckets[revLaneId] || []).map((x) => pos.get(x.id)).filter(Boolean).pop();
         if (jLast && cLast) {
           const startY = jLast.bottomY + 4;
           const endY = cLast.bottomY + 4;
@@ -2089,7 +2117,7 @@
       } else if (spokes.length === 0) {
         hubNode = { ag: hub, cx: W / 2, cy: rNode + 12, isHub: true };
         placed.push(hubNode);
-        if (!hideInactiveActive && !suppressGhosts) {
+        if (!hideInactiveActive && !suppressGhosts && snap?.status !== 'done' && !isCancelledRun) {
           const span = Math.min(92, Math.max(58, (W - 76) / 2));
           spokeNodes.push(
             { ag: { id: '__net_ghost_0', is_ghost: true, role: 'Pending' }, cx: W / 2 - span, cy: hubNode.cy + 78 },
@@ -2263,21 +2291,23 @@
       const roundsCount = currentRunRoundsCount(snap);
       const lastJuryAgNet = buckets.jury.length > 0 ? buckets.jury[buckets.jury.length - 1] : null;
       const lastChampAgNet = buckets.champion.length > 0 ? buckets.champion[buckets.champion.length - 1] : null;
+      const lastRevTargetNet = lastChampAgNet || (buckets.tracks.length > 0 ? buckets.tracks[buckets.tracks.length - 1] : null);
+      const revLaneNet = lastChampAgNet ? 'champion' : 'tracks';
       if (
         roundsCount >= 2 &&
         lastJuryAgNet &&
-        lastChampAgNet &&
+        lastRevTargetNet &&
         visibleIds.has(lastJuryAgNet.id) &&
-        visibleIds.has(lastChampAgNet.id) &&
-        canConnectCrossRun(lastJuryAgNet, lastChampAgNet, suppressGhosts)
+        visibleIds.has(lastRevTargetNet.id) &&
+        canConnectCrossRun(lastJuryAgNet, lastRevTargetNet, suppressGhosts)
       ) {
         const jLastId = lastJuryAgNet.id;
-        const cLastId = lastChampAgNet.id;
+        const cLastId = lastRevTargetNet.id;
         const jNode = spokeNodes.find((n) =>
           n.ag.is_cluster ? n.ag.lane === 'jury' : n.ag.id === jLastId
         );
         const cNode = spokeNodes.find((n) =>
-          n.ag.is_cluster ? n.ag.lane === 'champion' : n.ag.id === cLastId
+          n.ag.is_cluster ? n.ag.lane === revLaneNet : n.ag.id === cLastId
         );
         if (jNode && cNode && jNode !== cNode) {
           const dx = cNode.cx - jNode.cx;
@@ -2451,6 +2481,7 @@
         svg.setAttribute('height', '96');
         svg.style.width = `${W}px`;
         svg.style.height = '96px';
+        delete svg.dataset.lastMarkup;
         svg.innerHTML = `<text x="${(W / 2).toFixed(1)}" y="52" text-anchor="middle" fill="var(--ar-muted)" font-size="13">No agents recorded.</text>`;
         renderMessageCard(null, 0, 0, { prep: [], tracks: [], groups: [], champion: [], jury: [] }, snap, scopeInfo);
         return;
@@ -2458,6 +2489,7 @@
 
       if (applyHideInactive && activeSteps.length === 0) {
         svg.classList.add('hidden');
+        delete svg.dataset.lastMarkup;
         svg.innerHTML = '';
         if (legendEl) legendEl.classList.add('hidden');
         syncStackedLegendHint(legendEl, false);
@@ -2513,12 +2545,16 @@
           ? renderNetworkSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo)
           : renderStepsSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo);
 
-      svg.setAttribute('viewBox', `0 0 ${W} ${result.H}`);
-      svg.setAttribute('width', String(W));
-      svg.setAttribute('height', String(result.H));
-      svg.style.width = `${W}px`;
-      svg.style.height = `${result.H}px`;
-      svg.innerHTML = result.markup;
+      const nextVb = `0 0 ${W} ${result.H}`;
+      if (svg.dataset.lastMarkup !== result.markup || svg.getAttribute('viewBox') !== nextVb) {
+        svg.dataset.lastMarkup = result.markup;
+        svg.setAttribute('viewBox', nextVb);
+        svg.setAttribute('width', String(W));
+        svg.setAttribute('height', String(result.H));
+        svg.style.width = `${W}px`;
+        svg.style.height = `${result.H}px`;
+        svg.innerHTML = result.markup;
+      }
       const stackedByScale = Boolean(W >= 1080 || scopeInfo?.scopeMode === 'history' || drawnSteps.length > 60);
       syncStackedLegendHint(legendEl, Boolean(result.isStacked), stackedByScale);
 

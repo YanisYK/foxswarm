@@ -5058,7 +5058,7 @@ describe('FoxSwarm P0 - security, mascot allowlist, MCP payload/cap, SEP-1865 br
       hasSidecar: false,
     });
     ok(httpsBundle.mode !== 'http' && httpsBundle.appCount >= 1, `HTTPS MCP App bundle must use MCP transport, got: ${JSON.stringify(httpsBundle)}`);
-    eq(httpsBundle.app?.info?.version, '1.1.0', 'SEP-1865 App client version must be aligned to 1.1.0');
+    eq(httpsBundle.app?.info?.version, '1.2.0', 'SEP-1865 App client version must be aligned to 1.2.0');
 
     // HTTP non-sidecar iframe (even without ARENA_MASCOTS) -> MUST use MCP App transport
     const httpIframe = await probeBridgeEnv({
@@ -7506,6 +7506,597 @@ describe('FoxSwarm v38: Focused 1-Specialist + 2-Judge Jury mode & SKILL.md pari
         eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false);
         eq(/[\u2013\u2014]/.test(txt), false); eq(personalPathRe.test(txt), false);
         ok(/focused/i.test(txt) && /final render/i.test(txt) && /jury/i.test(txt));
+      }
+    }
+  });
+});
+
+// FoxSwarm v39: Focused Mode visual/UI compat, cancel->relaunch reset, light/dark token parity & dead-code hygiene
+describe('FoxSwarm v39: Focused Mode visual/UI compat, cancel->relaunch reset, light/dark token parity & dead-code hygiene', () => {
+  const eq = assert.strictEqual, neq = assert.notStrictEqual, deq = assert.deepStrictEqual, ok = assert.ok;
+  const baseMs = Date.now() - 150000;
+  const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+  const ev = (s, type, data) => ({ ts: iso(s), type, data });
+  const MINI_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+  const writeRun = (id, evs) => {
+    const dir = join(fakeRunsDir, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+  const scanBalanced = (src, openIdx, openCh = '{', closeCh = '}') => {
+    let depth = 0, i = openIdx, quote = null, lineC = false, blockC = false, inRe = false, inCls = false, prev = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (lineC) { if (ch === '\n') lineC = false; i++; continue; }
+      if (blockC) { if (ch === '*' && nx === '/') { blockC = false; i += 2; continue; } i++; continue; }
+      if (inRe) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '[') inCls = true; else if (ch === ']') inCls = false; else if (ch === '/' && !inCls) { inRe = false; prev = '/'; }
+        i++; continue;
+      }
+      if (quote) { if (ch === '\\') { i += 2; continue; } if (ch === quote) { quote = null; prev = ch; } i++; continue; }
+      if (ch === '/' && nx === '/') { lineC = true; i += 2; continue; }
+      if (ch === '/' && nx === '*') { blockC = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prev)) { inRe = true; inCls = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i++; continue; }
+      if (ch === openCh) depth++; else if (ch === closeCh) { depth--; if (depth === 0) return i + 1; }
+      if (!/\s/.test(ch)) prev = ch;
+      i++;
+    }
+    return -1;
+  };
+  const loadIslandFn = (appJs) => {
+    const pickFn = (name) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(appJs);
+      if (!m) return null;
+      const pEnd = scanBalanced(appJs, m.index + m[0].length - 1, '(', ')');
+      if (pEnd === -1) return null;
+      const ob = appJs.indexOf('{', pEnd);
+      if (ob === -1) return null;
+      const end = scanBalanced(appJs, ob, '{', '}');
+      return end > ob ? appJs.slice(m.index, end) : null;
+    };
+    const seen = new Map(), q = ['buildFocusIslandPayload', 'resolveFocusTitleText'];
+    while (q.length) {
+      const n = q.shift();
+      if (seen.has(n)) continue;
+      const code = pickFn(n);
+      if (!code) continue;
+      seen.set(n, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const c = m[1];
+        if (!seen.has(c) && c !== n && !/^(?:render|mount|bind|init|poll|fetch|open|setTab|schedule|apply|sync)/i.test(c)) q.push(c);
+      }
+    }
+    const sb = {
+      state: { seenFinalRenderRev: '', tab: 'overview', activeTab: 'overview' },
+      VALID_MASCOT_KEYS: new Set(['directeur', 'studios', 'ancrage', 'codeur', 'designer', 'visuel_ab', 'fusionneur', 'juge_tech', 'juge_mondial', 'juge_design', 'avocat_diable', 'repos']),
+      window: {}, document: {}, console,
+    };
+    runInNewContext(`${[...seen.values()].join('\n')}\nthis.buildFocusIslandPayload = buildFocusIslandPayload;`, sb, { filename: 'ui/app.js#v39-island' });
+    return (snap, seenRev = '') => { sb.state.seenFinalRenderRev = seenRev; return sb.buildFocusIslandPayload(snap); };
+  };
+  const extractCssRuleBodies = (css, selectorRe) => {
+    const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const out = [];
+    for (let m; (m = selectorRe.exec(clean)); ) {
+      const ob = m.index + m[0].length - 1;
+      let d = 1, i = ob + 1;
+      while (i < clean.length && d > 0) { if (clean[i] === '{') d++; else if (clean[i] === '}') d--; i++; }
+      out.push(clean.slice(ob + 1, i - 1));
+    }
+    return out.join('\n');
+  };
+
+  it('(a) supports Focused Mode visual runs (0 stage_2_synth) across snapshot, phase_timings, Dynamic Island & Graph VM', () => {
+    const focConv = 'f3900001-1111-4222-8333-444455550001';
+    const focRunId = '20261218_144500_v39_focused_visual_run';
+    const focDir = join(fakeRunsDir, focRunId);
+    mkdirSync(focDir, { recursive: true });
+    const img1 = join(focDir, 'focused_hero_1440.png'), img2 = join(focDir, 'focused_hero_390.png');
+    writeFileSync(img1, MINI_PNG); writeFileSync(img2, MINI_PNG);
+    const liveEvs = [
+      ev(0, 'run_started', { parent_conversation_id: focConv, raw_task: 'Focused modal visual polish', goal_title: 'Focused Modal Visual Polish', goal_subtitle: 'Tighten modal contrast and states', execution_mode: 'focused', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'Focused Specialist · Modal Polish' }),
+      ev(16, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'Focused Specialist · Modal Polish', ok: true, duration_s: 14 }),
+      ev(17, 'final_render_ready', { round: 1, stage_id: 'stage_3_r1_judge', rendered_artifacts: [img1, img2], artifacts: [img1, img2], files: [img1, img2], primary: img1 }),
+      ev(18, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+      ev(18, 'agent_started', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge' }),
+    ];
+    writeRun(focRunId, liveEvs);
+    const runSnap = core.getRunSnapshot(focRunId), chatSnap = core.getRunSnapshot(`chat_${focConv}`);
+    for (const s of [runSnap, chatSnap]) {
+      eq(s.status, 'running');
+      eq(s.agents.some((a) => a.raw_stage === 'stage_2_synth'), false);
+      eq(s.agents.some((a) => String(a.raw_stage || '').startsWith('stage_2_semi')), false);
+      eq(s.agents.filter((a) => String(a.raw_stage || '').includes('judge')).length, 2);
+      eq(s.final_render?.ready, true); eq(s.final_render?.kind, 'image'); eq(s.jury_chat_open, true);
+    }
+    const callIsland = loadIslandFn(readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8'));
+    const pRender = callIsland(runSnap, '');
+    eq(pRender.isLive, true); eq(Boolean(pRender.renderReady), true); eq(pRender.compactLabel, 'Render ready');
+    const pAck = callIsland(runSnap, pRender.renderRevision || `${runSnap.run_id}:${runSnap.final_render.revision}`);
+    eq(pAck.isLive, true); eq(Boolean(pAck.renderReady), false);
+    ok(pAck.agentId === 's3_j1' || pAck.agentId === 's3_j2');
+
+    const no = () => {}, one = () => 1, hit = (n, s) => (s[0] === '[' ? n._a.has(s.slice(1, -1)) : n.classList.contains(s.slice(1)));
+    const mkEl = (id = '') => {
+      const cs = new Set(), _a = new Map(), _e = new Map();
+      return {
+        id, dataset: {}, _a, _e, children: [], innerHTML: '', disabled: false, style: { setProperty: no }, getBoundingClientRect: () => ({}), focus: no, remove: no,
+        classList: { add: (...x) => x.forEach((c) => cs.add(c)), remove: (...x) => x.forEach((c) => cs.delete(c)), contains: (c) => cs.has(c), toggle: (c, f = !cs.has(c)) => (f ? cs.add(c) : cs.delete(c), !!f) },
+        setAttribute(k, v) { _a.set(k, `${v}`); if (k === 'data-graph-scope') this.dataset.graphScope = `${v}`; if (/^(src|value|max)$/.test(k)) this[k] = `${v}`; },
+        getAttribute(k) { return (k === 'src' && this.src) || _a.get(k) || null; },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        querySelectorAll(s) { return this.children.filter((c) => hit(c, s)); }, querySelector(s) { return this.children.find((c) => hit(c, s)) || null; },
+        addEventListener(t, f) { (_e.get(t) || _e.set(t, []).get(t)).push(f); },
+        click() { for (let c = this; c; c = c.parentElement) (c._e.get('click') || []).forEach((f) => f({ type: 'click', target: this, preventDefault: no, stopPropagation: no })); },
+        closest(s) { for (let c = this; c; c = c.parentElement) if (hit(c, s)) return c; return null; },
+      };
+    };
+    const els = {}, E = (id) => (els[id] ||= mkEl(id));
+    [['panel-graph', 'panel', 'is-active'], ['gScopeControl', 'seg-control', 'graph-scope-seg', 'hidden'], ['graphEmptyNote', 'hidden'], ['graphMessageCard', 'hidden']].forEach(([k, ...c]) => E(k).classList.add(...c));
+    E('graphStage').appendChild(E('arenaGraphSvg'));
+    [['gScopeCurrent', 'current', 'true'], ['gScopeHistory', 'history', 'false']].forEach(([k, v, p]) => { const b = E(k); b.setAttribute('data-graph-scope', v); b.setAttribute('aria-pressed', p); E('gScopeControl').appendChild(b); });
+    const gWin = { ARENA_MASCOTS: { repos: 'r', directeur_sleep: 'ds' }, matchMedia: () => ({ matches: false }) };
+    runInNewContext(readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8'), {
+      window: gWin, globalThis: gWin, console, getComputedStyle: () => ({ paddingLeft: 8, paddingRight: 8 }),
+      document: { activeElement: null, getElementById: E, createElement: mkEl },
+      requestAnimationFrame: one, setTimeout: one, cancelAnimationFrame: no, clearTimeout: no, setInterval: one, clearInterval: no,
+    }, { filename: 'ui/graph.js#v39-focused' });
+    const gCtrl = gWin.ArenaGraph.create({ getMascot: (a, slp) => ({ key: `${a?.id || 'm'}${slp ? '_s' : ''}`, src: slp ? 's.webp' : 'a.webp', tile: '#111', shortRole: 'A' }), shortName: (s) => String(s || 'A'), isSleeping: (a, s) => s?.status === 'cancelled' || a?.status !== 'running', explainMessage: (a) => a?.detail_fr || 'Work' });
+    for (const sw of [270, 390, 1380]) {
+      E('graphStage').clientWidth = sw;
+      for (const viewBtn of ['gViewSteps', 'gViewNetwork']) {
+        E(viewBtn).click();
+        gCtrl.update({ ...runSnap, etag: `v39_${viewBtn}_${sw}` });
+        const html = E('arenaGraphSvg').innerHTML, w = +E('arenaGraphSvg').getAttribute('width');
+        ok(w > 0 && !/\bNaN\b|Infinity/.test(html), `Focused ${viewBtn} ${sw}px invalid SVG`);
+        const boxes = [...html.matchAll(/\bg-node-box\b[^"]*"[^>]*\bx="([-\d.]+)"[^>]*\by="([-\d.]+)"[^>]*\bwidth="([-\d.]+)"[^>]*\bheight="([-\d.]+)"/g)];
+        ok(boxes.length >= 3);
+        if (viewBtn === 'gViewSteps') {
+          eq(html.includes('data-g-col-title="champion"'), false, 'Focused Mode Steps must not render ghost Champion lane');
+        }
+        for (const b of boxes) { const x = +b[1], bw = +b[3]; ok(x >= -0.5 && x + bw <= w + 0.5); }
+      }
+    }
+    gCtrl.destroy();
+
+    writeRun(focRunId, [
+      ...liveEvs,
+      ev(27, 'agent_finished', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge', ok: true, duration_s: 9 }),
+      ev(29, 'agent_finished', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge', ok: true, duration_s: 11 }),
+      ev(30, 'round_judged', { round: 1, min_score: 96, avg_score: 97, rendered_artifacts: [img1, img2], verdicts: [{ judge: 'R1 · Technical & Proof Judge', score: 96, score_engineering: 97, score_design: 95, score_polish: 96, blocking_issues: [] }, { judge: 'R1 · World Benchmark Judge', score: 98, score_engineering: 98, score_design: 98, score_polish: 97, blocking_issues: [] }] }),
+      ev(31, 'run_finished', { best_min_score: 96 }),
+    ]);
+    const doneSnap = core.getRunSnapshot(`chat_${focConv}`);
+    deq([doneSnap.status, doneSnap.best_min_score, doneSnap.current_run_jury_done, doneSnap.hide_overview_score, doneSnap.final_render?.ready, doneSnap.jury_chat_open], ['done', 96, true, false, true, false]);
+    const phaseIds = (doneSnap.phase_timings || []).map((p) => p.id);
+    ok(phaseIds.includes('builders') && phaseIds.includes('jury'));
+    eq(phaseIds.includes('integrator'), false); eq(phaseIds.includes('groups'), false);
+    ok(doneSnap.phase_timings.every((p) => Number.isFinite(p.duration_s) && p.duration_s >= 0));
+  });
+
+  it('(b) cleanly resets final_render, jury_notes, jury_chat_open, needs_user, phase_timings & Dynamic Island on cancel -> relaunch', () => {
+    const conv = 'f3900002-1111-4222-8333-444455550001', subBlocked = 'f3900002-1111-4222-8333-444455550002';
+    const r1 = '20261218_144600_v39_cancel_visual_r1', r2 = '20261218_144700_v39_relaunch_clean_r2';
+    const r1Dir = join(fakeRunsDir, r1); mkdirSync(r1Dir, { recursive: true });
+    const r1Png = join(r1Dir, 'r1_render.png'); writeFileSync(r1Png, MINI_PNG);
+    writeTranscript(subBlocked, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(10), content: 'Review render' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(12), tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Approve layout?', options: ['Yes', 'No'] }] } }] },
+    ]);
+    const r1Base = [
+      ev(0, 'run_started', { parent_conversation_id: conv, raw_task: 'Visual sprint R1', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Visual' }),
+      ev(4, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Visual', ok: true, duration_s: 2 }),
+      ev(6, 'final_render_ready', { round: 1, stage_id: 'stage_3_r1_judge', rendered_artifacts: [r1Png], artifacts: [r1Png], files: [r1Png], primary: r1Png }),
+      ev(8, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Judge', conversation_id: subBlocked }),
+    ];
+    writeRun(r1, r1Base);
+    writeFileSync(join(r1Dir, 'jury_notes.jsonl'), `${JSON.stringify({ id: 'n_r1_1', ts: iso(14), text: 'Stale R1 feedback', status: 'queued', attachments: [] })}\n`, 'utf8');
+    const sActive = core.getRunSnapshot(`chat_${conv}`);
+    deq([sActive.status, sActive.final_render?.ready, sActive.jury_chat_open, sActive.jury_notes.length], ['running', true, true, 1]);
+    ok(sActive.needs_user_count >= 1);
+
+    writeRun(r1, [...r1Base, ev(20, 'run_finished', { status: 'cancelled' })]);
+    const sCan = core.getRunSnapshot(`chat_${conv}`);
+    deq([sCan.status, sCan.jury_chat_open, sCan.needs_user_count, sCan.live_bar.active_agents_count, sCan.agents.some((a) => a.status === 'running')], ['cancelled', false, 0, 0, false]);
+    neq(sCan.etag, sActive.etag);
+
+    writeRun(r2, [
+      ev(35, 'run_started', { parent_conversation_id: conv, raw_task: 'Clean relaunch after cancel', goal_title: 'Clean Relaunch After Cancel', execution_mode: 'focused', active_studios: ['code_strategy'], target_score: 93 }),
+      ev(37, 'agent_started', { agent_key: 's2_r2', stage_id: 'stage_2_compete_1', role: 'Focused Specialist · Clean Reset' }),
+    ]);
+    const sRel = core.getRunSnapshot(`chat_${conv}`);
+    deq([sRel.status, sRel.latest_run_id, sRel.runs_count, sRel.final_render, sRel.jury_chat_open, (sRel.jury_notes || []).length, sRel.needs_user_count, sRel.best_min_score, sRel.current_run_jury_done], ['running', r2, 2, null, false, 0, 0, null, false]);
+    deq(sRel.phase_timings, []); neq(sRel.etag, sCan.etag);
+    eq(sRel.agents.find((a) => a.id === 's2_r2')?.status, 'running');
+    eq(sRel.agents.find((a) => a.id === 's2_c1')?.is_historical, true);
+    eq(sRel.agents.find((a) => a.id === 's3_j1')?.is_historical, true);
+    const callIsland = loadIslandFn(readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8'));
+    eq(callIsland(sCan).isLive, false);
+    const pRel = callIsland(sRel);
+    deq([pRel.isLive, Boolean(pRel.renderReady), Boolean(pRel.needsUser || pRel.isNeedsYou), pRel.agentId], [true, false, false, 's2_r2']);
+  });
+
+  it('(c) enforces dark & light CSS host token parity (--ar-bg, --ar-card, --ar-fg, --ar-muted, --ok, --warn, --bad) and motion/hover guards across styles.css & bundle', () => {
+    const css = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const bunCss = (readFileSync(bundleHtmlPath, 'utf8').match(/<style>([\s\S]*?)<\/style>/i) || ['', ''])[1];
+    ok(bunCss.length > 1000, 'compiled bundle must embed styles.css');
+    const coreTokens = ['--ar-bg', '--ar-card', '--ar-fg', '--ar-muted', '--ok', '--warn', '--bad'];
+    for (const [label, sheet] of [['ui/styles.css', css], ['ui/foxswarm.html', bunCss]]) {
+      const darkRoot = extractCssRuleBodies(sheet, /(?:^|[}\s]):root(?:\s*,\s*[^{]*dark[^{]*)?\s*\{/gi);
+      const lightRoot = [
+        extractCssRuleBodies(sheet, /(?:^|[}\s,])(?:html|:root)?\s*\[data-theme\s*=\s*["']light["']\](?:\s*,\s*(?:html|:root)?\s*\[data-theme\s*=\s*["']light["']\])*\s*\{/gi),
+        extractCssRuleBodies(sheet, /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{/gi),
+      ].join('\n');
+      ok(darkRoot.length > 0 && lightRoot.length > 0, `${label} missing dark or light token root`);
+      for (const tok of coreTokens) {
+        const declRe = new RegExp(`${tok}\\s*:`), lightDarkRe = new RegExp(`${tok}\\s*:[^;]*light-dark\\s*\\(`);
+        ok(declRe.test(darkRoot), `${label} dark :root missing ${tok}`);
+        ok(declRe.test(lightRoot) || lightDarkRe.test(darkRoot), `${label} light theme missing ${tok}`);
+      }
+      eq(/transition\s*:\s*all\b/i.test(sheet), false);
+      ok(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(sheet));
+      ok(/@media\s*\(\s*hover\s*:\s*hover\s*\)/i.test(sheet));
+    }
+  });
+
+  it('(d) enforces dead-code, leftover asset, manifest version parity, banned UI & public CI/docs hygiene', () => {
+    const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
+    const plugin = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
+    const skillMd = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'), 'utf8');
+    const skillVer = (skillMd.match(/^\s*version:\s*["']?([^"'\r\n]+)["']?/m) || [])[1] || '';
+    ok(pkg.version && plugin.version && skillVer);
+    eq(pkg.version, plugin.version); eq(pkg.version, skillVer);
+    ok(String(pkg.scripts?.monitor || '').includes(`sidecars/${sidecarName}/main.mjs`));
+
+    const assetsTop = readdirSync(join(pluginRoot, 'assets'));
+    eq(assetsTop.filter((f) => /\.png$/i.test(f)).length, 0, 'assets/ must have 0 stray PNGs');
+    ok(assetsTop.includes('logo.svg'));
+    for (const dirRel of [['ui'], ['shared'], ['mcp'], ['tests'], ['skills', 'foxswarm', 'scripts'], ['sidecars', sidecarName]]) {
+      const entries = readdirSync(join(pluginRoot, ...dirRel));
+      eq(entries.filter((f) => /\.(?:bak|orig|tmp)$/i.test(f)).length, 0);
+      if (dirRel.at(-1) === 'scripts') eq(entries.includes('arena_core.py'), false);
+    }
+    for (const [label, txt] of [['ui/app.js', readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8')], ['ui/foxswarm.html', readFileSync(bundleHtmlPath, 'utf8')]]) {
+      eq(txt.includes('+ Follow-up:'), false, `${label} must have 0 + Follow-up:`);
+      eq(/copy\s+relaunch/i.test(txt), false, `${label} must have 0 Copy relaunch`);
+      eq(txt.includes('Review in Jury >'), false, `${label} must have 0 Review in Jury >`);
+    }
+    if (sidecarName === 'foxswarm') {
+      const ciRaw = readFileSync(join(pluginRoot, '.github', 'workflows', 'ci.yml')), ciTxt = ciRaw.toString('utf8');
+      eq(ciRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false);
+      eq(/[\u2013\u2014]/.test(ciTxt), false); eq(personalPathRe.test(ciTxt), false);
+      eq(/Stage\s+4/i.test(readFileSync(join(pluginRoot, 'docs', 'ARCHITECTURE.md'), 'utf8')), false);
+      ok(readFileSync(join(pluginRoot, 'README.md'), 'utf8').includes('5-lane'));
+    }
+  });
+
+  it('(e) hardens backend epochId fold safety, specialist/improver routing, data-URI charset notes & 50+ agent board cap', () => {
+    // 1. Specialist & Improver mascot/stage classification
+    eq(core.inferMascotKey('Surgical Improver', 'stage_3_r1_improve'), 'codeur');
+    eq(core.inferMascotKey('R1 · Technical Judge', 'stage_3_r1_judge'), 'juge_tech');
+
+    // 2. Data-URI with charset parameter in Jury attachment + ETag invalidation
+    const noteRunId = '20261218_144800_v39_charset_note';
+    const noteDir = writeRun(noteRunId, [
+      ev(0, 'run_started', { raw_task: 'Charset note test', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Layout' }),
+      ev(4, 'agent_finished', { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Layout', ok: true, duration_s: 2 }),
+      ev(5, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering Judge' }),
+    ]);
+    const snapBefore = core.getRunSnapshot(noteRunId);
+    const specAg = snapBefore.agents.find((a) => a.id === 's2_spec');
+    eq(specAg?.stage_id, 's2_tournoi');
+    ok((snapBefore.phase_timings || []).some((p) => p.id === 'builders'));
+    const addRes = core.addJuryNote(noteRunId, {
+      text: 'Check header padding',
+      attachments: [{ name: 'notes.txt', mime: 'text/plain', dataBase64: `data:text/plain;charset=utf-8;base64,${Buffer.from('hello foxswarm').toString('base64')}` }],
+    });
+    eq(addRes.ok, true);
+    const snapAfter = core.getRunSnapshot(noteRunId);
+    neq(snapAfter.etag, snapBefore.etag);
+
+    // 3. Large >256KB transcript returns positive monotonic epochId
+    const bigConv = 'f3900003-1111-4222-8333-444455550003';
+    const bigTrDir = join(fakeBrainDir, bigConv, '.system_generated', 'logs');
+    mkdirSync(bigTrDir, { recursive: true });
+    const bigTrPath = join(bigTrDir, 'transcript.jsonl');
+    const pad = 'x'.repeat(1024);
+    const lines = [];
+    for (let i = 1; i <= 280; i++) {
+      lines.push(JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', created_at: iso(i), content: `step ${i} ${pad}` }));
+    }
+    writeFileSync(bigTrPath, `${lines.join('\n')}\n`, 'utf8');
+    const rInc = core.readTranscriptStepsIncremental(bigTrPath);
+    eq(rInc.exists, true);
+    ok(rInc.epochId > 0, 'large transcript must carry positive epochId');
+  });
+});
+
+// FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental delta, SSE Watcher Hub & version parity
+describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental delta, SSE Watcher Hub & version parity', () => {
+  const eq = assert.strictEqual, neq = assert.notStrictEqual, deq = assert.deepStrictEqual, ok = assert.ok;
+  const baseMs = Date.now() - 120000, iso = (s) => new Date(baseMs + s * 1000).toISOString();
+  const ev = (s, type, data) => ({ ts: iso(s), type, data });
+  const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+  const writeRun = (id, evs) => {
+    const dir = join(fakeRunsDir, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+  const scanEnd = (src, openIdx, o = '{', c = '}') => {
+    let d = 0, i = openIdx, q = null, lc = false, bc = false, re = false, cls = false, prev = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (lc) { if (ch === '\n') lc = false; i++; continue; }
+      if (bc) { if (ch === '*' && nx === '/') { bc = false; i += 2; continue; } i++; continue; }
+      if (re) { if (ch === '\\') { i += 2; continue; } if (ch === '[') cls = true; else if (ch === ']') cls = false; else if (ch === '/' && !cls) { re = false; prev = '/'; } i++; continue; }
+      if (q) { if (ch === '\\') { i += 2; continue; } if (ch === q) { q = null; prev = ch; } i++; continue; }
+      if (ch === '/' && nx === '/') { lc = true; i += 2; continue; }
+      if (ch === '/' && nx === '*') { bc = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prev)) { re = true; cls = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { q = ch; i++; continue; }
+      if (ch === o) d++; else if (ch === c) { d--; if (d === 0) return i + 1; }
+      if (!/\s/.test(ch)) prev = ch;
+      i++;
+    }
+    return -1;
+  };
+  const extractAppBundle = (appJs, roots) => {
+    const pick = (name) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(appJs);
+      if (!m) return null;
+      const pEnd = scanEnd(appJs, m.index + m[0].length - 1, '(', ')');
+      const ob = pEnd > -1 ? appJs.indexOf('{', pEnd) : -1;
+      const end = ob > -1 ? scanEnd(appJs, ob, '{', '}') : -1;
+      return end > ob ? appJs.slice(m.index, end) : null;
+    };
+    const seen = new Map(), q = [...roots];
+    while (q.length) {
+      const n = q.shift();
+      if (seen.has(n)) continue;
+      const code = pick(n);
+      if (!code) continue;
+      seen.set(n, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const c = m[1];
+        if (!seen.has(c) && c !== n && !/^(?:render|mount|bind|init|poll|fetch|open|setTab|schedule|apply|sync)/i.test(c)) q.push(c);
+      }
+    }
+    return [...seen.values()].join('\n');
+  };
+  const openSse = (port, path, ms = 5000) => new Promise((resolve, reject) => {
+    let done = false, closing = false, buf = '', onFrame = null;
+    const events = [];
+    const ct = setTimeout(() => { if (!done) { done = true; try { req.destroy(); } catch {} reject(new Error(`SSE timeout ${path}`)); } }, ms);
+    ct.unref?.();
+    const req = httpGet({ hostname: '127.0.0.1', port, path, agent: false, headers: { Accept: 'text/event-stream' } }, (res) => {
+      clearTimeout(ct); res.setEncoding('utf8'); res.on('error', () => {});
+      res.on('data', (c) => {
+        buf += c;
+        const parts = buf.split(/\r?\n\r?\n/); buf = parts.pop() || '';
+        for (const blk of parts) {
+          let event = 'message', data = '';
+          for (const ln of blk.split(/\r?\n/)) {
+            if (ln.startsWith('event:')) event = ln.slice(6).trim();
+            else if (ln.startsWith('data:')) data += (data ? '\n' : '') + ln.slice(5).trimStart();
+          }
+          if (data || event !== 'message') { const it = { event, data }; events.push(it); onFrame?.(it); }
+        }
+      });
+      done = true;
+      resolve({
+        statusCode: res.statusCode, headers: res.headers, events,
+        waitFor(name, after = 0, waitMs = 5000) {
+          const hit = events.filter((e) => e.event === name);
+          if (hit.length > after) return Promise.resolve(hit[after]);
+          return new Promise((r, j) => {
+            const t = setTimeout(() => { onFrame = null; j(new Error(`SSE timeout "${name}"`)); }, waitMs);
+            t.unref?.();
+            onFrame = (it) => { if (it.event === name && events.filter((x) => x.event === name).length > after) { clearTimeout(t); onFrame = null; r(it); } };
+          });
+        },
+        async close() {
+          closing = true; onFrame = null;
+          try { res.destroy(); req.destroy(); } catch {}
+          await Promise.race([once(res, 'close').catch(() => {}), new Promise((r) => setTimeout(r, 120).unref?.())]);
+        },
+      });
+    });
+    req.on('error', (err) => { clearTimeout(ct); if (!done && !closing) { done = true; reject(err); } });
+  });
+
+  it('(a) enforces Option C Needs-you zero-pill parity across shell.html, styles.css, app.js VM & compiled bundle', () => {
+    const sh = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const css = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bun = readFileSync(bundleHtmlPath, 'utf8');
+    ok(sh.includes('<span id="focusActionLabelText">Jury</span>') && bun.includes('id="focusActionLabelText"'));
+    eq(/#focusIsland\.is-needs-you:not\(\.is-expanded\)\s*\{[^}]*264px/s.test(css), false, 'Needs-you must inherit native 220px width');
+    eq(/#focusIsland\.is-render-ready:not\(\.is-expanded\)\s*\{[^}]*232px/s.test(css), false, 'Render-ready must inherit native 220px width');
+    eq(/#focusIsland\.is-needs-you\s*\{[^}]*border-color/s.test(css), false, 'Needs-you must keep monochrome island border');
+    eq(/#focusIsland\.is-needs-you\s+\.focus-rail/s.test(css), false, 'Needs-you must keep monochrome rail');
+    ok(css.includes('#focusIsland.is-needs-you:not(.is-expanded) .focus-action-link') && css.includes('#focusIsland.is-needs-you .focus-live-dot'));
+    const mkNode = () => {
+      const cls = new Set(), attrs = new Map();
+      return {
+        dataset: {}, style: {}, textContent: '', innerHTML: '',
+        classList: { add: (...xs) => xs.forEach((c) => cls.add(c)), remove: (...xs) => xs.forEach((c) => cls.delete(c)), contains: (c) => cls.has(c), toggle: (c, f = !cls.has(c)) => (f ? cls.add(c) : cls.delete(c), !!f) },
+        setAttribute: (k, v) => attrs.set(k, String(v)), removeAttribute: (k) => attrs.delete(k), getAttribute: (k) => attrs.get(k) ?? null,
+      };
+    };
+    const dom = Object.fromEntries(['focusIsland', 'focusTile', 'focusTitle', 'focusMeta', 'focusDetail', 'focusActiveBadge', 'focusActionLabelText', 'focusClock', 'focusNeedsCue'].map((id) => [id, mkNode()]));
+    dom.focusActionLabelText.textContent = 'Jury';
+    const sb = {
+      $: (id) => dom[id] || null, state: { seenFinalRenderRev: '', focusExpanded: false }, window: {}, document: {}, console,
+      VALID_MASCOT_KEYS: new Set(['directeur', 'studios', 'ancrage', 'codeur', 'designer', 'visuel_ab', 'fusionneur', 'juge_tech', 'juge_mondial', 'juge_design', 'avocat_diable', 'repos']),
+      applyFocusCrossfade: () => {}, syncVisibleVideos: () => {},
+    };
+    runInNewContext(`${extractAppBundle(appJs, ['buildFocusIslandPayload', 'commitFocusIslandPayload', 'resolveFocusTitleText', 'mascotMediaHtml'])}\nObject.assign(this, { buildFocusIslandPayload, commitFocusIslandPayload });`, sb, { filename: 'ui/app.js#v120-island' });
+    const fr = { ready: true, kind: 'video', revision: 'rev-1', primary: { id: 'v1', name: 'promo.mp4' }, items: [{ id: 'v1', name: 'promo.mp4' }] };
+    const p1 = sb.buildFocusIslandPayload({ run_id: 'r120', status: 'running', needs_user_count: 1, final_render: fr, agents: [{ id: 'w1', role: 'W1 · Build', status: 'running', needs_user: true, needs_user_reason: 'Approve deploy' }] });
+    deq([p1.needsUser, p1.renderReady, p1.compactCountText, p1.compactLabel, p1.actionTitle], [true, false, '', 'Needs you', 'Approve deploy']);
+    ok(p1.clock.includes('Action needed'));
+    sb.commitFocusIslandPayload(p1, { instant: true });
+    deq([dom.focusIsland.classList.contains('is-needs-you'), dom.focusIsland.classList.contains('is-render-ready'), dom.focusActionLabelText.textContent, dom.focusActiveBadge.textContent], [true, false, 'Chat', '']);
+    ok(dom.focusNeedsCue.innerHTML.includes('Open chat') && dom.focusNeedsCue.innerHTML.includes('<svg'));
+    const pMulti = sb.buildFocusIslandPayload({ run_id: 'r120', status: 'running', needs_user_count: 3, agents: [{ id: 'w1', role: 'W1', status: 'running', needs_user: true, needs_user_reason: '' }] });
+    deq([pMulti.compactCountText, pMulti.compactLabel, pMulti.actionTitle], ['', 'Needs you · 3', 'Action needed']);
+    const pReady = sb.buildFocusIslandPayload({ run_id: 'r120', status: 'running', needs_user_count: 0, final_render: fr, agents: [{ id: 'w1', role: 'W1', status: 'running', needs_user: false }] });
+    sb.commitFocusIslandPayload(pReady, { instant: true });
+    deq([dom.focusIsland.classList.contains('is-needs-you'), dom.focusIsland.classList.contains('is-render-ready'), dom.focusActionLabelText.textContent], [false, true, 'Jury']);
+    ok(dom.focusNeedsCue.innerHTML.includes('Open Jury') && dom.focusNeedsCue.innerHTML.includes('<svg'));
+  });
+
+  it('(b) patches #juryCurveCard in place across rounds preserving .jq-score-val & .jq-pillar-fill node identity and honoring reduced motion', () => {
+    const css = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    ok(/\.jq-pillar-fill\s*\{[^}]*transition\s*:\s*transform\s+366ms\s+var\(--score-spring\)/s.test(css));
+    ok(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)[\s\S]*\.jq-pillar-fill/s.test(css));
+    const mkEl = (clsInit = []) => {
+      const cls = new Set(clsInit), attrs = new Map();
+      return {
+        dataset: {}, style: {}, textContent: '', innerHTML: '', removed: false,
+        classList: { add: (...xs) => xs.forEach((c) => cls.add(c)), remove: (...xs) => xs.forEach((c) => cls.delete(c)), contains: (c) => cls.has(c), toggle: (c, f = !cls.has(c)) => (f ? cls.add(c) : cls.delete(c), !!f) },
+        setAttribute: (k, v) => attrs.set(k, String(v)), getAttribute: (k) => attrs.get(k) ?? null, remove() { this.removed = true; },
+      };
+    };
+    let htmlWrites = 0, nodes = null, timingsNode = null;
+    const cardEl = {
+      dataset: {},
+      set innerHTML(v) {
+        htmlWrites++; this._html = v; timingsNode = v.includes('jq-timings') ? mkEl(['jq-timings']) : null;
+        const mkPillar = (key) => {
+          const lbl = mkEl(['jq-pillar-lbl']), fill = mkEl(['jq-pillar-fill']), val = mkEl(['jq-pillar-val']);
+          return { dataset: { pillar: key }, getAttribute: (k) => (k === 'data-pillar' ? key : null), querySelector: (s) => (s === '.jq-pillar-fill' ? fill : s === '.jq-pillar-val' ? val : s === '.jq-pillar-lbl' ? lbl : null), _fill: fill, _val: val };
+        };
+        nodes = { scoreBox: mkEl(['jq-score']), scoreVal: mkEl(['jq-score-val']), evo: mkEl(['jq-evo']), pillars: ['engineering', 'design', 'polish'].map(mkPillar) };
+      },
+      get innerHTML() { return this._html || ''; },
+      querySelector(s) { if (!nodes) return null; if (s === '.jq-score-val') return nodes.scoreVal; if (s === '.jq-score') return nodes.scoreBox; if (s === '.jq-evo') return nodes.evo; if (s === '.jq-timings') return timingsNode && !timingsNode.removed ? timingsNode : null; return null; },
+      querySelectorAll(s) { return s === '.jq-pillar' && nodes ? nodes.pillars : []; },
+      appendChild(el) { timingsNode = el; return el; },
+    };
+    let rafQueue = [], nowMs = 0;
+    const sb = {
+      window: {}, document: { createElement: () => mkEl() }, console, performance: { now: () => nowMs },
+      requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; }, cancelAnimationFrame: () => {},
+    };
+    runInNewContext(`${extractAppBundle(appJs, ['computeJuryQualityModel', 'renderJuryQualityCardHtml', 'patchJuryQualityCardInPlace', 'animateJuryScoreEl', 'renderJuryQualityCard'])}\nObject.assign(this, { computeJuryQualityModel, patchJuryQualityCardInPlace });`, sb, { filename: 'ui/app.js#v120-jury-patch' });
+    const m0 = sb.computeJuryQualityModel([], [], 93, null, null, { runId: 'r_a', juryPending: true });
+    eq(sb.patchJuryQualityCardInPlace(cardEl, m0, { reducedMotion: true }), false);
+    eq(htmlWrites, 1);
+    const origScore = nodes.scoreVal, origFills = nodes.pillars.map((p) => p._fill);
+    const m1 = sb.computeJuryQualityModel([{ round: 1, min_score: 88 }], [{ judge: 'R1 · Tech', score: 88, score_engineering: 90, score_design: 85, score_polish: 88, blocking_issues: ['Fix pad'] }], 93, 88, null, { runId: 'r_a', phaseTimings: [{ id: 'jury', label: 'Jury', duration_s: 12 }] });
+    eq(sb.patchJuryQualityCardInPlace(cardEl, m1, { reducedMotion: true }), true);
+    eq(htmlWrites, 1); eq(nodes.scoreVal, origScore);
+    deq(origFills.map((f) => f.style.transform), ['scaleX(0.900)', 'scaleX(0.850)', 'scaleX(0.880)']);
+    eq(origScore.textContent, '88'); ok(timingsNode && timingsNode.innerHTML.includes('Jury'));
+    const m2 = sb.computeJuryQualityModel([{ round: 1, min_score: 88 }, { round: 2, min_score: 96 }], [{ judge: 'R2 · Tech', score: 96, score_engineering: 97, score_design: 95, score_polish: 96, blocking_issues: [] }], 93, 96, null, { runId: 'r_a' });
+    rafQueue = []; nowMs = 0;
+    eq(sb.patchJuryQualityCardInPlace(cardEl, m2, { reducedMotion: false }), true);
+    eq(htmlWrites, 1); ok(rafQueue.length > 0, 'animated mode must schedule RAF score interpolation');
+    nowMs = 400; rafQueue.shift()(nowMs);
+    deq([origScore.textContent, origScore.classList.contains('is-ok'), ...origFills.map((f) => f.style.transform)], ['96', true, 'scaleX(0.970)', 'scaleX(0.950)', 'scaleX(0.960)']);
+    ok(nodes.evo.innerHTML.includes('88') && nodes.evo.innerHTML.includes('96') && nodes.evo.innerHTML.includes('(+8)'));
+    const mOther = sb.computeJuryQualityModel([], [], 93, null, null, { runId: 'r_b', juryPending: true });
+    eq(sb.patchJuryQualityCardInPlace(cardEl, mOther, { reducedMotion: true }), false);
+    eq(htmlWrites, 2);
+  });
+
+  it('(c) round-trips computeSnapshotDelta/applySnapshotDelta and validates Sidecar /api/run?sinceEtag= fallback', async () => {
+    eq(typeof core.computeSnapshotDelta, 'function', 'backend_core must export computeSnapshotDelta');
+    eq(typeof core.applySnapshotDelta, 'function', 'backend_core must export applySnapshotDelta');
+    const runId = '20261218_152900_v120_delta_roundtrip';
+    const runDir = writeRun(runId, [
+      ev(0, 'run_started', { raw_task: 'Delta snapshot test', active_studios: ['apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Delta' }),
+    ]);
+    const s1 = core.getRunSnapshot(runId);
+    appendFileSync(join(runDir, 'live_events.jsonl'), `${JSON.stringify(ev(10, 'agent_finished', { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Delta', ok: true, duration_s: 8 }))}\n`, 'utf8');
+    const s2 = core.getRunSnapshot(runId);
+    eq(core.computeSnapshotDelta(null, s2), null);
+    eq(core.computeSnapshotDelta({ ...s1, run_id: 'different_run' }, s2), null);
+    const delta = core.computeSnapshotDelta(s1, s2);
+    ok(delta && delta.delta === true && delta.base_etag === s1.etag && delta.etag === s2.etag && delta.patch && typeof delta.patch === 'object');
+    deq(core.applySnapshotDelta(s1, delta), s2);
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], { cwd: pluginRoot, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = ''; child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      const full1 = await (await fetch(`http://127.0.0.1:${port}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      appendFileSync(join(runDir, 'live_events.jsonl'), `${JSON.stringify(ev(15, 'run_finished', { best_min_score: 95 }))}\n`, 'utf8');
+      const incRes = await (await fetch(`http://127.0.0.1:${port}/api/run?runId=${encodeURIComponent(runId)}&sinceEtag=${encodeURIComponent(full1.etag)}`)).json();
+      const full2 = await (await fetch(`http://127.0.0.1:${port}/api/run?runId=${encodeURIComponent(runId)}`)).json();
+      if (incRes.delta === true) {
+        eq(incRes.base_etag, full1.etag); eq(incRes.etag, full2.etag);
+        deq(core.applySnapshotDelta(full1, incRes), full2);
+      } else {
+        eq(incRes.etag, full2.etag);
+      }
+      const missRes = await (await fetch(`http://127.0.0.1:${port}/api/run?runId=${encodeURIComponent(runId)}&sinceEtag=stale_mismatch_etag`)).json();
+      eq(missRes.delta, undefined); eq(missRes.etag, full2.etag); ok(Array.isArray(missRes.agents));
+    } finally { await stopChild(child); }
+    const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    ok(bridgeSrc.includes('sinceEtag') && /applySnapshotDelta|delta/.test(bridgeSrc));
+  });
+
+  it('(d) fans out updates across concurrent SSE subscribers via Shared SSE Watcher Hub without breaking remaining client on close', async () => {
+    const hubRunId = '20261218_152910_v120_sse_hub_test';
+    const hubDir = writeRun(hubRunId, [ev(0, 'run_started', { raw_task: 'Shared SSE Hub', active_studios: ['code_strategy'] })]);
+    const port = await findFreePort();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], { cwd: pluginRoot, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = '', s1 = null, s2 = null;
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitForSidecar(child, port, () => stderr);
+      s1 = await openSse(port, `/api/stream?runId=${encodeURIComponent(hubRunId)}`);
+      s2 = await openSse(port, `/api/stream?runId=${encodeURIComponent(hubRunId)}`);
+      deq([s1.statusCode, s2.statusCode], [200, 200]);
+      await new Promise((r) => setTimeout(r, 180).unref?.());
+      const b1 = s1.events.filter((e) => e.event === 'update').length;
+      const b2 = s2.events.filter((e) => e.event === 'update').length;
+      appendFileSync(join(hubDir, 'live_events.jsonl'), `${JSON.stringify(ev(5, 'agent_started', { agent_key: 's2_h1', stage_id: 'stage_2_compete_1', role: 'W1 · Hub' }))}\n`, 'utf8');
+      await Promise.all([s1.waitFor('update', b1, 5000), s2.waitFor('update', b2, 5000)]);
+      await s1.close(); s1 = null;
+      const b2After = s2.events.filter((e) => e.event === 'update').length;
+      appendFileSync(join(hubDir, 'live_events.jsonl'), `${JSON.stringify(ev(12, 'run_finished', { best_min_score: 96 }))}\n`, 'utf8');
+      eq((await s2.waitFor('update', b2After, 5000)).event, 'update');
+      await s2.close(); s2 = null;
+      eq((await fetch(`http://127.0.0.1:${port}/api/health`)).status, 200);
+    } finally {
+      if (s1) await s1.close(); if (s2) await s2.close(); await stopChild(child);
+    }
+    ok(child.exitCode !== null || child.killed);
+  });
+
+  it('(e) enforces unified 1.2.0 version parity across manifests, SKILL.md, MCP, bridge, bundle & public docs', () => {
+    const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
+    const plugin = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
+    const skillMd = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'), 'utf8');
+    const mcpSrc = readFileSync(mcpServerPath, 'utf8');
+    const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const bun = readFileSync(bundleHtmlPath, 'utf8');
+    const skillVer = (skillMd.match(/^\s*version:\s*["']?([^"'\r\n]+)["']?/m) || [])[1] || '';
+    deq([plugin.version, pkg.version, skillVer], ['1.2.0', '1.2.0', '1.2.0']);
+    ok(skillMd.trimEnd().split(/\r?\n/).length < 95);
+    ok(mcpSrc.includes('1.2.0') && bridgeSrc.includes('1.2.0') && bun.includes('1.2.0'));
+    ok(bun.includes('focusActionLabelText') && bun.includes('patchJuryQualityCardInPlace'));
+    if (sidecarName === 'foxswarm') {
+      const readme = readFileSync(join(pluginRoot, 'README.md'), 'utf8');
+      const arch = readFileSync(join(pluginRoot, 'docs', 'ARCHITECTURE.md'), 'utf8');
+      const chg = readFileSync(join(pluginRoot, 'CHANGELOG.md'), 'utf8');
+      ok(readme.includes('v1.2.0') && arch.includes('v1.2.0') && chg.includes('## [1.2.0]'));
+      for (const txt of [readme, arch, chg]) {
+        eq(/[\u2013\u2014]/.test(txt), false);
+        eq(personalPathRe.test(txt), false);
       }
     }
   });

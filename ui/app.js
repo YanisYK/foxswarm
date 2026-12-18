@@ -238,6 +238,117 @@
 
   if (!window.ArenaBridge) {
     const httpFetch = () => (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch);
+    const MAX_HTTP_DELTA_RUNS = 12;
+    const UNSAFE_DELTA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+    const httpRunSnapCache = new Map();
+    const isPlainObj = (v) => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+      const proto = Object.getPrototypeOf(v);
+      return proto === Object.prototype || proto === null;
+    };
+    const cloneSnapVal = (v) => {
+      if (v === null || typeof v !== 'object') return v;
+      if (Array.isArray(v)) return v.map((it) => (it === undefined ? null : cloneSnapVal(it)));
+      const out = {};
+      for (const k of Object.keys(v)) {
+        if (!UNSAFE_DELTA_KEYS.has(k) && v[k] !== undefined) out[k] = cloneSnapVal(v[k]);
+      }
+      return out;
+    };
+    const applyHttpDelta = (baseSnap, deltaPayload) => {
+      if (!isPlainObj(baseSnap) || !isPlainObj(deltaPayload) || deltaPayload.delta !== true) return null;
+      if (typeof deltaPayload.base_etag !== 'string' || !deltaPayload.base_etag) return null;
+      if (typeof deltaPayload.etag !== 'string' || !deltaPayload.etag) return null;
+      if (baseSnap.etag !== deltaPayload.base_etag || !isPlainObj(deltaPayload.patch)) return null;
+      const out = cloneSnapVal(baseSnap);
+      const patch = deltaPayload.patch;
+      if (patch.unset !== undefined) {
+        if (!Array.isArray(patch.unset)) return null;
+        for (const k of patch.unset) {
+          if (typeof k !== 'string' || !k || UNSAFE_DELTA_KEYS.has(k)) return null;
+          delete out[k];
+        }
+      }
+      if (patch.set !== undefined) {
+        if (!isPlainObj(patch.set)) return null;
+        for (const k of Object.keys(patch.set)) {
+          if (UNSAFE_DELTA_KEYS.has(k)) return null;
+          if (patch.set[k] === undefined) delete out[k];
+          else out[k] = cloneSnapVal(patch.set[k]);
+        }
+      }
+      if (patch.agents !== undefined) {
+        if (!isPlainObj(patch.agents)) return null;
+        const baseAgents = Array.isArray(out.agents) ? out.agents : [];
+        const byId = new Map();
+        for (const ag of baseAgents) {
+          if (isPlainObj(ag) && typeof ag.id === 'string' && ag.id) byId.set(ag.id, ag);
+        }
+        if (patch.agents.remove !== undefined) {
+          if (!Array.isArray(patch.agents.remove)) return null;
+          for (const id of patch.agents.remove) {
+            if (typeof id !== 'string' || !id) return null;
+            byId.delete(id);
+          }
+        }
+        if (patch.agents.upsert !== undefined) {
+          if (!Array.isArray(patch.agents.upsert)) return null;
+          for (const row of patch.agents.upsert) {
+            if (!isPlainObj(row) || typeof row.id !== 'string' || !row.id) return null;
+            byId.set(row.id, cloneSnapVal(row));
+          }
+        }
+        const nextAgents = [];
+        const seen = new Set();
+        if (patch.agents.order !== undefined) {
+          if (!Array.isArray(patch.agents.order)) return null;
+          for (const id of patch.agents.order) {
+            if (typeof id !== 'string' || !id || seen.has(id) || !byId.has(id)) return null;
+            seen.add(id);
+            nextAgents.push(byId.get(id));
+          }
+        } else {
+          for (const orig of baseAgents) {
+            const id = orig?.id;
+            if (typeof id === 'string' && id && !seen.has(id) && byId.has(id)) {
+              seen.add(id);
+              nextAgents.push(byId.get(id));
+            }
+          }
+          if (Array.isArray(patch.agents.upsert)) {
+            for (const row of patch.agents.upsert) {
+              if (row && typeof row.id === 'string' && !seen.has(row.id) && byId.has(row.id)) {
+                seen.add(row.id);
+                nextAgents.push(byId.get(row.id));
+              }
+            }
+          }
+        }
+        out.agents = nextAgents;
+      }
+      out.etag = deltaPayload.etag;
+      return out;
+    };
+    const getCachedSnap = (rid) => {
+      if (!rid || !httpRunSnapCache.has(rid)) return null;
+      const entry = httpRunSnapCache.get(rid);
+      httpRunSnapCache.delete(rid);
+      httpRunSnapCache.set(rid, entry);
+      return entry;
+    };
+    const setCachedSnap = (rid, snap) => {
+      if (!rid || !isPlainObj(snap)) return;
+      const etag = typeof snap.etag === 'string' && snap.etag ? snap.etag : '';
+      if (!etag) {
+        httpRunSnapCache.delete(rid);
+        return;
+      }
+      httpRunSnapCache.delete(rid);
+      httpRunSnapCache.set(rid, { etag, snap: cloneSnapVal(snap) });
+      while (httpRunSnapCache.size > MAX_HTTP_DELTA_RUNS) {
+        httpRunSnapCache.delete(httpRunSnapCache.keys().next().value);
+      }
+    };
     window.ArenaBridge = {
       async init() {
         return { mode: 'http' };
@@ -264,14 +375,46 @@
         return json.runs || [];
       },
       async getRun(runId, opts = {}) {
-        const p = new URLSearchParams({ runId });
+        const safeRunId = String(runId || '');
+        const cached = getCachedSnap(safeRunId);
+        const p = new URLSearchParams({ runId: safeRunId });
         if (opts.etag) p.set('etag', opts.etag);
-        if (opts.demoStep !== undefined && opts.demoStep !== null && opts.demoStep !== '') {
-          p.set('demoStep', String(opts.demoStep));
+        if (cached?.etag && !opts.noDelta) p.set('sinceEtag', cached.etag);
+        const hasDemoStep =
+          opts.demoStep !== undefined &&
+          opts.demoStep !== null &&
+          opts.demoStep !== '' &&
+          Number.isFinite(Number(opts.demoStep));
+        if (hasDemoStep) {
+          p.set('demoStep', String(Number(opts.demoStep)));
         }
         const r = await httpFetch()(`/api/run?${p.toString()}`, { cache: 'no-store' });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return await r.json();
+        if (!r.ok) {
+          if (r.status === 404) httpRunSnapCache.delete(safeRunId);
+          throw new Error(`HTTP ${r.status}`);
+        }
+        const payload = await r.json();
+        if (!payload || typeof payload !== 'object') return payload;
+        if (payload.unchanged === true) return payload;
+        if (payload.delta === true) {
+          const merged = cached?.snap ? applyHttpDelta(cached.snap, payload) : null;
+          if (merged) {
+            setCachedSnap(safeRunId, merged);
+            return merged;
+          }
+          httpRunSnapCache.delete(safeRunId);
+          const fb = new URLSearchParams({ runId: safeRunId });
+          if (hasDemoStep) fb.set('demoStep', String(Number(opts.demoStep)));
+          const rFull = await httpFetch()(`/api/run?${fb.toString()}`, { cache: 'no-store' });
+          if (!rFull.ok) throw new Error(`HTTP ${rFull.status}`);
+          const fullPayload = await rFull.json();
+          if (isPlainObj(fullPayload) && fullPayload.delta !== true && fullPayload.unchanged !== true) {
+            setCachedSnap(safeRunId, fullPayload);
+          }
+          return fullPayload;
+        }
+        setCachedSnap(safeRunId, payload);
+        return payload;
       },
       async getChat(runId, agentId, convId) {
         const p = new URLSearchParams({ runId, agentId: agentId || '', convId: convId || '' });
@@ -441,7 +584,8 @@
     lastMembersHtml: '',
     lastMembersStructSig: '',
     lastJuryHistorySig: '',
-    juryRenderSeq: 0,
+    lastJuryCurveHtml: '',
+    lastJuryTimelineHtml: '',
     refreshSeq: 0,
     previewSeq: 0,
     focusAgent: null,
@@ -455,7 +599,6 @@
     chatCache: new Map(),
     pollTick: 0,
     baseElapsed: 0,
-    syncedAt: Date.now(),
     refreshInFlight: false,
     seenFinalRenderRev: '',
     selectedFinalRenderId: '',
@@ -464,12 +607,17 @@
     lastFinalRenderKey: '',
     lastFinalRenderSwitchSig: '',
     lastJuryNotesSig: '',
+    lastPendingAttsSig: '',
     juryPendingAttachments: [],
     juryPinnedTimecode: '',
     jurySending: false,
     juryDeletingIds: new Set(),
     lightboxOpen: false,
   };
+
+  function prefersReducedMotion() {
+    return Boolean(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -703,7 +851,7 @@
     if (low.includes('juge technique') || low.includes('technical') || (low.includes('engineer') && low.includes('proof'))) return 'Tech Judge';
     if (low.includes('avocat du diable') || low.includes('devil') || low.includes('advocate')) return 'Advocate';
     if (low.includes('benchmark mondial') || low.includes('world benchmark')) return 'World';
-    if (low.includes('juge qualite') || low.includes('juge qualité') || low.includes('juge design') || low.includes('design judge')) return 'Design';
+    if (low.includes('juge qualite') || low.includes('juge qualité') || low.includes('juge design') || low.includes('design judge') || (low.includes('design') && (low.includes('judge') || low.includes('skill')))) return 'Design';
     const s = raw
       .replace(/^R\d+\s*·\s*/i, '')
       .replace(/^[VW]\d+\s*·\s*/i, '')
@@ -1248,8 +1396,7 @@
     if (!el || targetScore == null) return;
     const end = Math.round(Number(targetScore));
     if (!Number.isFinite(end)) return;
-    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || state.lastAnimatedScore === end) {
+    if (prefersReducedMotion() || state.lastAnimatedScore === end) {
       el.textContent = String(end);
       state.lastAnimatedScore = end;
       return;
@@ -1280,8 +1427,7 @@
       p.classList.toggle('is-active', p.id === `panel-${name}`);
     });
     if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
-      const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: reduced ? 'auto' : 'smooth' });
+      activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
     }
     requestAnimationFrame(() => {
       updateTabIndicator(false);
@@ -1307,7 +1453,9 @@
     state.lastMembersHtml = '';
     state.lastMembersStructSig = '';
     state.lastJuryHistorySig = '';
-    state.juryRenderSeq += 1;
+    state.lastJuryCurveHtml = '';
+    if ($('juryCurveCard')?.dataset) delete $('juryCurveCard').dataset.juryScopeKey;
+    state.lastJuryTimelineHtml = '';
     state.previewSeq += 1;
     state.tasksOpen = null;
     state.overviewFilter = 'all';
@@ -1333,6 +1481,7 @@
     state.lastFinalRenderKey = '';
     state.lastFinalRenderSwitchSig = '';
     state.lastJuryNotesSig = '';
+    state.lastPendingAttsSig = '';
     state.juryPendingAttachments = [];
     state.juryPinnedTimecode = '';
     state.jurySending = false;
@@ -1594,8 +1743,8 @@
     let title = '';
     if (snap?.status === 'cancelled') {
       title = 'Run cancelled';
-    } else if (needsUser && needsUserReason) {
-      title = needsUserReason;
+    } else if (needsUser) {
+      title = needsUserReason || 'Action needed';
     } else if (rawLiveAct && !isGenericAction(rawLiveAct)) {
       title = rawLiveAct;
     } else if (usableDetail && !isGenericAction(usableDetail)) {
@@ -1608,7 +1757,7 @@
       title = cleanCopy(usableSummary, 88);
     }
     if (!title) {
-      title = needsUser ? 'Needs your input' : headlineFallback || (isLive ? 'Working…' : 'Idle');
+      title = needsUser ? 'Action needed' : headlineFallback || (isLive ? 'Working…' : 'Idle');
     }
 
     // Rich readable current work detail (#focusDetail) distinct from title whenever possible
@@ -1659,11 +1808,8 @@
         : '';
     const clock = clockFromTs || clockFromElapsed;
 
-    const compactCountText = needsUser
-      ? needsUserCount > 1
-        ? `Needs you · ${needsUserCount}`
-        : 'Needs you'
-      : renderReady
+    const compactCountText =
+      needsUser || renderReady
         ? ''
         : activeCount > 1
           ? `+${activeCount - 1}`
@@ -1678,7 +1824,14 @@
           ? `· ${activeCount} active`
           : '';
     const renderFileLabel = renderReady ? cleanCopy(fr?.primary?.name || '', 40) : '';
-    const finalCompactLabel = renderReady ? 'Render ready' : compactLabel;
+    const finalCompactLabel = needsUser
+      ? needsUserCount > 1
+        ? `Needs you · ${needsUserCount}`
+        : 'Needs you'
+      : renderReady
+        ? 'Render ready'
+        : compactLabel;
+    const actionLabel = needsUser ? 'Chat' : renderReady ? 'Jury' : '';
     const finalActionTitle = renderReady ? 'Final render ready' : title;
     const finalMeta = renderReady
       ? [
@@ -1691,7 +1844,15 @@
         ? 'Final visual deliverable is ready in the Jury tab. Click anywhere to inspect or add a fix note.'
         : 'Final visual deliverable is ready in the Jury tab. Click anywhere to inspect.'
       : detail;
-    const finalClock = renderReady ? (clock ? `${clock} · Jury stage` : 'Jury stage') : clock;
+    const finalClock = needsUser
+      ? clock
+        ? `${clock} · Action needed`
+        : 'Action needed'
+      : renderReady
+        ? clock
+          ? `${clock} · Jury stage`
+          : 'Jury stage'
+        : clock;
     const agentId = activeAg ? String(activeAg.id || '') : '';
     const agentKey = activeAg ? String(activeAg.id || activeAg.conversation_id || activeAg.role || '') : '';
     const mediaSig = `${mascot.videoSrc || mascot.src || ''}|${mascot.key || ''}|${mascot.tile || ''}`;
@@ -1737,6 +1898,7 @@
       mascot,
       mediaSig,
       compactLabel: finalCompactLabel,
+      actionLabel,
       activeCount,
       compactCountText,
       activeBadgeText,
@@ -2090,13 +2252,7 @@
     }
 
     const reducedMotion =
-      opts.reducedMotion !== undefined
-        ? Boolean(opts.reducedMotion)
-        : Boolean(
-            typeof window !== 'undefined' &&
-              typeof window.matchMedia === 'function' &&
-              window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          );
+      opts.reducedMotion !== undefined ? Boolean(opts.reducedMotion) : prefersReducedMotion();
 
     const doInstant = Boolean(opts.instant) || reducedMotion || prevRaw.length === 0;
     if (slotEl.dataset) slotEl.dataset.xfSig = nextSig;
@@ -2328,6 +2484,13 @@
       badgeEl.setAttribute('aria-hidden', String(!badgeText));
       badgeEl.removeAttribute('title');
     }
+    const actionLabelEl = $('focusActionLabelText');
+    if (actionLabelEl) {
+      const nextActionLabel = payload.needsUser ? 'Chat' : 'Jury';
+      if (actionLabelEl.textContent !== nextActionLabel) {
+        actionLabelEl.textContent = nextActionLabel;
+      }
+    }
     const clkEl = $('focusClock');
     if (clkEl) {
       clkEl.textContent = payload.clock;
@@ -2408,8 +2571,7 @@
       requestAnimationFrame(() => {
         const renderCard = $('juryFinalRender');
         if (renderCard && !renderCard.classList.contains('hidden')) {
-          const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          renderCard.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+          renderCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
         }
       });
       return;
@@ -2439,7 +2601,7 @@
     requestAnimationFrame(() => {
       const scope = state.tab === 'members' ? $('membersRoot') : $('agentGroups');
       const wrap = scope?.querySelector(`[data-row-wrap="${CSS.escape(ag.id)}"]`);
-      wrap?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      wrap?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
     });
   }
 
@@ -2674,19 +2836,13 @@
     }
 
     const stEl = $('liveStatus');
-    stEl.classList.remove('is-running', 'is-done', 'is-cancelled');
-    if (snap.status === 'running') {
-      stEl.classList.add('is-running');
-      $('liveLabel').textContent = 'Live';
-    } else if (snap.status === 'done') {
-      stEl.classList.add('is-done');
-      $('liveLabel').textContent = 'Done';
-    } else if (snap.status === 'cancelled') {
-      stEl.classList.add('is-cancelled');
-      $('liveLabel').textContent = 'Cancelled';
-    } else {
-      $('liveLabel').textContent = 'Idle';
-    }
+    const st = snap.status || '';
+    stEl.classList.toggle('is-running', st === 'running');
+    stEl.classList.toggle('is-done', st === 'done');
+    stEl.classList.toggle('is-cancelled', st === 'cancelled');
+    const nextLiveLbl = st === 'running' ? 'Live' : st === 'done' ? 'Done' : st === 'cancelled' ? 'Cancelled' : 'Idle';
+    const liveLblEl = $('liveLabel');
+    if (liveLblEl && liveLblEl.textContent !== nextLiveLbl) liveLblEl.textContent = nextLiveLbl;
 
     const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
     const membersCountEl = $('membersTabCount');
@@ -2901,7 +3057,6 @@
   function renderHero(snap) {
     const lb = snap.live_bar || {};
     state.baseElapsed = Number(lb.elapsed_s || 0);
-    state.syncedAt = Date.now();
 
     // Hide score card in Overview until the current request finishes with a verified Jury score
     const heroCard = $('heroCard');
@@ -2925,23 +3080,22 @@
     hl.textContent = shortHeadline(snap);
     hl.classList.toggle('is-shimmer', snap.status === 'running');
 
-    const total = (snap.agents || []).length;
-    const running = (snap.agents || []).filter((a) => isAgentActivelyRunning(a, snap)).length;
+    const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
+    const total = realAgents.length;
+    const running = realAgents.filter((a) => isAgentActivelyRunning(a, snap)).length;
     const timePart = state.baseElapsed > 0 ? ` · ${formatMMSS(state.baseElapsed)}` : '';
     const clockTxt = formatClockHHMM(lb.updated_at || lb.started_at);
     const clockPart = clockTxt ? ` · ${clockTxt}` : '';
-    if (snap.is_live_chat) {
-      const subCount = Math.max(0, total - 1);
-      $('heroMeta').textContent =
-        subCount > 0
-          ? `1 orchestrator · ${subCount} sub-agent${subCount > 1 ? 's' : ''}${clockPart}`
-          : `1 orchestrator · 0 sub-agents configured${clockPart}`;
-    } else {
-      $('heroMeta').textContent =
-        running > 0
-          ? `${running} of ${total} active${timePart}${clockPart}`
-          : `${total} agent${total > 1 ? 's' : ''}${timePart}${clockPart}`;
-    }
+    const subCount = Math.max(0, total - 1);
+    const nextHeroMeta = snap.is_live_chat
+      ? subCount > 0
+        ? `1 orchestrator · ${subCount} sub-agent${subCount > 1 ? 's' : ''}${clockPart}`
+        : `1 orchestrator · 0 sub-agents configured${clockPart}`
+      : running > 0
+        ? `${running} of ${total} active${timePart}${clockPart}`
+        : `${total} agent${total > 1 ? 's' : ''}${timePart}${clockPart}`;
+    const heroMetaEl = $('heroMeta');
+    if (heroMetaEl && heroMetaEl.textContent !== nextHeroMeta) heroMetaEl.textContent = nextHeroMeta;
   }
 
   function renderRecoveryTag(ag) {
@@ -3041,7 +3195,7 @@
             <span class="row-line${isWorking ? ' is-shimmer' : ''}">${esc(line)}</span>
             ${openLinkHtml}
           </span>
-          <span class="row-right" style="display:flex;flex-direction:column;align-items:flex-end;gap:3px">
+          <span class="row-right">
             ${rightMetaHtml}
           </span>
         </div>
@@ -3417,6 +3571,24 @@
       (a) => !leadIds.has(a.id) && !needsIds.has(a.id) && !isAgentActivelyRunning(a, snap)
     ).length;
 
+    const structSig = JSON.stringify([
+      'overview',
+      snap.run_id || '',
+      snap.status || '',
+      needsAgents.map((a) => computeAgentRowStruct(a, snap)),
+      visibleLead.map((a) => computeAgentRowStruct(a, snap)),
+      activeSubs.map((a) => computeAgentRowStruct(a, snap)),
+      otherMembersCount,
+      all.length,
+    ]);
+    if (
+      state.lastGroupsHtml &&
+      structSig === state.lastGroupsStructSig &&
+      patchAgentRowsInPlace($('agentGroups'), all, snap)
+    ) {
+      return;
+    }
+
     if (needsAgents.length > 0) {
       parts.push(`
         <section class="group-block" data-group="needs-you">
@@ -3453,24 +3625,6 @@
           <div class="wait-card">${waitMsg}</div>
         </section>
       `);
-    }
-
-    const structSig = JSON.stringify([
-      'overview',
-      snap.run_id || '',
-      snap.status || '',
-      needsAgents.map((a) => computeAgentRowStruct(a, snap)),
-      visibleLead.map((a) => computeAgentRowStruct(a, snap)),
-      activeSubs.map((a) => computeAgentRowStruct(a, snap)),
-      otherMembersCount,
-      all.length,
-    ]);
-    if (
-      state.lastGroupsHtml &&
-      structSig === state.lastGroupsStructSig &&
-      patchAgentRowsInPlace($('agentGroups'), all, snap)
-    ) {
-      return;
     }
 
     const nextHtml =
@@ -3549,6 +3703,32 @@
         .filter((sec) => sec.filtered.length > 0);
     }
 
+    const filteredLead = lead.filter((a) => !filteredNeedsIds.has(a.id) && filterPredicate(a));
+    const filteredOthers = useGrouped ? [] : sortNeedsUserFirst(nonNeedsOthers.filter(filterPredicate), snap);
+    const memStructSig = JSON.stringify([
+      'members',
+      snap.run_id || '',
+      snap.status || '',
+      state.overviewFilter,
+      useGrouped,
+      allCount,
+      activeCount,
+      doneCount,
+      inactiveCount,
+      filteredNeeds.map((a) => computeAgentRowStruct(a, snap)),
+      filteredLead.map((a) => computeAgentRowStruct(a, snap)),
+      useGrouped
+        ? visibleSections.map((s) => [s.key, s.open, s.filtered.map((a) => computeAgentRowStruct(a, snap))])
+        : filteredOthers.map((a) => computeAgentRowStruct(a, snap)),
+    ]);
+    if (
+      state.lastMembersHtml &&
+      memStructSig === state.lastMembersStructSig &&
+      patchAgentRowsInPlace(root, all, snap)
+    ) {
+      return;
+    }
+
     const allOpen = visibleSections.length > 0 && visibleSections.every((s) => s.open);
     const toggleAllLbl = allOpen ? 'Collapse all' : 'Expand all';
     const toggleAllAct = allOpen ? 'collapse' : 'expand';
@@ -3574,7 +3754,6 @@
       `);
     }
 
-    const filteredLead = lead.filter((a) => !filteredNeedsIds.has(a.id) && filterPredicate(a));
     if (filteredLead.length > 0) {
       parts.push(`
         <section class="group-block" data-group="members-lead">
@@ -3635,7 +3814,6 @@
         parts.push(`<div class="wave-acc-stack">${accHtml}</div>`);
       }
     } else {
-      const filteredOthers = sortNeedsUserFirst(nonNeedsOthers.filter(filterPredicate), snap);
       const actList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'active'), snap);
       const doneList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'done'), snap);
       const pendingList = sortNeedsUserFirst(filteredOthers.filter((a) => classifyMemberStatus(a, snap) === 'pending'), snap);
@@ -3688,30 +3866,6 @@
           </div>
         `);
       }
-    }
-
-    const memStructSig = JSON.stringify([
-      'members',
-      snap.run_id || '',
-      snap.status || '',
-      state.overviewFilter,
-      useGrouped,
-      allCount,
-      activeCount,
-      doneCount,
-      inactiveCount,
-      filteredNeeds.map((a) => computeAgentRowStruct(a, snap)),
-      filteredLead.map((a) => computeAgentRowStruct(a, snap)),
-      useGrouped
-        ? visibleSections.map((s) => [s.key, s.open, s.filtered.map((a) => computeAgentRowStruct(a, snap))])
-        : nonNeedsOthers.filter(filterPredicate).map((a) => computeAgentRowStruct(a, snap)),
-    ]);
-    if (
-      state.lastMembersHtml &&
-      memStructSig === state.lastMembersStructSig &&
-      patchAgentRowsInPlace(root, all, snap)
-    ) {
-      return;
     }
 
     const nextHtml = parts.join('');
@@ -3861,7 +4015,35 @@
     return `<div class="jq-timings tnum" aria-label="Phase durations">${itemsHtml}</div>`;
   }
 
-  function renderJuryQualityCard(exps, verdicts, target, bestMin, preflight, opts = {}) {
+  function animateJuryScoreEl(el, nextScore, reducedMotion) {
+    if (!el) return;
+    if (el._scoreRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(el._scoreRaf);
+      el._scoreRaf = 0;
+    }
+    if (nextScore == null || !Number.isFinite(Number(nextScore))) {
+      el.textContent = '--';
+      if (el.dataset) el.dataset.scoreNum = '';
+      return;
+    }
+    const end = Math.round(Number(nextScore));
+    const prevRaw = el.dataset && el.dataset.scoreNum !== undefined && el.dataset.scoreNum !== '' ? Number(el.dataset.scoreNum) : Number(el.textContent);
+    if (el.dataset) el.dataset.scoreNum = String(end);
+    if (reducedMotion || !Number.isFinite(prevRaw) || prevRaw === end || typeof requestAnimationFrame !== 'function' || typeof performance === 'undefined') {
+      el.textContent = String(end);
+      return;
+    }
+    const start = Math.round(prevRaw), dur = 366, t0 = performance.now();
+    const tick = (now) => {
+      if (el.dataset && el.dataset.scoreNum !== String(end)) return;
+      const t = Math.min(1, (now - t0) / dur);
+      el.textContent = String(Math.round(start + (end - start) * (1 - Math.pow(1 - t, 3))));
+      el._scoreRaf = t < 1 ? requestAnimationFrame(tick) : 0;
+    };
+    el._scoreRaf = requestAnimationFrame(tick);
+  }
+
+  function computeJuryQualityModel(exps, verdicts, target, bestMin, preflight, opts = {}) {
     const juryPending = Boolean(opts?.juryPending);
     const pendingLabel = String(opts?.pendingLabel || 'Pending');
     const latestRunId = opts?.latestRunId || null;
@@ -3891,46 +4073,117 @@
     const evoHtml = juryPending
       ? `<span class="jq-evo-muted">${esc(pendingLabel)}</span>`
       : formatJuryEvolution(scopedExps, verdicts, latestRunId);
-    const pillars = juryPending
-      ? [
-          { key: 'engineering', label: 'Engineering', score: null },
-          { key: 'design', label: 'Design', score: null },
-          { key: 'polish', label: 'Polish', score: null },
-        ]
-      : computeJuryPillars(verdicts, preflight, score);
-    const barsHtml = pillars
+    const pillars = (
+      juryPending
+        ? [
+            { key: 'engineering', label: 'Engineering', score: null },
+            { key: 'design', label: 'Design', score: null },
+            { key: 'polish', label: 'Polish', score: null },
+          ]
+        : computeJuryPillars(verdicts, preflight, score)
+    ).map((p) => {
+      const ratio = p.score == null ? 0 : Math.max(0, Math.min(1, p.score / 100));
+      return { key: p.key, label: p.label, score: p.score, ratio, ratioStr: ratio.toFixed(3), valTxt: p.score == null ? '--' : String(p.score) };
+    });
+    const ariaScore = score == null ? 'Jury score pending' : `Jury score: ${score} out of 100`;
+    const timingsHtml = !juryPending && phaseTimings.length > 0 ? formatPhaseTimingsHtml(phaseTimings) : '';
+    const scopeKey = `${String(opts?.runId || latestRunId || '')}|${String(target ?? '')}`;
+    const sig = JSON.stringify([scopeKey, score, scoreTone, evoHtml, pillars.map((p) => [p.key, p.label, p.score]), timingsHtml]);
+    return { scopeKey, sig, score, scoreTone, ariaScore, evoHtml, pillars, timingsHtml };
+  }
+
+  function renderJuryQualityCardHtml(model) {
+    const barsHtml = model.pillars
       .map((p) => {
-        const ratio = p.score == null ? 0 : Math.max(0, Math.min(1, p.score / 100));
-        const valTxt = p.score == null ? '--' : String(p.score);
         return `
           <div class="jq-pillar" data-pillar="${esc(p.key)}">
             <span class="jq-pillar-lbl">${esc(p.label)}</span>
             <span class="jq-pillar-track" aria-hidden="true">
-              <span class="jq-pillar-fill" style="transform:scaleX(${ratio.toFixed(3)})"></span>
+              <span class="jq-pillar-fill" style="transform:scaleX(${p.ratioStr})"></span>
             </span>
-            <span class="jq-pillar-val tnum${p.score == null ? ' is-empty' : ''}">${valTxt}</span>
+            <span class="jq-pillar-val tnum${p.score == null ? ' is-empty' : ''}">${p.valTxt}</span>
           </div>
         `;
       })
       .join('');
-
-    const ariaScore = score == null ? 'Jury score pending' : `Jury score: ${score} out of 100`;
-    const timingsHtml = !juryPending && phaseTimings.length > 0 ? formatPhaseTimingsHtml(phaseTimings) : '';
     return `
       <div class="curve-head">
         <h2 class="card-title">Output quality</h2>
-        <span class="jq-evo tnum">${evoHtml}</span>
+        <span class="jq-evo tnum">${model.evoHtml}</span>
       </div>
       <div class="jq-body">
-        <div class="jq-score" aria-label="${esc(ariaScore)}">
-          <span class="jq-score-val ${scoreTone} tnum">${score == null ? '--' : score}</span>
+        <div class="jq-score" aria-label="${esc(model.ariaScore)}">
+          <span class="jq-score-val ${model.scoreTone} tnum">${model.score == null ? '--' : model.score}</span>
           <span class="jq-score-unit tnum">/100</span>
         </div>
         <div class="jq-sep" aria-hidden="true"></div>
         <div class="jq-pillars">${barsHtml}</div>
       </div>
-      ${timingsHtml}
+      ${model.timingsHtml}
     `;
+  }
+
+  function patchJuryQualityCardInPlace(cardEl, model, opts = {}) {
+    if (!cardEl || !model) return false;
+    const prevScope = cardEl.dataset?.juryScopeKey || '';
+    const scoreValEl = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-score-val') : null;
+    const scoreBoxEl = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-score') : null;
+    const evoEl = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-evo') : null;
+    const pillarEls = typeof cardEl.querySelectorAll === 'function' ? Array.from(cardEl.querySelectorAll('.jq-pillar')) : [];
+    const byKey = new Map();
+    for (const row of pillarEls) {
+      const k = row?.dataset?.pillar || row?.getAttribute?.('data-pillar') || '';
+      const fill = typeof row?.querySelector === 'function' ? row.querySelector('.jq-pillar-fill') : null;
+      const val = typeof row?.querySelector === 'function' ? row.querySelector('.jq-pillar-val') : null;
+      const lbl = typeof row?.querySelector === 'function' ? row.querySelector('.jq-pillar-lbl') : null;
+      if (k && fill && val) byKey.set(k, { row, fill, val, lbl });
+    }
+    const canPatch = Boolean(scoreValEl) && prevScope === model.scopeKey && model.pillars.length > 0 && model.pillars.length === pillarEls.length && model.pillars.every((p) => byKey.has(p.key));
+    if (!canPatch) {
+      cardEl.innerHTML = renderJuryQualityCardHtml(model);
+      if (cardEl.dataset) cardEl.dataset.juryScopeKey = model.scopeKey;
+      const freshVal = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-score-val') : null;
+      if (freshVal?.dataset) freshVal.dataset.scoreNum = model.score == null ? '' : String(model.score);
+      return false;
+    }
+    const reducedMotion = opts.reducedMotion !== undefined ? Boolean(opts.reducedMotion) : prefersReducedMotion();
+    if (scoreBoxEl && scoreBoxEl.getAttribute?.('aria-label') !== model.ariaScore) scoreBoxEl.setAttribute('aria-label', model.ariaScore);
+    if (scoreValEl.classList) {
+      scoreValEl.classList.remove('is-empty', 'is-ok', 'is-warn', 'is-bad');
+      scoreValEl.classList.add(model.scoreTone);
+    }
+    animateJuryScoreEl(scoreValEl, model.score, reducedMotion);
+    if (evoEl && evoEl.innerHTML !== model.evoHtml) evoEl.innerHTML = model.evoHtml;
+    for (const p of model.pillars) {
+      const refs = byKey.get(p.key);
+      if (!refs) continue;
+      const nextTransform = `scaleX(${p.ratioStr})`;
+      if (refs.fill.style && refs.fill.style.transform !== nextTransform) refs.fill.style.transform = nextTransform;
+      if (refs.lbl && refs.lbl.textContent !== p.label) refs.lbl.textContent = p.label;
+      if (refs.val.textContent !== p.valTxt) refs.val.textContent = p.valTxt;
+      if (refs.val.classList) refs.val.classList.toggle('is-empty', p.score == null);
+    }
+    const existingTimings = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-timings') : null;
+    if (!model.timingsHtml) {
+      if (existingTimings && typeof existingTimings.remove === 'function') existingTimings.remove();
+    } else {
+      const innerMatch = model.timingsHtml.match(/^<div[^>]*>([\s\S]*)<\/div>$/i);
+      const innerHtml = innerMatch ? innerMatch[1] : model.timingsHtml;
+      if (existingTimings) {
+        if (existingTimings.innerHTML !== innerHtml) existingTimings.innerHTML = innerHtml;
+      } else if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof cardEl.appendChild === 'function') {
+        const div = document.createElement('div');
+        div.className = 'jq-timings tnum';
+        div.setAttribute('aria-label', 'Phase durations');
+        div.innerHTML = innerHtml;
+        cardEl.appendChild(div);
+      }
+    }
+    return true;
+  }
+
+  function renderJuryQualityCard(exps, verdicts, target, bestMin, preflight, opts = {}) {
+    return renderJuryQualityCardHtml(computeJuryQualityModel(exps, verdicts, target, bestMin, preflight, opts));
   }
 
   function renderVerdictDetailsHtml(v, target) {
@@ -4036,7 +4289,7 @@
         ];
       }),
     ]);
-    if (sig === state.lastJuryHistorySig && section.innerHTML) return;
+    if (sig === state.lastJuryHistorySig && section.childElementCount > 0) return;
     state.lastJuryHistorySig = sig;
 
     const latestRun = runs[0];
@@ -4468,9 +4721,17 @@
     errEl.classList.toggle('hidden', !clean);
   }
 
+  function autoResizeJuryInput() {
+    const inp = $('juryNoteInput');
+    if (!inp) return;
+    inp.style.height = '28px';
+    inp.style.height = `${Math.min(84, Math.max(28, inp.scrollHeight))}px`;
+  }
+
   function resetJuryComposerUi() {
     const inp = $('juryNoteInput');
     if (inp) inp.value = '';
+    autoResizeJuryInput();
     const fileInp = $('juryAttachInput');
     if (fileInp) fileInp.value = '';
     const chatBox = $('juryChatBox');
@@ -4511,6 +4772,9 @@
     const wrap = $('juryPendingAttachments');
     if (!wrap) return;
     const list = state.juryPendingAttachments;
+    const sig = Array.isArray(list) ? list.map((a) => a.localId).join('|') : '';
+    if (sig === state.lastPendingAttsSig) return;
+    state.lastPendingAttsSig = sig;
     if (!Array.isArray(list) || list.length === 0) {
       wrap.classList.add('hidden');
       wrap.innerHTML = '';
@@ -4647,6 +4911,8 @@
     const cap = $('renderLightboxCaption');
     if (cap) cap.textContent = $('juryFinalMeta')?.textContent || 'Final render';
     state.lightboxOpen = true;
+    const appShell = $('appShell');
+    if (appShell) appShell.inert = true;
     lb.classList.remove('hidden');
     lb.hidden = false;
     lb.setAttribute('aria-hidden', 'false');
@@ -4657,6 +4923,8 @@
     const lb = $('renderLightbox');
     const wasOpen = state.lightboxOpen || Boolean(lb && !lb.classList.contains('hidden'));
     state.lightboxOpen = false;
+    const appShell = $('appShell');
+    if (appShell) appShell.inert = false;
     if (lb) {
       lb.classList.add('hidden');
       lb.hidden = true;
@@ -4934,6 +5202,7 @@
       inp.focus();
       const endPos = inp.value.length;
       try { inp.setSelectionRange(endPos, endPos); } catch {}
+      autoResizeJuryInput();
     }
 
     const snapAtt = captureVideoFramePng(videoEl, tc);
@@ -5026,6 +5295,7 @@
         ...(atts.length > 0 ? { attachments: atts } : {}),
       });
       if (inp) inp.value = '';
+      autoResizeJuryInput();
       state.juryPendingAttachments = [];
       state.juryPinnedTimecode = '';
       renderPendingJuryAttachments();
@@ -5084,7 +5354,7 @@
     }
   }
 
-  async function renderJury(snap) {
+  function renderJury(snap) {
     const verdicts = snap.verdicts || [];
     const exps = snap.experiment_log || [];
     const target = snap.target_score || 93;
@@ -5097,36 +5367,44 @@
     const pendingLabel =
       snap.status === 'running' ? 'Pending' : 'No jury yet';
 
-    $('juryCurveCard').innerHTML = renderJuryQualityCard(
+    const curveModel = computeJuryQualityModel(
       exps,
       verdicts,
       target,
       snap.best_min_score,
       snap.preflight,
       {
+        runId: snap.latest_run_id || snap.run_id || state.runId || '',
         juryPending: noCurrentJury,
         pendingLabel,
         latestRunId: snap.latest_run_id || null,
         phaseTimings: snap.phase_timings || [],
       }
     );
+    const curveCardEl = $('juryCurveCard');
+    if (curveCardEl && curveModel.sig !== state.lastJuryCurveHtml) {
+      state.lastJuryCurveHtml = curveModel.sig;
+      patchJuryQualityCardInPlace(curveCardEl, curveModel);
+    }
 
     renderFinalRender(snap);
 
+    const tlEl = $('juryTimeline');
+    let tlEmpty = false;
+    let tlHtml = '';
     if (verdicts.length === 0) {
       const livePartials = Array.isArray(snap.live_partial_verdicts) ? snap.live_partial_verdicts : [];
       const currentJudges = (snap.agents || []).filter(
         (a) => !a.is_historical && !a.is_planned && isJudgeAgent(a)
       );
       if (currentJudges.length > 0 || livePartials.length > 0) {
-        $('juryTimeline').classList.remove('is-empty');
         const rows = currentJudges.length > 0 ? currentJudges : livePartials.map((p, idx) => ({
           id: `partial_j_${idx}`,
           role: p.judge,
           status: 'done',
           conversation_id: p.conversation_id || '',
         }));
-        $('juryTimeline').innerHTML = rows
+        tlHtml = rows
           .map((ag) => {
             const isWorking = isAgentActivelyRunning(ag, snap);
             const isCancelledJudge = snap.status === 'cancelled' && !isWorking && ag.status !== 'done';
@@ -5161,7 +5439,7 @@
               <article class="tl-item">
                 <span class="tl-dot ${dotCls}" aria-hidden="true"></span>
                 <div class="tl-card">
-                  <div class="tl-row" style="cursor:default">
+                  <div class="tl-row is-static">
                     <span class="row-tile ${isWorking ? 'is-working' : ''}" style="background:${esc(jm.tile)}">
                       ${mascotMediaHtml(jm, jm.shortRole)}
                       ${isWorking ? '<span class="row-dot running"></span>' : ''}
@@ -5178,8 +5456,8 @@
           })
           .join('');
       } else {
-        $('juryTimeline').classList.add('is-empty');
-        $('juryTimeline').innerHTML =
+        tlEmpty = true;
+        tlHtml =
           snap.status === 'cancelled'
             ? '<div class="wait-card">Run cancelled before Jury evaluation.</div>'
             : snap.status === 'done' && snap.current_run_jury_done === false
@@ -5187,8 +5465,7 @@
               : '<div class="wait-card">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
       }
     } else {
-      $('juryTimeline').classList.remove('is-empty');
-      $('juryTimeline').innerHTML = verdicts
+      tlHtml = verdicts
         .map((v, idx) => {
           const sc = Number(v.score || 0);
           const issues = cleanTextList(v.blocking_issues);
@@ -5249,6 +5526,11 @@
           `;
         })
         .join('');
+    }
+    tlEl.classList.toggle('is-empty', tlEmpty);
+    if (tlHtml !== state.lastJuryTimelineHtml) {
+      state.lastJuryTimelineHtml = tlHtml;
+      tlEl.innerHTML = tlHtml;
     }
 
     renderJuryHistoryBubble(snap);
@@ -5441,11 +5723,15 @@
           state.lastGoalSig = '';
           state.lastGroupsStructSig = '';
           state.lastMembersStructSig = '';
+          state.lastJuryCurveHtml = '';
+          if ($('juryCurveCard')?.dataset) delete $('juryCurveCard').dataset.juryScopeKey;
+          state.lastJuryTimelineHtml = '';
           state.seenFinalRenderRev = '';
           state.selectedFinalRenderId = '';
           state.lastFinalRenderKey = '';
           state.lastFinalRenderSwitchSig = '';
           state.lastJuryNotesSig = '';
+          state.lastPendingAttsSig = '';
           state.juryPendingAttachments = [];
           state.juryPinnedTimecode = '';
           closeRenderLightbox(false);
@@ -5467,7 +5753,7 @@
         renderAgentGroups(snap);
         renderMembersTab(snap);
         if (graphCtrl) graphCtrl.update(snap);
-        await renderJury(snap);
+        renderJury(snap);
         applyFocusVisibility();
         syncVisibleVideos();
         bgNotifier.observe(snap);
@@ -5633,7 +5919,7 @@
           state.lastMembersHtml = '';
           renderMembersTab(state.snap);
           requestAnimationFrame(() => {
-            $('membersRoot')?.querySelector(`[data-row-wrap="${CSS.escape(matched.id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            $('membersRoot')?.querySelector(`[data-row-wrap="${CSS.escape(matched.id)}"]`)?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
           });
         }
       }
@@ -5773,7 +6059,7 @@
         try {
           videoEl.currentTime = sec;
           syncPinTimeButtonLabel();
-          videoEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          videoEl.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
         } catch {
           // ignore seek errors before metadata loads
         }
@@ -5815,6 +6101,7 @@
 
   $('juryNoteInput')?.addEventListener('input', () => {
     setJuryChatError('');
+    autoResizeJuryInput();
     updateJurySendButtonState();
   });
 
@@ -6048,6 +6335,9 @@
     createFocusCrossfadeScheduler,
     applyFocusCrossfade,
     createBackgroundNotifier,
+    computeJuryQualityModel,
+    patchJuryQualityCardInPlace,
+    renderJuryQualityCard,
     esc,
     mascotSrc,
     VALID_MASCOT_KEYS: Array.from(VALID_MASCOT_KEYS),

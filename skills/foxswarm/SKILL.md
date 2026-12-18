@@ -9,7 +9,7 @@ description: >
   media edit (never auto-launch on a brand-new conversation).
 license: MIT
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   author: FoxSwarm
 ---
 
@@ -24,19 +24,19 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 - **Brand-New Conversations (Opt-In Only):** NEVER auto-launch FoxSwarm unprompted on a brand-new conversation where `/foxswarm` was not invoked.
 - **Systematic Jury Rule (Adaptive Team Sizing):** Once `/foxswarm` is active in a conversation, EVERY follow-up build, UI, feature, bug-fix, design, visual, or media edit in that same conversation (even without repeating `/foxswarm`) MUST launch `run_workflow`: use **Focused Mode** (`execution_mode="focused"`: 1 Specialist + 2 Independent Judges) for tiny single-component tweaks, or **Full Swarm** (`execution_mode="auto"`: 2 to 50+ parallel builders + Lead Integrator + Jury) for medium/large tasks. Skip `run_workflow` only for pure verbal Q&A, explanations, or Git/PR ops (solo Orchestrator).
 - **Zero Heavy Pre-Launch Work (Instant Turn-1 Dispatch):** NEVER spend 30s to 2 min in the parent Orchestrator extracting `.mp4` frames via FFmpeg, calling `60fps`/`Mobbin`/`Context7` MCPs, or reading many files before calling `run_workflow`. Call `run_workflow` immediately on Turn 1, passing uploaded video/image paths directly in `task` so FoxSwarm sub-agents perform reconnaissance in clean isolated contexts right away.
-- **Zero Post-Jury Re-Audit:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Specialist, Lead Integrator, and Jury.
+- **Zero Post-Jury Re-Audit:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Specialist, Lead Integrator, and Jury; if cancelled, failed, or blockers remain, report the exact status and remaining blockers.
 - **Mandatory t=0s Reformulated Goal:** On every `run_workflow` call (initial or follow-up), ALWAYS pass a crisp 4-8 word `goal_title` and `<= 14` word `goal_subtitle` in `Args` at `t=0s` (never echo raw conversational chat text).
 
 ## Core Architecture
 
 1. **Guaranteed Reframe + Sharpen, Focused Mode, Direct Disjoint Builders & RAM-Only Scaling:**
-   - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
+   - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, `must_haves`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
    - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs 0-token preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
    - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 18` disjoint / `> 10` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts`; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
    - Every sub-agent receives a plain-text Contractor Memo with Must-Haves, Verification Checks, Look-Dev, and Scoped Contracts inlined on Turn 1 (`runs/<run_id>/brief.md` stays optional deep reference; lossless handoffs live in `runs/<run_id>/tracks/track_X.md`, `group_p<pass>_g<idx>.md`, `champion_r<n>.md`).
-   - Mid-run user messages in the chat are polled automatically before synthesis and improvement rounds (`Live User Follow-Up Steering`).
+   - Mid-run user messages (`Live User Follow-Up Steering`) and scoped visual Jury notes (`jury_notes.jsonl`) are injected automatically into synthesis, Jury, and improvement rounds.
 
 3. **Anti-Hang Watchdog, 0-Token Probes, Independent Jury & Automatic Rollback:**
    - Active stall watchdog monitors real transcript progress and enforces per-agent/per-command timeouts; if a worker freezes silently, it cancels cleanly, retries once, or lets Lead Integrator take over the missing module without blocking peers.

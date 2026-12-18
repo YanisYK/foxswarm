@@ -25,7 +25,7 @@
     <img src="https://img.shields.io/github/stars/YanisYK/foxswarm?style=flat-square&color=F5A623&label=Stars" alt="GitHub Stars" />
   </a>
   <a href="CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Release-v1.1.0-181A1F?style=flat-square" alt="Release v1.1.0" />
+    <img src="https://img.shields.io/badge/Release-v1.2.0-181A1F?style=flat-square" alt="Release v1.2.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-5FB878?style=flat-square" alt="MIT License" />
@@ -91,12 +91,12 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 
 ## Live Monitor
 
-FoxSwarm ships a visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same snapshot engine (`shared/`) with live SSE push (`GET /api/stream` in HTTP mode), HTTP `206` Range video streaming, CSRF-protected live Jury feedback notes, and ETag-based change detection.
+FoxSwarm ships a visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same snapshot engine (`shared/`) with a Shared SSE Watcher Hub (`GET /api/stream` in HTTP mode), incremental snapshot deltas (`sinceEtag` with full-snapshot fallback), HTTP `206` Range video streaming, CSRF-protected live Jury feedback notes, and ETag-based change detection.
 
-- **Overview**: Single-surface Dynamic Island status pill ranking **Needs you** (#1) > native macOS Option C **Final render ready** alert (#2, crisp `"Render ready"` compact state, expanded `"Final render ready"` + `"Open Jury"` link, per-revision acknowledgment) > active running agent (#3), enlarged pixel mascots with strict solo-turn mascot fidelity (solo Orchestrator steps stay on the Director mascot rather than guessing specialist roles from keywords), calm **Recovered by Integrator** task tracking, and 1-click links into active agent transcripts.
+- **Overview**: Single-surface Option C Dynamic Island ranking **Needs you** (#1, amber dot + `"Needs you"` | `Chat` chevron, expanded `"Action needed"` + `"Open chat"` cue) > **Final render ready** (#2, emerald dot + `"Render ready"` | `Jury` chevron, expanded `"Final render ready"` + `"Open Jury"` cue, per-revision acknowledgment) > active running agent (#3), both sharing the native 220px monochrome silhouette with zero nested pills, plus enlarged pixel mascots with strict solo-turn mascot fidelity, calm **Recovered by Integrator** task tracking, and 1-click links into active agent transcripts.
 - **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) with **Needs you** agents pinned first and wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
-- **Graph (`Steps` & `Network`)**: Switch between a 4-lane pipeline flow with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
-- **Jury**: Visual-only **Final Render** viewer (HTTP `206` Range video player + image lightbox, strictly hidden on pure-code runs), scoped live **Jury feedback chat** with image attachments and video timecode pins (open only while a visual run is actively in Jury or Improver stages), current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
+- **Graph (`Steps` & `Network`)**: Switch between a 5-lane pipeline flow (`Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
+- **Jury**: Visual-only **Final Render** viewer (HTTP `206` Range video player + image lightbox, strictly hidden on pure-code runs), scoped live **Jury feedback chat** with image attachments and video timecode pins (open only while a visual run is actively in Jury or Improver stages), smooth in-place 366ms Jury score and pillar bar transitions (`prefers-reduced-motion` safe), current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
 
 <p align="center">
   <img src="marketing/github/four-tabs-overview.png" alt="FoxSwarm four-tab monitor showing Overview, Members, Graph, and Jury views" width="100%" />
@@ -202,7 +202,7 @@ foxswarm/
 ├── ui/                          # Zero-framework UI sources & single-file bundle builder
 ├── assets/                      # Brand SVG logo & pixel mascots (11 animated + 1 static awake, 11 sleeping; 23 WebP sprites)
 ├── tests/                       # Automated Node.js backend & UI invariant test suite
-├── docs/                        # Architecture & workflow stage specifications
+├── docs/                        # Architecture, workflow stages & troubleshooting guides
 └── marketing/                   # Launch visuals for GitHub & social previews
 ```
 

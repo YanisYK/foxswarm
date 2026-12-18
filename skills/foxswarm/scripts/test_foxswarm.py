@@ -1957,6 +1957,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                         await asyncio.sleep(30)
                     elif self.role in hang_once and "Recovery Mode:" not in (self.prompt or ""):
                         await asyncio.sleep(30)
+                    on_await = ov.get("on_await")
+                    if callable(on_await):
+                        await on_await(self)
                     return self._reply()
                 return _go().__await__()
 
@@ -1989,7 +1992,16 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             latest = json.load(f)
         with open(os.path.join(rdir, "brief.md"), encoding="utf-8") as f:
             brief_txt = f.read()
-        return {"result": res, "calls": calls, "events": events, "state": state, "latest": latest, "brief_txt": brief_txt, "run_dir": rdir}
+        poller = ns.get("transcript_poller")
+        return {
+            "result": res, "calls": calls, "events": events, "state": state, "latest": latest,
+            "brief_txt": brief_txt, "run_dir": rdir,
+            "poller_closed": bool(getattr(poller, "_closed", False)),
+            "poller_task": getattr(poller, "_task", None),
+            "poller_batch_scans": int(getattr(poller, "batch_scan_count", 0) or 0),
+            "poller_max_batch": int(getattr(poller, "max_batch_size", 0) or 0),
+            "poller_ticks": int(getattr(poller, "tick_count", 0) or 0),
+        }
 
     def test_30_fast_start_and_legacy_stage1_workflow_execution(self):
         tmp_runs = tempfile.mkdtemp(prefix="foxswarm_wf_e2e_")
@@ -3994,6 +4006,344 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             os.chdir(orig_cwd)
             shutil.rmtree(tmp_ws, ignore_errors=True)
             shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_52_engine_audit_watchdog_prompts_focused_and_reliability(self):
+        # 1. Watchdog initial-think grace, heavy-media judge, Focused boost, override parity
+        t_j = arena_core.resolve_agent_timeouts("stage_3_r1_judge", ["apps_web_ui"])
+        t_jv = arena_core.resolve_agent_timeouts("stage_3_r1_judge", ["video_motion"])
+        t_c = arena_core.resolve_agent_timeouts("stage_2_compete", ["apps_web_ui"])
+        t_f = arena_core.resolve_agent_timeouts("stage_2_compete", ["apps_web_ui"], is_focused=True)
+        self.assertGreater(t_j["initial_think_timeout_s"], t_j["stall_timeout_s"])
+        self.assertGreater(t_jv["stall_timeout_s"], t_j["stall_timeout_s"])
+        self.assertGreater(t_f["stall_timeout_s"], t_c["stall_timeout_s"])
+        t_ov = arena_core.resolve_agent_timeouts("stage_2_compete", stall_override=0.25, hard_override=0.5)
+        self.assertEqual(t_ov["initial_think_timeout_s"], 0.25)
+
+        # 2. RAM wave override safety, word-boundary animation task check, 18-track ultra-dense index
+        self.assertEqual(arena_core.compute_optimal_wave_size(12, False, 4.0, override=""), 12)
+        self.assertEqual(arena_core.compute_optimal_wave_size(12, False, 4.0, override="bad"), 12)
+        self.assertFalse(arena_core.is_animation_quality_task("Build a promotion banner gift card page"))
+        self.assertTrue(arena_core.is_animation_quality_task("Build a fluid 60fps sprite animation"))
+        entries_18 = [
+            {"index": i, "angle_name": f"Mod {i}", "summary": "Implemented module cleanly." * 3, "key_decisions": ["D1", "D2"], "file_path": f"/tmp/tracks/track_{i}.md", "char_count": 420}
+            for i in range(1, 19)
+        ]
+        idx_18 = arena_core.format_track_index_for_prompt(entries_18, heading_prefix="Builder Report")
+        self.assertLess(len(idx_18.encode("utf-8")), 4200)
+        self.assertIn("track_18.md", idx_18)
+        self.assertNotIn("Key decisions:", idx_18)
+
+        # 3. Transcript tag cache invalidation + transcript_full.jsonl progress + anonymous jury note ID sync
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t52_brain_")
+        tmp_run = tempfile.mkdtemp(prefix="foxswarm_t52_run_")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t52_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t52_runs_")
+        orig_cwd = os.getcwd()
+        try:
+            cid = "c1112222-3333-4444-5555-666677778899"
+            tr_dir = os.path.join(tmp_brain, cid, ".system_generated", "logs")
+            os.makedirs(tr_dir, exist_ok=True)
+            tr_p = os.path.join(tr_dir, "transcript.jsonl")
+            full_p = os.path.join(tr_dir, "transcript_full.jsonl")
+            with open(tr_p, "w", encoding="utf-8") as f:
+                f.write('{"type":"USER_INPUT","content":"[ARENA_TAG run=r52 agent=a1]"}\n')
+            self.assertEqual(os.path.realpath(arena_core.find_agent_transcript_file("r52", "a1", brain_dir=tmp_brain)), os.path.realpath(tr_p))
+            s1 = arena_core.read_transcript_progress_signature(tr_p)
+            with open(full_p, "w", encoding="utf-8") as f:
+                f.write('{"type":"PLANNER_RESPONSE","content":"step"}\n')
+            self.assertNotEqual(s1, arena_core.read_transcript_progress_signature(tr_p))
+
+            with open(os.path.join(tmp_run, "jury_notes.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"text": "Fix header contrast", "status": "queued"}) + "\n")
+            loaded = arena_core.load_jury_notes(tmp_run)
+            self.assertEqual(loaded[0]["id"], "note_1")
+            self.assertEqual(arena_core.mark_jury_notes_status(tmp_run, ["note_1"], "resolved"), 1)
+            self.assertEqual(arena_core.load_jury_notes(tmp_run)[0]["status"], "resolved")
+            self.assertIn("blocking issue", arena_core.format_jury_notes_block([{"id": "n1", "text": "Fix", "status": "queued"}]).lower())
+
+            # 4. E2E Focused Mode: scoped non-Git backup, zero prompt contradictions, Round 2 scope + DISCARD render refresh
+            target_py = os.path.join(tmp_ws, "target.py")
+            untouched_py = os.path.join(tmp_ws, "untouched.py")
+            hero_png = os.path.join(tmp_ws, "hero_final.png")
+            with open(target_py, "w", encoding="utf-8") as f:
+                f.write("V = 1\n")
+            with open(untouched_py, "w", encoding="utf-8") as f:
+                f.write("U = 1\n")
+            with open(hero_png, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x01" * 32)
+
+            def _on_rep(key, _role, _rid, rep):
+                if key.startswith("stage_2_compete"):
+                    rep["files_touched"] = ["target.py"]
+                    rep["rendered_artifacts"] = [hero_png]
+                elif "improve" in key:
+                    with open(hero_png, "wb") as f:
+                        f.write(b"\x89PNG\r\n\x1a\n" + b"\x99" * 96)
+                    rep["files_touched"] = ["target.py"]
+                    rep["rendered_artifacts"] = [hero_png]
+
+            os.chdir(tmp_ws)
+            r = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Update target.py in focused mode cleanly",
+                    "studios": "apps_web_ui",
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": True,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                    "tracks": [{"name": "Target", "strategy": "Update target.py", "owned_scope": "target.py, hero_final.png", "do_not_touch": "untouched.py", "deliverable_contract": "Update target.py and hero_final.png."}],
+                },
+                stub_overrides={"judge_scores": [88, 70], "on_stage_reply": _on_rep},
+            )
+            self.assertFalse(r["result"]["visual_ab_enabled"])
+            self.assertTrue(os.path.isdir(os.path.join(r["run_dir"], "backups", "pre_run_focused")))
+            self.assertFalse(os.path.isfile(os.path.join(r["run_dir"], "backups", "pre_run_focused", "untouched.py")))
+            spec_c = next(c for c in r["calls"] if c["key"].startswith("stage_2_compete"))
+            imp_c = next(c for c in r["calls"] if c["key"].startswith("stage_3_r1_improve"))
+            tech_sys = next(c for c in r["calls"] if c["key"] == "stage_3_tech_judge")
+            bench_c = next(c for c in r["calls"] if c["key"].startswith("stage_3_r1_judge") and "Benchmark" in c["role"])
+            self.assertIn("sole specialist", spec_c["prompt"])
+            self.assertNotIn("concurrent workers", spec_c["prompt"])
+            self.assertIn("Do not touch: untouched.py", imp_c["prompt"])
+            self.assertIn("world_benchmark_passed", tech_sys["prompt"])
+            self.assertIn("concrete_proof_verified", bench_c["prompt"])
+            fr_evs = [e["data"] for e in r["events"] if e["type"] == "final_render_ready"]
+            self.assertTrue(any(ev.get("stage_id") == "stage_3_r2_rollback" for ev in fr_evs))
+        finally:
+            os.chdir(orig_cwd)
+            for d in (tmp_brain, tmp_run, tmp_ws, tmp_runs):
+                shutil.rmtree(d, ignore_errors=True)
+
+
+
+    def test_53_incremental_preflight_cache_and_shared_transcript_poller(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t53_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t53_runs_")
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t53_brain_")
+        orig_cwd, orig_sub, orig_which = os.getcwd(), arena_core.run_subprocess_bounded, shutil.which
+        orig_node, orig_scandir, orig_batch = arena_core._resolve_stable_node_exe, os.scandir, arena_core.scan_agent_transcripts_batch
+        try:
+            # 1. Incremental probe_cache: hit on unchanged, invalidate on edit/HTML dep/prior failure, None backward-compat
+            files_map = {
+                "clean.py": "def ok(x):\n    return x + 1\n",
+                "clean.mjs": "export const OK = 1;\n",
+                "clean.json": '{"ok": true}\n',
+                "app.js": "window.__ok = 1;\n",
+                "index.html": '<!doctype html><script src="app.js"></script><p>ok</p>\n',
+                "broken.py": "def broken(:\n    pass\n",
+                "bad.mjs": "export function broken( {\n",
+            }
+            for fn, txt in files_map.items():
+                with open(os.path.join(tmp_ws, fn), "w", encoding="utf-8") as f:
+                    f.write(txt)
+            with open(os.path.join(tmp_ws, "clip.mp4"), "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x01" * 32)
+            with open(os.path.join(tmp_ws, "bad_clip.mp4"), "wb") as f:
+                f.write(b"CORRUPT")
+            has_pil = False
+            try:
+                from PIL import Image
+                f24 = [Image.new("RGBA", (16, 16), (0, (i * 10) % 255, 200, 255)) for i in range(24)]
+                f24[0].save(os.path.join(tmp_ws, "fluid.webp"), format="WEBP", save_all=True, append_images=f24[1:], duration=42, loop=0)
+                f4 = [Image.new("RGBA", (16, 16), (255, i * 50, 0, 255)) for i in range(4)]
+                f4[0].save(os.path.join(tmp_ws, "choppy.webp"), format="WEBP", save_all=True, append_images=f4[1:], duration=260, loop=0)
+                has_pil = True
+            except Exception:
+                pass
+
+            sub_calls = {"ruff": 0, "node": 0, "web": 0, "ffprobe": 0, "ffmpeg": 0}
+            shutil.which = lambda n: f"fake_{n}" if n in ("ruff", "ffprobe", "ffmpeg") else orig_which(n)
+            arena_core._resolve_stable_node_exe = lambda: "fake_node"
+
+            def _fake_sub(cmd, **kw):
+                exe = str(cmd[0])
+                if exe == "fake_ruff":
+                    sub_calls["ruff"] += 1
+                    bads = [c for c in cmd[5:] if os.path.basename(c) == "broken.py"]
+                    return subprocess.CompletedProcess(cmd, 1, f"{bads[0]}:1:12: E999 SyntaxError\n", "") if bads else subprocess.CompletedProcess(cmd, 0, "", "")
+                if exe == "fake_node":
+                    sub_calls["node"] += 1
+                    with open(cmd[-1], encoding="utf-8") as _nf:
+                        txt = _nf.read()
+                    return subprocess.CompletedProcess(cmd, 1, "", "SyntaxError") if ("broken(" in txt or "SYNTAX_ERR(" in txt) else subprocess.CompletedProcess(cmd, 0, "", "")
+                if "-c" in cmd and "sync_playwright" in str(cmd[-1]):
+                    sub_calls["web"] += 1
+                    pl = json.loads(kw.get("input_data") or "{}")
+                    vps = {"420px": {"scroll_width": 420, "inner_width": 420, "overflow_px": 0, "has_overflow": False}, "1280px": {"scroll_width": 1280, "inner_width": 1280, "overflow_px": 0, "has_overflow": False}}
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ok", "reason": "", "files": [{"path": it["raw"], "url": "http://127.0.0.1:1/" + it["raw"], "viewports": vps} for it in pl.get("files") or []], "console_errors": [], "page_errors": [], "horizontal_overflow": [], "severe_overflow_hits": []}), "")
+                if exe == "fake_ffprobe":
+                    sub_calls["ffprobe"] += 1
+                    if os.path.basename(cmd[-1]) == "bad_clip.mp4":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Invalid data")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"format": {"duration": "2.0"}, "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720, "avg_frame_rate": "30/1", "nb_frames": "60"}, {"codec_type": "audio", "codec_name": "aac"}]}), "")
+                if exe == "fake_ffmpeg":
+                    sub_calls["ffmpeg"] += 1
+                    return subprocess.CompletedProcess(cmd, 0, "", "Integrated loudness:\n  I:         -14.2 LUFS\n")
+                return orig_sub(cmd, **kw)
+
+            arena_core.run_subprocess_bounded = _fake_sub
+            clean_files = ["clean.py", "clean.mjs", "clean.json", "index.html", "clip.mp4"] + (["fluid.webp"] if has_pil else [])
+
+            p_n1 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=clean_files, raw_task="fluid 60fps animation", probe_cache=None)
+            c_n1 = dict(sub_calls)
+            p_n2 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=clean_files, raw_task="fluid 60fps animation", probe_cache=None)
+            self.assertFalse(p_n1["probe_cache_stats"]["enabled"])
+            self.assertEqual(p_n2["probe_cache_stats"]["hits"], 0)
+            self.assertGreater(sub_calls["node"], c_n1["node"])
+
+            cache, sub_calls = {}, {k: 0 for k in sub_calls}
+            p_r1 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=clean_files, raw_task="fluid 60fps animation", probe_cache=cache)
+            r1_c = dict(sub_calls)
+            self.assertEqual((r1_c["ruff"], r1_c["node"], r1_c["web"], r1_c["ffmpeg"]), (1, 1, 1, 1))
+            p_r2 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=clean_files, raw_task="fluid 60fps animation", probe_cache=cache)
+            self.assertEqual(sub_calls, r1_c)
+            self.assertEqual(p_r2["probe_cache_stats"]["misses"], 0)
+            self.assertGreaterEqual(p_r2["probe_cache_stats"]["hits"], 8)
+            self.assertEqual(p_r2["files_checked_count"], p_r1["files_checked_count"])
+
+            with open(os.path.join(tmp_ws, "clean.mjs"), "w", encoding="utf-8") as f:
+                f.write("export function SYNTAX_ERR( {\n")
+            with open(os.path.join(tmp_ws, "app.js"), "w", encoding="utf-8") as f:
+                f.write("window.__ok = 2; // modified local dep\n")
+            p_r3 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=clean_files, raw_task="fluid 60fps animation", probe_cache=cache)
+            self.assertEqual((sub_calls["ruff"], sub_calls["ffmpeg"]), (r1_c["ruff"], r1_c["ffmpeg"]))
+            self.assertEqual((sub_calls["node"], sub_calls["web"]), (r1_c["node"] + 1, r1_c["web"] + 1))
+            self.assertEqual(len(p_r3["static_checks"]["js_syntax_errors"]), 1)
+
+            fail_cache, sub_calls = {}, {k: 0 for k in sub_calls}
+            fail_files = ["broken.py", "bad.mjs", "bad_clip.mp4"] + (["choppy.webp"] if has_pil else [])
+            pf_f1 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=fail_files, raw_task="fluid 60fps animation", probe_cache=fail_cache)
+            f1_c = dict(sub_calls)
+            pf_f2 = arena_core.run_local_preflight_probes(tmp_ws, files_touched=fail_files, raw_task="fluid 60fps animation", probe_cache=fail_cache)
+            self.assertEqual(pf_f2["probe_cache_stats"]["hits"], 0)
+            self.assertEqual((sub_calls["ruff"], sub_calls["node"]), (f1_c["ruff"] + 1, f1_c["node"] + 1))
+            self.assertGreater(sub_calls["ffprobe"], f1_c["ffprobe"])
+            self.assertEqual(len(pf_f1["static_checks"]["py_syntax_errors"]), 1)
+            if has_pil:
+                self.assertEqual(len(pf_f2["animation_quality"]["low_fps_hits"]), 1)
+
+            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded = orig_which, orig_node, orig_sub
+
+            # 2. E2E Stage 3: Round 2 cache reuse + DISCARD rollback clears preflight_probe_cache before Round 3
+            stable_mjs, evolving_py = os.path.join(tmp_ws, "stable.mjs"), os.path.join(tmp_ws, "evolving.py")
+            with open(stable_mjs, "w", encoding="utf-8") as f:
+                f.write("export const STABLE = 42;\n")
+            with open(evolving_py, "w", encoding="utf-8") as f:
+                f.write("VAL = 1\n")
+
+            def _on_stage_cache(key, _role, _rid, rep):
+                if key.startswith("stage_2_compete"):
+                    rep["files_touched"] = ["stable.mjs", "evolving.py"]
+                elif key.startswith("stage_3_r1_improve"):
+                    with open(evolving_py, "w", encoding="utf-8") as f:
+                        f.write("VAL = 2  # regressed r2\n")
+                    rep["files_touched"] = ["stable.mjs", "evolving.py"]
+                elif key.startswith("stage_3_r2_improve"):
+                    with open(evolving_py, "w", encoding="utf-8") as f:
+                        f.write("VAL = 3  # fixed r3\n")
+                    rep["files_touched"] = ["stable.mjs", "evolving.py"]
+
+            os.chdir(tmp_ws)
+            r_c = self._run_workflow_harness(
+                {**self._sharpened_fast_fields(), "task": "Verify Stage 3 preflight cache and DISCARD rollback", "studios": "code_strategy", "apply_to_workspace": True, "git_safety": False, "backup_safety": True, "save_memory": False, "use_trajectory": False, "judges_count": 1, "max_rounds": 3, "runs_dir": tmp_runs, "brain_dir": tmp_brain, "tracks": [{"name": "CoreMod", "strategy": "Update evolving.py", "owned_scope": "stable.mjs, evolving.py", "deliverable_contract": "Verify both files."}]},
+                stub_overrides={"judge_scores": [84, 70, 96], "on_stage_reply": _on_stage_cache},
+            )
+            pf_evs = [e["data"] for e in r_c["events"] if e["type"] == "preflight_done"]
+            self.assertEqual((len(pf_evs), pf_evs[0]["probe_cache_stats"]["hits"], r_c["result"]["experiment_log"][1]["decision"], pf_evs[2]["probe_cache_stats"]["hits"]), (3, 0, "DISCARD", 0))
+            self.assertGreaterEqual(pf_evs[1]["probe_cache_stats"]["by_probe"]["text_scan"]["hits"], 1)
+            self.assertTrue(r_c["poller_closed"] and r_c["poller_task"] is None)
+
+            # 3. SharedTranscriptPoller O(1) single-scan dispatch across 6 concurrent waiters + transcript_full.jsonl + stall + init_think + cancel
+            real_b = os.path.normcase(os.path.realpath(tmp_brain))
+            metrics = {"scandir": 0, "max_batch": 0}
+
+            def _cnt_scandir(path="."):
+                try:
+                    if os.path.normcase(os.path.realpath(path)) == real_b:
+                        metrics["scandir"] += 1
+                except OSError:
+                    pass
+                return orig_scandir(path)
+
+            def _cnt_batch(rid, reqs, **kw):
+                metrics["max_batch"] = max(metrics["max_batch"], len(reqs))
+                return orig_batch(rid, reqs, **kw)
+
+            os.scandir, arena_core.scan_agent_transcripts_batch = _cnt_scandir, _cnt_batch
+
+            async def _on_await(st):
+                m = re.search(r"\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\]]+)\]", st.prompt or "")
+                if not m or not m.group(2).startswith("stage_2_compete"):
+                    return
+                rid, akey = m.group(1), m.group(2)
+                st.conversation_id = "unmapped-conv-id"
+                td = os.path.join(tmp_brain, f"c53-{akey.replace('_', '-')}", ".system_generated", "logs")
+                os.makedirs(td, exist_ok=True)
+                with open(os.path.join(td, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "USER_INPUT", "content": f"[ARENA_TAG run={rid} agent={akey}]"}) + "\n")
+                if "TrackProgress" in st.role:
+                    for step in range(5):
+                        await asyncio.sleep(0.065)
+                        with open(os.path.join(td, "transcript_full.jsonl"), "a", encoding="utf-8") as f:
+                            f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": f"hb {step}"}) + "\n")
+                elif "TrackStall" in st.role and "Recovery Mode:" not in (st.prompt or ""):
+                    await asyncio.sleep(30)
+                else:
+                    await asyncio.sleep(0.14)
+
+            tracks6 = [{"name": n, "strategy": f"S {n}", "owned_scope": f"{n.lower()}.py", "deliverable_contract": f"Ship {n}."} for n in ("TrackA", "TrackB", "TrackC", "TrackD", "TrackProgress", "TrackStall")]
+            r_p = self._run_workflow_harness(
+                {**self._sharpened_fast_fields(), "task": "Run 6 concurrent agents under SharedTranscriptPoller", "studios": "code_strategy", "apply_to_workspace": False, "git_safety": False, "save_memory": False, "use_trajectory": False, "judges_count": 1, "max_rounds": 1, "runs_dir": tmp_runs, "brain_dir": tmp_brain, "agent_stall_timeout_s": 0.22, "agent_hard_timeout_s": 1.2, "agent_watchdog_poll_s": 0.05, "tracks": tracks6},
+                stub_overrides={"judge_scores": [96], "on_await": _on_await},
+            )
+            self.assertEqual(r_p["result"]["competitors_succeeded"], 6)
+            self.assertGreaterEqual(r_p["poller_max_batch"], 6)
+            self.assertGreaterEqual(metrics["scandir"], 1, f"Expected real brain_dir scandir to execute, got {metrics}")
+            self.assertLessEqual(metrics["scandir"], 3, f"Expected O(1) scans across 6 waiters, got {metrics}")
+            fin_p = next(e["data"] for e in r_p["events"] if e["type"] == "agent_finished" and "TrackProgress" in str(e["data"].get("role")))
+            fin_s = next(e["data"] for e in r_p["events"] if e["type"] == "agent_finished" and "TrackStall" in str(e["data"].get("role")))
+            self.assertTrue(fin_p["ok"] and "recovered_from_stall" not in fin_p)
+            self.assertTrue(fin_s["ok"] and fin_s.get("recovered_from_stall") is True)
+            self.assertTrue(r_p["poller_closed"] and r_p["poller_task"] is None)
+
+            with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as _wf_f:
+                wf_src = _wf_f.read()
+            wf_ast = ast.parse("async def _wf():\n" + "\n".join("    " + ln for ln in wf_src.splitlines()))
+            defs = [n for n in wf_ast.body[0].body if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef)) and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")]
+            ns_p = {"asyncio": asyncio, "time": time, "arena_core": arena_core, "active_studios": ["code_strategy"], "agent_stall_timeout_override": None, "agent_hard_timeout_override": None, "agent_watchdog_poll_override": None}
+            exec(compile(ast.Module(body=defs, type_ignores=[]), "foxswarm_workflow.py", "exec"), ns_p, ns_p)
+            it_dir = os.path.join(tmp_brain, "c5311111-2222-3333-4444-555566667777", ".system_generated", "logs")
+            os.makedirs(it_dir, exist_ok=True)
+            with open(os.path.join(it_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t53_it agent=a_init]"}) + "\n")
+
+            async def _check_init_and_cancel():
+                pol = ns_p["SharedTranscriptPoller"](run_id="run_t53_it", brain_dir=tmp_brain)
+                ns_p["transcript_poller"], aw = pol, ns_p["await_with_stall_watchdog"]
+                async def _ok():
+                    await asyncio.sleep(0.18)
+                    return "INIT_OK"
+                self.assertEqual(await aw(_ok(), "stage_2_compete", "InitAgent", "a_init", stall_timeout_s=0.11, initial_think_timeout_s=0.28, hard_timeout_s=1.0, poll_interval_s=0.04, poller=pol), "INIT_OK")
+                tc = asyncio.create_task(aw(asyncio.sleep(30), "stage_2_compete", "CancelAgent", "a_cancel", stall_timeout_s=5.0, hard_timeout_s=10.0, poll_interval_s=0.04, poller=pol))
+                await asyncio.sleep(0.05)
+                self.assertIsNotNone(pol._task)
+                tc.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await tc
+                await pol.aclose()
+                self.assertTrue(pol._closed and pol._task is None and not pol._waiters)
+
+            asyncio.run(_check_init_and_cancel())
+        finally:
+            os.chdir(orig_cwd)
+            shutil.which, arena_core._resolve_stable_node_exe, arena_core.run_subprocess_bounded = orig_which, orig_node, orig_sub
+            os.scandir, arena_core.scan_agent_transcripts_batch = orig_scandir, orig_batch
+            for d in (tmp_ws, tmp_runs, tmp_brain):
+                shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

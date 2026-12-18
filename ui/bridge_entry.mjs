@@ -16,14 +16,21 @@ import {
 
 function extractToolPayload(result) {
   if (!result || typeof result !== 'object') return null;
-  if (result.structuredContent && typeof result.structuredContent === 'object') {
-    return result.structuredContent;
-  }
   const textPart = Array.isArray(result.content)
     ? result.content.find((c) => c && c.type === 'text' && typeof c.text === 'string')
     : null;
+  if (result.structuredContent && typeof result.structuredContent === 'object') {
+    if (result.isError) {
+      return {
+        ok: false,
+        ...(textPart?.text ? { message: textPart.text } : {}),
+        ...result.structuredContent,
+      };
+    }
+    return result.structuredContent;
+  }
   if (result.isError) {
-    return { error: textPart?.text || 'mcp_tool_error' };
+    return { ok: false, error: textPart?.text || 'mcp_tool_error', message: textPart?.text || 'MCP tool error' };
   }
   if (textPart) {
     try {
@@ -38,6 +45,109 @@ function extractToolPayload(result) {
 
 const MCP_TOOL_TIMEOUT_MS = 15000;
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
+const MAX_CACHED_RUN_SNAPSHOTS = 12;
+const UNSAFE_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function cloneSnapshotValue(val) {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => (item === undefined ? null : cloneSnapshotValue(item)));
+  }
+  const out = {};
+  for (const k of Object.keys(val)) {
+    if (UNSAFE_PATCH_KEYS.has(k)) continue;
+    const v = val[k];
+    if (v !== undefined) out[k] = cloneSnapshotValue(v);
+  }
+  return out;
+}
+
+function applySnapshotDelta(baseSnap, deltaPayload) {
+  if (!isPlainObject(baseSnap) || !isPlainObject(deltaPayload)) return null;
+  if (deltaPayload.delta !== true) return null;
+  if (typeof deltaPayload.base_etag !== 'string' || !deltaPayload.base_etag) return null;
+  if (typeof deltaPayload.etag !== 'string' || !deltaPayload.etag) return null;
+  if (typeof baseSnap.etag !== 'string' || baseSnap.etag !== deltaPayload.base_etag) return null;
+  const patch = deltaPayload.patch;
+  if (!isPlainObject(patch)) return null;
+
+  const out = cloneSnapshotValue(baseSnap);
+
+  if (patch.unset !== undefined) {
+    if (!Array.isArray(patch.unset)) return null;
+    for (const k of patch.unset) {
+      if (typeof k !== 'string' || !k || UNSAFE_PATCH_KEYS.has(k)) return null;
+      delete out[k];
+    }
+  }
+  if (patch.set !== undefined) {
+    if (!isPlainObject(patch.set)) return null;
+    for (const k of Object.keys(patch.set)) {
+      if (UNSAFE_PATCH_KEYS.has(k)) return null;
+      const v = patch.set[k];
+      if (v === undefined) delete out[k];
+      else out[k] = cloneSnapshotValue(v);
+    }
+  }
+  if (patch.agents !== undefined) {
+    if (!isPlainObject(patch.agents)) return null;
+    const baseAgents = Array.isArray(out.agents) ? out.agents : [];
+    const byId = new Map();
+    for (const ag of baseAgents) {
+      if (isPlainObject(ag) && typeof ag.id === 'string' && ag.id) byId.set(ag.id, ag);
+    }
+    if (patch.agents.remove !== undefined) {
+      if (!Array.isArray(patch.agents.remove)) return null;
+      for (const id of patch.agents.remove) {
+        if (typeof id !== 'string' || !id) return null;
+        byId.delete(id);
+      }
+    }
+    if (patch.agents.upsert !== undefined) {
+      if (!Array.isArray(patch.agents.upsert)) return null;
+      for (const row of patch.agents.upsert) {
+        if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id) return null;
+        byId.set(row.id, cloneSnapshotValue(row));
+      }
+    }
+    const nextAgents = [];
+    const seen = new Set();
+    if (patch.agents.order !== undefined) {
+      if (!Array.isArray(patch.agents.order)) return null;
+      for (const id of patch.agents.order) {
+        if (typeof id !== 'string' || !id || seen.has(id) || !byId.has(id)) return null;
+        seen.add(id);
+        nextAgents.push(byId.get(id));
+      }
+    } else {
+      for (const orig of baseAgents) {
+        const id = orig?.id;
+        if (typeof id === 'string' && id && !seen.has(id) && byId.has(id)) {
+          seen.add(id);
+          nextAgents.push(byId.get(id));
+        }
+      }
+      if (Array.isArray(patch.agents.upsert)) {
+        for (const row of patch.agents.upsert) {
+          if (row && typeof row.id === 'string' && !seen.has(row.id) && byId.has(row.id)) {
+            seen.add(row.id);
+            nextAgents.push(byId.get(row.id));
+          }
+        }
+      }
+    }
+    out.agents = nextAgents;
+  }
+
+  out.etag = deltaPayload.etag;
+  return out;
+}
 
 function createBridge() {
   let mode = 'http';
@@ -45,7 +155,32 @@ function createBridge() {
   let hostCapabilities = null;
   let onExternalRunSelected = null;
   let onTeardownCallback = null;
+  let initPromise = null;
+  let pagehideBound = false;
   const activeSseUnsubs = new Set();
+  const runSnapshotCache = new Map();
+
+  function getCachedRun(runId) {
+    if (!runId || !runSnapshotCache.has(runId)) return null;
+    const entry = runSnapshotCache.get(runId);
+    runSnapshotCache.delete(runId);
+    runSnapshotCache.set(runId, entry);
+    return entry;
+  }
+
+  function setCachedRun(runId, snap) {
+    if (!runId || !isPlainObject(snap)) return;
+    const etag = typeof snap.etag === 'string' && snap.etag ? snap.etag : '';
+    if (!etag) {
+      runSnapshotCache.delete(runId);
+      return;
+    }
+    if (runSnapshotCache.has(runId)) runSnapshotCache.delete(runId);
+    runSnapshotCache.set(runId, { etag, snap: cloneSnapshotValue(snap) });
+    while (runSnapshotCache.size > MAX_CACHED_RUN_SNAPSHOTS) {
+      runSnapshotCache.delete(runSnapshotCache.keys().next().value);
+    }
+  }
 
   const getHttpFetch = () =>
     window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
@@ -113,6 +248,9 @@ function createBridge() {
     if (mode === 'mcp-app' && mcpApp) {
       return { mode: 'mcp-app', hostCapabilities };
     }
+    if (initPromise) {
+      return initPromise;
+    }
 
     // Instant path 1: Antigravity Sidecar runtime already injected via /preload.js (0 ms!)
     if (typeof window !== 'undefined' && window.sidecar) {
@@ -142,73 +280,80 @@ function createBridge() {
     }
 
     // Path 3: Antigravity / SEP-1865 MCP App iframe (postMessage)
-    let app = null;
-    try {
-      app = new App({ name: 'FoxSwarm', version: '1.1.0' }, {});
+    initPromise = (async () => {
+      let app = null;
+      try {
+        app = new App({ name: 'FoxSwarm', version: '1.2.0' }, {});
 
-      app.onhostcontextchanged = (ctx) => {
-        applyMcpHostContext(ctx);
-      };
+        app.onhostcontextchanged = (ctx) => {
+          applyMcpHostContext(ctx);
+        };
 
-      app.ontoolinput = (params) => {
-        const rawRunId = params?.arguments?.runId;
-        if (typeof rawRunId === 'string' && rawRunId.trim() && typeof onExternalRunSelected === 'function') {
-          onExternalRunSelected(rawRunId.trim(), { run_id: rawRunId.trim(), explicit: true });
-        }
-      };
-
-      app.ontoolresult = (result) => {
-        const payload = extractToolPayload(result);
-        if (payload?.run_id && typeof onExternalRunSelected === 'function') {
-          onExternalRunSelected(payload.run_id, payload);
-        }
-      };
-
-      app.ontoolcancelled = () => {};
-
-      app.onteardown = async () => {
-        for (const fn of Array.from(activeSseUnsubs)) { try { fn(); } catch {} }
-        activeSseUnsubs.clear();
-        try {
-          if (typeof onTeardownCallback === 'function') {
-            await onTeardownCallback();
+        app.ontoolinput = (params) => {
+          const rawRunId = params?.arguments?.runId;
+          if (typeof rawRunId === 'string' && rawRunId.trim() && typeof onExternalRunSelected === 'function') {
+            onExternalRunSelected(rawRunId.trim(), { run_id: rawRunId.trim(), explicit: true });
           }
-        } catch {
-          // Ensure host unmount always receives a clean teardown result
+        };
+
+        app.ontoolresult = (result) => {
+          const payload = extractToolPayload(result);
+          if (payload?.run_id && typeof onExternalRunSelected === 'function') {
+            onExternalRunSelected(payload.run_id, payload);
+          }
+        };
+
+        app.ontoolcancelled = () => {};
+
+        app.onteardown = async () => {
+          for (const fn of Array.from(activeSseUnsubs)) { try { fn(); } catch {} }
+          activeSseUnsubs.clear();
+          runSnapshotCache.clear();
+          try {
+            if (typeof onTeardownCallback === 'function') {
+              await onTeardownCallback();
+            }
+          } catch {
+            // Ensure host unmount always receives a clean teardown result
+          }
+          mcpApp = null;
+          hostCapabilities = null;
+          initPromise = null;
+          mode = 'offline';
+          return {};
+        };
+
+        let connectTimer = null;
+        const connectPromise = app.connect();
+        connectPromise.catch(() => {});
+        const timeoutPromise = new Promise((_, reject) => {
+          connectTimer = setTimeout(() => reject(new Error('mcp_connect_timeout')), 5000);
+        });
+        try {
+          await Promise.race([connectPromise, timeoutPromise]);
+        } finally {
+          if (connectTimer !== null) clearTimeout(connectTimer);
         }
+
+        hostCapabilities = app.getHostCapabilities?.() || null;
+        applyMcpHostContext(app.getHostContext?.());
+
+        mcpApp = app;
+        mode = 'mcp-app';
+        return { mode: 'mcp-app', hostCapabilities };
+      } catch {
+        try {
+          app?.close?.();
+        } catch {}
         mcpApp = null;
         hostCapabilities = null;
         mode = 'offline';
-        return {};
-      };
-
-      let connectTimer = null;
-      const connectPromise = app.connect();
-      connectPromise.catch(() => {});
-      const timeoutPromise = new Promise((_, reject) => {
-        connectTimer = setTimeout(() => reject(new Error('mcp_connect_timeout')), 5000);
-      });
-      try {
-        await Promise.race([connectPromise, timeoutPromise]);
+        return { mode };
       } finally {
-        if (connectTimer !== null) clearTimeout(connectTimer);
+        initPromise = null;
       }
-
-      hostCapabilities = app.getHostCapabilities?.() || null;
-      applyMcpHostContext(app.getHostContext?.());
-
-      mcpApp = app;
-      mode = 'mcp-app';
-      return { mode: 'mcp-app', hostCapabilities };
-    } catch {
-      try {
-        app?.close?.();
-      } catch {}
-      mcpApp = null;
-      hostCapabilities = null;
-      mode = 'offline';
-      return { mode };
-    }
+    })();
+    return initPromise;
   }
 
   async function listRuns(opts = {}) {
@@ -263,17 +408,49 @@ function createBridge() {
         if (Number.isFinite(parsedStep)) mcpArgs.demoStep = parsedStep;
       }
       const res = await callMcpTool('foxswarm_get_run', mcpArgs);
-      return extractToolPayload(res);
+      const payload = extractToolPayload(res);
+      if (res?.isError) throw new Error(payload?.error || 'mcp_tool_error');
+      return payload;
     }
+    const cached = getCachedRun(safeRunId);
     const qs = new URLSearchParams({ runId: safeRunId });
     if (opts.etag) qs.set('etag', String(opts.etag));
-    if (opts.demoStep !== undefined && opts.demoStep !== null && opts.demoStep !== '') {
-      const parsedStep = Number(opts.demoStep);
-      if (Number.isFinite(parsedStep)) qs.set('demoStep', String(parsedStep));
+    if (cached?.etag && !opts.noDelta) qs.set('sinceEtag', cached.etag);
+    const hasDemoStep =
+      opts.demoStep !== undefined &&
+      opts.demoStep !== null &&
+      opts.demoStep !== '' &&
+      Number.isFinite(Number(opts.demoStep));
+    if (hasDemoStep) {
+      qs.set('demoStep', String(Number(opts.demoStep)));
     }
     const r = await getHttpFetch()(`/api/run?${qs.toString()}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return await r.json();
+    if (!r.ok) {
+      if (r.status === 404) runSnapshotCache.delete(safeRunId);
+      throw new Error(`HTTP ${r.status}`);
+    }
+    const payload = await r.json();
+    if (!payload || typeof payload !== 'object') return payload;
+    if (payload.unchanged === true) return payload;
+    if (payload.delta === true) {
+      const merged = cached?.snap ? applySnapshotDelta(cached.snap, payload) : null;
+      if (merged) {
+        setCachedRun(safeRunId, merged);
+        return merged;
+      }
+      runSnapshotCache.delete(safeRunId);
+      const fallbackQs = new URLSearchParams({ runId: safeRunId });
+      if (hasDemoStep) fallbackQs.set('demoStep', String(Number(opts.demoStep)));
+      const rFull = await getHttpFetch()(`/api/run?${fallbackQs.toString()}`, { cache: 'no-store' });
+      if (!rFull.ok) throw new Error(`HTTP ${rFull.status}`);
+      const fullPayload = await rFull.json();
+      if (isPlainObject(fullPayload) && fullPayload.delta !== true && fullPayload.unchanged !== true) {
+        setCachedRun(safeRunId, fullPayload);
+      }
+      return fullPayload;
+    }
+    setCachedRun(safeRunId, payload);
+    return payload;
   }
 
   async function getChat(runId, agentId, convId) {
@@ -288,7 +465,8 @@ function createBridge() {
         agentId: safeAgentId,
         convId: safeConvId,
       });
-      return extractToolPayload(res) || { events: [] };
+      const data = extractToolPayload(res);
+      return data && Array.isArray(data.events) ? data : { events: [], ...(data?.error ? { error: data.error } : {}) };
     }
     const qs = new URLSearchParams({ runId: safeRunId, agentId: safeAgentId, convId: safeConvId });
     const r = await getHttpFetch()(`/api/chat?${qs.toString()}`, { cache: 'no-store' });
@@ -345,6 +523,9 @@ function createBridge() {
           stream_only: false,
           name: String(data?.name || data?.filename || ''),
           mime: String(data?.mime || ''),
+          ...(data?.error ? { error: String(data.error) } : {}),
+          ...(Number.isFinite(Number(data?.size)) ? { size: Number(data.size) } : {}),
+          ...(Number.isFinite(Number(data?.maxBytes)) ? { maxBytes: Number(data.maxBytes) } : {}),
         };
       } catch {
         return { url: '', stream_only: false, name: '', mime: '' };
@@ -393,25 +574,27 @@ function createBridge() {
         return { ok: false, error: String(err?.message || 'mcp_tool_error') };
       }
     }
-    const r = await getHttpFetch()('/api/jury-note', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-FoxSwarm-CSRF': '1',
-      },
-      body: JSON.stringify(body),
-      cache: 'no-store',
-    });
-    let data = null;
     try {
-      data = await r.json();
-    } catch {}
-    if (!r.ok) {
-      return data && typeof data === 'object'
-        ? { ok: false, status: r.status, ...data }
-        : { ok: false, status: r.status, error: `http_${r.status}` };
+      const r = await getHttpFetch()('/api/jury-note', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-FoxSwarm-CSRF': '1',
+        },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+      });
+      let data = null;
+      try { data = await r.json(); } catch {}
+      if (!r.ok) {
+        return data && typeof data === 'object'
+          ? { ok: false, status: r.status, ...data }
+          : { ok: false, status: r.status, error: `http_${r.status}` };
+      }
+      return data && typeof data === 'object' ? data : { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || 'network_error') };
     }
-    return data && typeof data === 'object' ? data : { ok: true };
   }
 
   async function deleteJuryNote(runIdOrPayload, maybeNoteId = '') {
@@ -445,23 +628,25 @@ function createBridge() {
       body: JSON.stringify({ runId: safeRunId, noteId: safeNoteId }),
       cache: 'no-store',
     };
-    let r = await getHttpFetch()(`/api/jury-note?${qs.toString()}`, reqInit);
-    if (r.status === 405) {
-      r = await getHttpFetch()('/api/jury-note/delete', {
-        ...reqInit,
-        method: 'POST',
-      });
-    }
-    let data = null;
     try {
-      data = await r.json();
-    } catch {}
-    if (!r.ok) {
-      return data && typeof data === 'object'
-        ? { ok: false, status: r.status, ...data }
-        : { ok: false, status: r.status, error: `http_${r.status}` };
+      let r = await getHttpFetch()(`/api/jury-note?${qs.toString()}`, reqInit);
+      if (r.status === 405 || r.status === 501) {
+        r = await getHttpFetch()('/api/jury-note/delete', {
+          ...reqInit,
+          method: 'POST',
+        });
+      }
+      let data = null;
+      try { data = await r.json(); } catch {}
+      if (!r.ok) {
+        return data && typeof data === 'object'
+          ? { ok: false, status: r.status, ...data }
+          : { ok: false, status: r.status, error: `http_${r.status}` };
+      }
+      return data && typeof data === 'object' ? data : { ok: true, deleted: true, id: safeNoteId };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || 'network_error') };
     }
-    return data && typeof data === 'object' ? data : { ok: true, deleted: true, id: safeNoteId };
   }
 
   async function getPrefs() {
@@ -475,10 +660,14 @@ function createBridge() {
         return null;
       }
     }
-    const r = await getHttpFetch()('/api/prefs', { cache: 'no-store' });
-    if (!r.ok) return null;
-    const data = await r.json();
-    return data?.prefs || null;
+    try {
+      const r = await getHttpFetch()('/api/prefs', { cache: 'no-store' });
+      if (!r.ok) return null;
+      const data = await r.json();
+      return data?.prefs || null;
+    } catch {
+      return null;
+    }
   }
 
   async function setPrefs(patch = {}) {
@@ -497,10 +686,14 @@ function createBridge() {
     if (typeof patch.focusMode === 'boolean') p.set('focusMode', patch.focusMode ? '1' : '0');
     if (typeof patch.hideInactive === 'boolean') p.set('hideInactive', patch.hideInactive ? '1' : '0');
     if (patch.graphView === 'steps' || patch.graphView === 'network') p.set('graphView', patch.graphView);
-    const r = await getHttpFetch()(`/api/prefs?${p.toString()}`, { cache: 'no-store' });
-    if (!r.ok) return null;
-    const data = await r.json();
-    return data?.prefs || null;
+    try {
+      const r = await getHttpFetch()(`/api/prefs?${p.toString()}`, { cache: 'no-store' });
+      if (!r.ok) return null;
+      const data = await r.json();
+      return data?.prefs || null;
+    } catch {
+      return null;
+    }
   }
 
   function canOpenNativeConversation() {
@@ -556,6 +749,13 @@ function createBridge() {
     for (const k of evs) es.addEventListener(k, onMsg);
     es.addEventListener('error', onErr);
     activeSseUnsubs.add(unsubscribe);
+    if (!pagehideBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      pagehideBound = true;
+      window.addEventListener('pagehide', () => {
+        for (const fn of Array.from(activeSseUnsubs)) { try { fn(); } catch {} }
+        activeSseUnsubs.clear();
+      });
+    }
     return unsubscribe;
   }
 

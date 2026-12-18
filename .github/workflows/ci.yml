@@ -70,6 +70,9 @@ jobs:
               bundle_txt = bundle_path.read_text(encoding="utf-8", errors="ignore")
               if "data:video/webm" in bundle_txt:
                   errors.append("Forbidden base64 WebM video found in ui/foxswarm.html")
+              webp_embeds = len(re.findall(r"data:image/webp;base64,", bundle_txt))
+              if webp_embeds != 23:
+                  errors.append(f"Expected 23 embedded WebP sprites in ui/foxswarm.html, got {webp_embeds}")
 
           bell_tag_re = re.compile(
               r"<(?:button|input|a)\b[^>]*(?:id|class|aria-label|title)\s*=\s*[\"'][^\"']*(?:notif[-_]?bell|bell[-_]?btn|bellBtn|sound[-_]?(?:btn|toggle)|soundBtn|soundToggle|\bbell\b|\bsound\b|\bunmute\b)[^\"']*[\"']",
@@ -83,7 +86,13 @@ jobs:
               ("ui/app.js", pathlib.Path("ui/app.js").read_text(encoding="utf-8", errors="ignore")),
               ("ui/foxswarm.html", re.sub(r"data:image/[^\"'\s)]+", "data:image/REDACTED", bundle_txt)),
           ]
+          styles_txt = pathlib.Path("ui/styles.css").read_text(encoding="utf-8", errors="ignore")
+          if re.search(r"transition\s*:\s*all\b", styles_txt, re.IGNORECASE):
+              errors.append("Forbidden transition: all found in ui/styles.css")
+          banned_ui_re = re.compile(r"""copy\s+relaunch|memberSearch|members-search|type\s*=\s*["']search["']|\+ Follow-up:""", re.IGNORECASE)
           for label, text in ui_targets:
+              if banned_ui_re.search(text):
+                  errors.append(f"Forbidden search/relaunch/follow-up UI token found in {label}")
               if "\U0001f514" in text or "\U0001f515" in text:
                   errors.append(f"Forbidden bell emoji found in {label}")
               if label.endswith(".html") and bell_tag_re.search(text):
@@ -111,6 +120,18 @@ jobs:
                   f"Unexpected mascot counts: webm={len(webms)} (expected 11), "
                   f"awake_webp={len(awake_webps)} (expected 12), sleep_webp={len(sleep_webps)} (expected 11)"
               )
+
+          plugin_meta = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))
+          skill_txt = pathlib.Path("skills/foxswarm/SKILL.md").read_text(encoding="utf-8")
+          skill_lines = len(skill_txt.rstrip().splitlines())
+          if skill_lines >= 95:
+              errors.append(f"skills/foxswarm/SKILL.md must stay < 95 lines, got {skill_lines}")
+          if "[Open FoxSwarm](sidecar://foxswarm/foxswarm/)" not in skill_txt:
+              errors.append("skills/foxswarm/SKILL.md missing sidecar://foxswarm/foxswarm/ link")
+          m_sv = re.search(r"""^\s*version:\s*["']?([^"'\r\n]+)["']?""", skill_txt, re.MULTILINE)
+          skill_ver = m_sv.group(1).strip() if m_sv else ""
+          if not (pkg.get("version") == plugin_meta.get("version") == skill_ver and skill_ver):
+              errors.append(f"Version mismatch: package.json={pkg.get('version')!r}, plugin.json={plugin_meta.get('version')!r}, SKILL.md={skill_ver!r}")
 
           if errors:
               print("\n".join(errors))
@@ -158,7 +179,7 @@ jobs:
           import os, pathlib, re, sys, urllib.parse
 
           root = pathlib.Path.cwd().resolve()
-          targets = [pathlib.Path("README.md"), pathlib.Path("CONTRIBUTING.md"), pathlib.Path("CHANGELOG.md")]
+          targets = [pathlib.Path("README.md"), pathlib.Path("CONTRIBUTING.md"), pathlib.Path("CHANGELOG.md"), pathlib.Path("SECURITY.md"), pathlib.Path("CODE_OF_CONDUCT.md")]
           docs_dir = pathlib.Path("docs")
           docs_files = sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else []
           targets.extend(docs_files)
@@ -352,7 +373,10 @@ jobs:
               if any(part in skip_dirs for part in p.parts) or not p.is_file() or p.suffix.lower() not in exts:
                   continue
               rel = p.relative_to(root).as_posix()
-              txt = p.read_text(encoding="utf-8", errors="ignore")
+              raw_bytes = p.read_bytes()
+              if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                  errors.append(f"UTF-8 BOM found in {rel}")
+              txt = raw_bytes.decode("utf-8", errors="ignore")
               if "\u2014" in txt or "\u2013" in txt:
                   errors.append(f"Long dash found in {rel}")
               if not rel.startswith(("tests/", ".github/")) and not rel.endswith("test_foxswarm.py"):

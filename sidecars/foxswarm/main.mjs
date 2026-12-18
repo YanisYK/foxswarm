@@ -14,14 +14,20 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   addJuryNote,
+  BRAIN_DIR,
   closeSummariesDb,
+  computeSnapshotDelta,
   deleteJuryNote,
   ensureSqliteReady,
   getAgentChat,
   getConversationTitle,
   getRunSnapshot,
   getUiPrefs,
+  isInsideDir,
+  isValidConvId,
+  isValidRunId,
   listRuns,
+  LruCache,
   readArtifactByteRange,
   readSafeArtifact,
   resolveRootConversationId,
@@ -104,6 +110,29 @@ function buildStaticAssets(injectPreload) {
 const SIDECAR_RANGE_SLICE_BYTES = 4 * 1024 * 1024;
 const MAX_JURY_NOTE_BODY_BYTES = 72 * 1024 * 1024;
 const MAX_JURY_DELETE_BODY_BYTES = 64 * 1024;
+const RUN_DELTA_MAX_RUNS = 16;
+const RUN_DELTA_HISTORY_PER_RUN = 4;
+const _runSnapshotHistory = new LruCache(RUN_DELTA_MAX_RUNS);
+
+function normalizeEtagParam(raw) {
+  return String(raw || '').trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+}
+
+function getCachedRunSnapshot(runKey, etag) {
+  if (!runKey || !etag) return null;
+  const perRun = _runSnapshotHistory.get(runKey);
+  return perRun ? perRun.get(etag) || null : null;
+}
+
+function recordRunSnapshotHistory(runKey, etag, fullSnap) {
+  if (!runKey || !etag || !fullSnap) return;
+  let perRun = _runSnapshotHistory.get(runKey);
+  if (!perRun) {
+    perRun = new LruCache(RUN_DELTA_HISTORY_PER_RUN);
+    _runSnapshotHistory.set(runKey, perRun);
+  }
+  perRun.set(etag, fullSnap);
+}
 
 function parseByteRangeHeader(rangeHeader, totalSize) {
   if (typeof rangeHeader !== 'string' || !Number.isFinite(totalSize) || totalSize <= 0) {
@@ -169,7 +198,9 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
   if (pathname === '/api/prefs') {
     const parseBoolParam = (v) => {
       if (v === undefined || v === null || v === '') return undefined;
-      return v === '1' || v === 'true' || v === true;
+      if (v === '1' || v === 'true' || v === true) return true;
+      if (v === '0' || v === 'false' || v === false) return false;
+      return undefined;
     };
     const patch = {};
     const s = parseBoolParam(params.showSubagents);
@@ -192,9 +223,10 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     const hasExplicitConv =
       Object.prototype.hasOwnProperty.call(params, 'convId') ||
       Object.prototype.hasOwnProperty.call(params, 'conversationId');
-    const convId = hasExplicitConv
+    const rawConvId = hasExplicitConv
       ? String(params.convId || params.conversationId || '').trim()
       : String(defaultConvId || '').trim();
+    const convId = isValidConvId(rawConvId) ? rawConvId : '';
     const rootConvId = convId ? resolveRootConversationId(convId) : '';
     const strict =
       params.strict === '1' ||
@@ -225,7 +257,8 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
   }
   if (pathname === '/api/run') {
     const runId = params.runId || '';
-    const clientEtag = params.etag || '';
+    const clientEtag = normalizeEtagParam(params.etag);
+    const sinceEtag = normalizeEtagParam(params.sinceEtag);
     const rawStep = params.demoStep;
     const demoStep =
       rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep))
@@ -249,10 +282,25 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
         headers: { ETag: `"${compositeEtag}"` },
       };
     }
+    const historyKey = String(runId || snap.run_id || '');
+    const prevFull = sinceEtag ? getCachedRunSnapshot(historyKey, sinceEtag) : null;
+    const fullSnap = { ...snap, etag: compositeEtag, ui_prefs: prefs };
+    recordRunSnapshotHistory(historyKey, compositeEtag, fullSnap);
+    if (sinceEtag && prevFull && prevFull.etag === sinceEtag) {
+      const delta = computeSnapshotDelta(prevFull, fullSnap);
+      if (delta) {
+        return {
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(delta),
+          headers: { ETag: `"${compositeEtag}"` },
+        };
+      }
+    }
     return {
       status: 200,
       contentType: 'application/json; charset=utf-8',
-      body: JSON.stringify({ ...snap, etag: compositeEtag, ui_prefs: prefs }),
+      body: JSON.stringify(fullSnap),
       headers: { ETag: `"${compositeEtag}"` },
     };
   }
@@ -298,7 +346,7 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
       }
       const end = Math.min(parsed.end, parsed.start + SIDECAR_RANGE_SLICE_BYTES - 1);
       const sliceBuf = readArtifactByteRange(meta.realPath, parsed.start, end);
-      if (!sliceBuf) {
+      if (!sliceBuf || sliceBuf.length === 0) {
         return {
           status: 404,
           contentType: 'application/json; charset=utf-8',
@@ -321,7 +369,7 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     if (meta.isVideo && meta.size > SIDECAR_RANGE_SLICE_BYTES) {
       const end = Math.min(meta.size - 1, SIDECAR_RANGE_SLICE_BYTES - 1);
       const sliceBuf = readArtifactByteRange(meta.realPath, 0, end);
-      if (!sliceBuf) {
+      if (!sliceBuf || sliceBuf.length === 0) {
         return {
           status: 404,
           contentType: 'application/json; charset=utf-8',
@@ -340,7 +388,7 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
         },
       };
     }
-    const art = readSafeArtifact(params.runId || '', params.artifactId || '', { includeDataUri: false });
+    const art = readSafeArtifact(params.runId || '', params.artifactId || '', { includeDataUri: false, resolvedMeta: meta });
     if (!art) {
       return {
         status: 404,
@@ -382,6 +430,10 @@ function isAllowedLocalOriginHeader(originHeader, expectedPort) {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (expectedPort > 0) {
+      const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+      if (effectivePort !== expectedPort) return false;
+    }
     return isAllowedLocalHostHeader(parsed.host, expectedPort);
   } catch {
     return false;
@@ -391,8 +443,8 @@ function isAllowedLocalOriginHeader(originHeader, expectedPort) {
 const SSE_DEBOUNCE_MS = 120;
 const SSE_PING_MS = 25000;
 const MAX_SSE_CLIENTS = 16;
-const MAX_SSE_WATCHERS = 4;
-const SAFE_RUN_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_SSE_WATCHERS = 6;
+const MAX_SSE_SHARED_DIRS = 24;
 const isDir = (p) => { try { return existsSync(p) && statSync(p).isDirectory(); } catch { return false; } };
 
 function resolveSseRunsDirs() {
@@ -410,10 +462,10 @@ function resolveSseRunsDirs() {
 }
 
 function resolveChildRunDir(runsDirs, runId) {
-  if (typeof runId !== 'string' || !SAFE_RUN_ID_RE.test(runId) || runId === '.' || runId.includes('..')) return null;
+  if (!isValidRunId(runId)) return null;
   for (const base of runsDirs) {
     const abs = resolve(base, runId);
-    if (abs.startsWith(base.endsWith(sep) ? base : `${base}${sep}`) && isDir(abs)) return abs;
+    if (isDir(abs) && isInsideDir(base, abs)) return abs;
   }
   return null;
 }
@@ -422,16 +474,21 @@ function resolveSseWatchDirs(params = {}) {
   const runsDirs = resolveSseRunsDirs();
   const targets = new Set(runsDirs.slice(0, 2));
   const runId = typeof params.runId === 'string' ? params.runId.trim() : '';
+  const rawConv = (typeof params.convId === 'string' ? params.convId.trim() : '') || (runId.startsWith('chat_') || runId.startsWith('live_') ? runId.slice(5) : '');
+  const convId = isValidConvId(rawConv) ? rawConv : '';
   const direct = resolveChildRunDir(runsDirs, runId);
   if (direct) targets.add(direct);
   else {
-    const convId = (typeof params.convId === 'string' ? params.convId.trim() : '') || (runId.startsWith('chat_') || runId.startsWith('live_') ? runId.slice(5) : '');
     try {
       for (const r of convId ? resolveRunsForConversation(convId) : listRuns()) {
         const dir = resolveChildRunDir(runsDirs, String(r?.run_id || '').trim());
         if (dir) { targets.add(dir); break; }
       }
     } catch {}
+  }
+  if (convId && isDir(BRAIN_DIR)) {
+    const logsDir = join(BRAIN_DIR, convId, '.system_generated', 'logs');
+    if (isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) targets.add(logsDir);
   }
   return Array.from(targets).slice(0, MAX_SSE_WATCHERS);
 }
@@ -516,8 +573,13 @@ function handleArtifactStream(req, res, params, method) {
       stream.destroy();
     } catch {}
   };
-  req.once('close', closeStream);
-  res.once('close', closeStream);
+  const onResClose = () => { if (!res.writableEnded) closeStream(); };
+  req.once('aborted', closeStream);
+  res.once('close', onResClose);
+  stream.once('close', () => {
+    req.off('aborted', closeStream);
+    res.off('close', onResClose);
+  });
   stream.on('error', () => {
     closeStream();
     try {
@@ -578,10 +640,136 @@ function readJsonBody(req, maxBytes) {
     });
     req.on('error', () => finishErr(400, 'request_aborted'));
     req.on('aborted', () => finishErr(400, 'request_aborted'));
+    req.on('close', () => { if (!req.complete) finishErr(400, 'request_aborted'); });
   });
 }
 
-function handleSseStream(req, res, params, method, activeStreams) {
+function createSseWatcherHub({
+  debounceMs = SSE_DEBOUNCE_MS,
+  maxDirs = MAX_SSE_SHARED_DIRS,
+  maxClientDirs = MAX_SSE_WATCHERS,
+} = {}) {
+  // Ref-counted Shared SSE Watcher Hub: Map<dir, { watcher, refCount, clients, timer }>
+  const dirs = new Map();
+  const rootDirs = new Set();
+  const pendingReasons = new Map();
+  let closed = false;
+
+  const disposeDir = (dir) => {
+    const entry = dirs.get(dir);
+    if (!entry) return;
+    dirs.delete(dir);
+    rootDirs.delete(dir);
+    pendingReasons.delete(dir);
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    try { entry.watcher?.close(); } catch {}
+    for (const client of Array.from(entry.clients)) {
+      client.watchedDirs?.delete(dir);
+    }
+    entry.clients.clear();
+    entry.refCount = 0;
+  };
+
+  const unsubscribe = (dir, client) => {
+    if (!dir || !client) return;
+    client.watchedDirs?.delete(dir);
+    const entry = dirs.get(dir);
+    if (!entry) return;
+    entry.clients.delete(client);
+    entry.refCount = entry.clients.size;
+    if (entry.refCount <= 0) disposeDir(dir);
+  };
+
+  const subscribe = (dir, client, isRootRunDir = false) => {
+    if (closed || !dir || !client || client.isClosed?.() || !isDir(dir)) return false;
+    if (!client.watchedDirs) client.watchedDirs = new Set();
+    if (client.watchedDirs.has(dir)) {
+      if (isRootRunDir) rootDirs.add(dir);
+      return true;
+    }
+    if (client.watchedDirs.size >= maxClientDirs) {
+      const evictClientDir = Array.from(client.watchedDirs).find((d) => !rootDirs.has(d));
+      if (!evictClientDir) return false;
+      unsubscribe(evictClientDir, client);
+    }
+
+    const existing = dirs.get(dir);
+    if (existing) {
+      if (isRootRunDir) rootDirs.add(dir);
+      existing.clients.add(client);
+      existing.refCount = existing.clients.size;
+      client.watchedDirs.add(dir);
+      dirs.delete(dir);
+      dirs.set(dir, existing);
+      return true;
+    }
+
+    if (dirs.size >= maxDirs) {
+      const evictDir = Array.from(dirs.keys()).find((d) => !rootDirs.has(d));
+      if (!evictDir) return false;
+      disposeDir(evictDir);
+    }
+
+    const entry = { watcher: null, refCount: 0, clients: new Set(), timer: null };
+    try {
+      const w = watch(dir, { persistent: false }, (ev, file) => {
+        if (closed || dirs.get(dir) !== entry) return;
+        if (rootDirs.has(dir) && typeof file === 'string' && isValidRunId(file)) {
+          const child = resolve(dir, file);
+          if (isDir(child) && isInsideDir(dir, child)) {
+            for (const subClient of Array.from(entry.clients)) {
+              if (!subClient.isClosed?.()) subscribe(child, subClient, false);
+            }
+          }
+        }
+        pendingReasons.set(dir, typeof file === 'string' && file ? file : ev || 'change');
+        if (entry.timer) return;
+        entry.timer = setTimeout(() => {
+          entry.timer = null;
+          if (closed || dirs.get(dir) !== entry) return;
+          const reason = pendingReasons.get(dir) || 'change';
+          pendingReasons.delete(dir);
+          for (const subClient of Array.from(entry.clients)) {
+            try { subClient.notify?.(reason); } catch {}
+          }
+        }, debounceMs);
+        entry.timer.unref?.();
+      });
+      w.on('error', () => {
+        if (dirs.get(dir) === entry) disposeDir(dir);
+      });
+      entry.watcher = w;
+      entry.clients.add(client);
+      entry.refCount = entry.clients.size;
+      dirs.set(dir, entry);
+      if (isRootRunDir) rootDirs.add(dir);
+      client.watchedDirs.add(dir);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const unsubscribeClient = (client) => {
+    if (!client?.watchedDirs) return;
+    for (const dir of Array.from(client.watchedDirs)) unsubscribe(dir, client);
+  };
+
+  const closeAll = () => {
+    closed = true;
+    for (const dir of Array.from(dirs.keys())) disposeDir(dir);
+    dirs.clear();
+    rootDirs.clear();
+    pendingReasons.clear();
+  };
+
+  return { dirs, subscribe, unsubscribe, unsubscribeClient, closeAll };
+}
+
+function handleSseStream(req, res, params, method, activeStreams, watcherHub) {
   const sec = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin' };
   const hdr = { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...sec };
   if (method === 'HEAD') { res.writeHead(200, hdr); res.end(); return; }
@@ -594,16 +782,20 @@ function handleSseStream(req, res, params, method, activeStreams) {
   res.writeHead(200, hdr);
   res.flushHeaders?.();
 
-  let closed = false, debounce = null, ping = null, pending = 'change';
-  const watchers = [];
+  let closed = false, ping = null;
+  const rootRunsSet = new Set(resolveSseRunsDirs());
   let clientHandle = null;
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    if (clientHandle) activeStreams.delete(clientHandle);
-    if (debounce) { clearTimeout(debounce); debounce = null; }
+    if (clientHandle) {
+      activeStreams.delete(clientHandle);
+      watcherHub?.unsubscribeClient(clientHandle);
+    }
     if (ping) { clearInterval(ping); ping = null; }
-    for (const w of watchers.splice(0)) { try { w.close(); } catch {} }
+    req.off('aborted', cleanup);
+    res.off('close', cleanup);
+    res.off('error', cleanup);
     try { if (!res.writableEnded && !res.destroyed) res.end(); } catch {}
   };
   const send = (ev, data) => {
@@ -614,30 +806,21 @@ function handleSseStream(req, res, params, method, activeStreams) {
     if (closed) return;
     send('update', { ts: Date.now(), reason });
   };
-  clientHandle = { cleanup, notify };
+  clientHandle = { cleanup, notify, isClosed: () => closed, watchedDirs: new Set() };
 
   activeStreams.add(clientHandle);
-  req.once('close', cleanup);
   req.once('aborted', cleanup);
   res.once('close', cleanup);
   res.once('error', cleanup);
-  if (req.destroyed || res.destroyed) { cleanup(); return; }
+  if (req.aborted || res.destroyed) { cleanup(); return; }
   try { res.write('retry: 3000\n'); } catch { cleanup(); return; }
   if (!send('ping', { ts: Date.now(), ok: true })) return;
 
   for (const dir of resolveSseWatchDirs(params)) {
-    try {
-      const w = watch(dir, { persistent: false }, (ev, file) => {
-        if (closed) return;
-        pending = typeof file === 'string' && file ? file : ev || 'change';
-        if (debounce) return;
-        debounce = setTimeout(() => { debounce = null; if (!closed) send('update', { ts: Date.now(), reason: pending }); }, SSE_DEBOUNCE_MS);
-        debounce.unref?.();
-      });
-      w.on('error', () => { try { w.close(); } catch {} });
-      watchers.push(w);
-    } catch {}
+    if (closed) break;
+    watcherHub?.subscribe(dir, clientHandle, rootRunsSet.has(dir));
   }
+  if (closed) return;
   ping = setInterval(() => { send('ping', { ts: Date.now() }); }, SSE_PING_MS);
   ping.unref?.();
 }
@@ -648,6 +831,7 @@ async function runStandalone(port) {
   // Warm run index cache immediately on startup
   listRuns();
   const activeSseStreams = new Set();
+  const sseWatcherHub = createSseWatcherHub();
 
   let boundPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 4389;
   const server = createServer((req, res) => {
@@ -739,7 +923,7 @@ async function runStandalone(port) {
     if (staticMap.has(url.pathname)) {
       const asset = staticMap.get(url.pathname);
       const ifNoneMatch = req.headers?.['if-none-match'];
-      if (ifNoneMatch && asset.etag && String(ifNoneMatch).trim() === asset.etag) {
+      if (ifNoneMatch && asset.etag && String(ifNoneMatch).trim().replace(/^W\//, '') === asset.etag) {
         res.writeHead(304, {
           ETag: asset.etag,
           'Cache-Control': asset.cache,
@@ -785,7 +969,7 @@ async function runStandalone(port) {
       const params = {};
       for (const [k, v] of url.searchParams.entries()) params[k] = v;
       if (url.pathname === '/api/stream') {
-        handleSseStream(req, res, params, method, activeSseStreams);
+        handleSseStream(req, res, params, method, activeSseStreams, sseWatcherHub);
         return;
       }
       if (url.pathname === '/api/artifact') {
@@ -810,6 +994,19 @@ async function runStandalone(port) {
         }
         const action = isJuryDeleteEndpoint || method === 'DELETE' ? 'delete' : 'create';
         const maxBody = action === 'create' ? MAX_JURY_NOTE_BODY_BYTES : MAX_JURY_DELETE_BODY_BYTES;
+        const declaredLen = Number(req.headers?.['content-length'] || 0);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBody) {
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            Connection: 'close',
+          });
+          res.end('{"ok":false,"error":"payload_too_large"}');
+          return;
+        }
         if (action === 'create') {
           try {
             req.setTimeout?.(60000);
@@ -844,6 +1041,7 @@ async function runStandalone(port) {
               'X-Content-Type-Options': 'nosniff',
               'Referrer-Policy': 'no-referrer',
               'Cross-Origin-Resource-Policy': 'same-origin',
+              ...(status === 413 ? { Connection: 'close' } : {}),
             });
             res.end(payload);
           });
@@ -885,12 +1083,18 @@ async function runStandalone(port) {
     res.end(method === 'HEAD' ? undefined : 'Not found');
   });
 
-  server.requestTimeout = 15000;
+  server.requestTimeout = 60000;
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;
 
-  const shutdown = () => {
+  const closeSseResources = () => {
     for (const client of Array.from(activeSseStreams)) { try { client.cleanup?.(); } catch {} }
+    sseWatcherHub.closeAll();
+  };
+  server.once('close', closeSseResources);
+
+  const shutdown = () => {
+    closeSseResources();
     closeSummariesDb();
     try {
       server.close(() => process.exit(0));

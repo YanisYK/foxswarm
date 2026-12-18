@@ -9,7 +9,7 @@ This guide documents the end-to-end execution lifecycle of `skills/foxswarm/scri
 ```mermaid
 flowchart TD
   S0["Stage 0: Auto-Discovery & Adaptive Planning (Skills, MCPs, Studios, RAM, Git Baseline)"]
-  FS{"Fast-Start >= 2 Tracks AND Sharpened?"}
+  FS{"Fast-Start >= 1 Track AND Sharpened?"}
   S1["Stage 1: Creative Director (Reframe + Sharpen) + Studio Reference Grounders"]
   S1B["Fast-Start Director Bypass (Optional Grounding Only)"]
   S2W["Stage 2a: Parallel Workers / Disjoint Builders (RAM-Aware Waves, Disk Tracks)"]
@@ -48,7 +48,7 @@ flowchart TD
 | Stage 0 | Deterministic Python engine (`0` LLM tokens) | None | Pre-run Git tree snapshot | `run_started` |
 | Stage 1 | Creative Director + per-studio Grounders | `inherit` (Director), `flash` (Grounders) | `phase_completed: "stage_1"` | `phase_started`, `goal_updated`, `plan_ready` |
 | Stage 2 | Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `ab_decision` |
-| Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `preflight_done`, `round_judged`, `run_finished` |
+| Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `final_render_ready`, `preflight_done`, `round_judged`, `run_finished` (+ `jury_notes.jsonl` injection) |
 
 ---
 
@@ -124,7 +124,7 @@ When Stage 1 runs, FoxSwarm executes two role classes concurrently via `parallel
 
 ### Fast-Start Bypass and Guaranteed Sharpening Gate
 
-Callers can supply preplanned `tracks` (`>= 2` entries with `name` and `strategy`) to accelerate launch. However, when `auto_sharpen=True` (default), `is_request_already_sharpened()` guards against bypassing Stage 1 with vague prompts. A Fast-Start request passes only when it:
+Callers can supply preplanned `tracks` (`>= 1` entries with `name` and `strategy`) to accelerate launch. However, when `auto_sharpen=True` (default), `is_request_already_sharpened()` guards against bypassing Stage 1 with vague prompts. A Fast-Start request passes only when it:
 - Does not use conversational/vague phrasing (`"make it nicer"`, `"build me something cool"`, etc.).
 - Provides a non-echoed `sharpened_task` (`>= 50` chars) or structured technical spec (`>= 220` chars with `>= 3` bullets and verification cues).
 - Includes substantive `must_haves`, concrete non-generic `verification_checks`, detailed track scopes/strategies, and `>= 2` concrete technical/path spec signals (file paths, identifiers, dimensions, hex codes, CLI test commands, schemas, etc.).
@@ -143,7 +143,8 @@ At the end of Stage 1, FoxSwarm writes the complete reference dossier to `runs/<
 
 ### 1. Execution Mode Planning (`resolve_execution_mode`)
 
-Stage 2 selects between two execution strategies:
+Stage 2 selects between three execution strategies:
+- **`focused`**: Executes 1 specialist directly on disk, saves `tracks/track_1.md` and `champion_r1.md`, bypasses Group Synthesis and Lead Integrator merge, then runs Stage 3 preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop. Selected when `execution_mode="focused"` or `execution_mode="auto"` receives exactly `1` preplanned track.
 - **`parallel_builders`**: Each worker implements a distinct, non-overlapping module honoring `shared_contracts`. Selected automatically when `apply_to_workspace=True` and any of: explicit `execution_mode="parallel_builders"`, `competitors_count >= 8`, Director recommends `"parallel_builders"`, or multi-module build signals match `_has_multimodule_build_signal` (vetoed on brainstorm/compete prompts or pure creative studios `ai_visuals_brand` / `video_motion`).
 - **`compete`**: Workers explore distinct competing architectural or creative approaches without mutating shared files concurrently, and Lead Synthesizer fuses the strongest breakthroughs. Selected automatically when `apply_to_workspace=False`, explicit `execution_mode="compete"`, or single-surface exploration tasks.
 
@@ -344,9 +345,9 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 | `agents` (alias `competitors`) | `int` | Auto | Explicit number of parallel workers (`>= 2`, uncapped). Disables Stage 1 Director auto-scaling when set. |
 | `wave_size` | `int` | Auto (`RAM`-aware) | Explicit cap on workers launched per parallel wave. Overrides `compute_optimal_wave_size()`. |
 | `angles` | `list[str]` | `[]` | Optional angle names passed as hints to the Stage 1 Creative Director. |
-| `execution_mode` | `string` | `"auto"` | `"auto"` (recommended on multi-file workspaces), `"parallel_builders"`, or `"compete"`. |
+| `execution_mode` | `string` | `"auto"` | `"auto"` (recommended on multi-file workspaces), `"focused"` (1 Specialist + 2 Independent Judges), `"parallel_builders"`, or `"compete"`. |
 | `auto_sharpen` | `bool` | `True` | Enforces Reframe + Sharpen in Stage 1 and gates Fast-Start via `is_request_already_sharpened()`. |
-| `tracks` | `list[dict] \| JSON string` | `[]` | Preplanned tracks (`name`, `strategy`, optional `owned_scope`, `do_not_touch`, `deliverable_contract`). Enables Fast-Start when `>= 2` valid tracks are supplied. |
+| `tracks` | `list[dict] \| JSON string` | `[]` | Preplanned tracks (`name`, `strategy`, optional `owned_scope`, `do_not_touch`, `deliverable_contract`). Enables Fast-Start when `>= 1` valid track is supplied. |
 | `sharpened_task` | `string` | `""` | Pre-sharpened specification used by Fast-Start. |
 | `must_haves` | `list[str] \| string` | `[]` | Verifiable must-have requirements for Fast-Start (and sharpened-spec check). |
 | `verification_checks` | `list[str] \| string` | `[]` | Concrete objective checks for Fast-Start (and sharpened-spec check). |

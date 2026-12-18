@@ -188,6 +188,7 @@ else:
 profile_name = preset["profile"]
 allow_director_scaling = bool(preset.get("allow_director_scaling", True)) and effective_explicit_agents is None and not is_explicit_focused
 run_t0 = time.monotonic()
+run_wall_t0 = time.time()
 
 default_competitors = int(preset["competitors"])
 competitors_count = (
@@ -245,9 +246,11 @@ _raw_visual_ab = args.get("visual_ab", "auto")
 if isinstance(_raw_visual_ab, bool):
     enable_visual_ab = _raw_visual_ab
 else:
+    _prelim_focused = is_explicit_focused or (fast_start_enabled and len(preplanned_tracks) == 1 and requested_execution_mode in ("auto", "focused"))
     enable_visual_ab = bool(
         apply_to_workspace
         and is_visual_studio
+        and not _prelim_focused
         and arena_core.is_greenfield_visual_task(raw_task, cwd)
     )
 strict_world_benchmark = bool(args.get("strict_world_benchmark", True))
@@ -383,7 +386,7 @@ async def poll_live_followups(target_stage_id):
         except Exception:
             pass
     try:
-        disk_u = arena_core.read_parent_transcript_user_steps(parent_conv_id)
+        disk_u = await asyncio.to_thread(arena_core.read_parent_transcript_user_steps, parent_conv_id)
         if disk_u:
             combined_steps.extend(disk_u)
     except Exception:
@@ -410,8 +413,151 @@ async def poll_live_followups(target_stage_id):
 
 
 # ---------------------------------------------------------------------------
-# RESILIENT AGENT WRAPPERS (ACTIVE ANTI-HANG WATCHDOG + RECOVERY) WITH LIVE EVENTS
+# RESILIENT AGENT WRAPPERS (SHARED O(1) TRANSCRIPT POLLER + ANTI-HANG WATCHDOG)
 # ---------------------------------------------------------------------------
+class SharedTranscriptPoller:
+    """Run-scoped O(1) transcript poller multiplexing all concurrent stall-watchdog waiters."""
+
+    def __init__(self, run_id, brain_dir=None):
+        self.run_id, self.brain_dir = run_id, brain_dir
+        self._waiters, self._seq = {}, 0
+        self._task = self._wakeup = self._cur_interval = None
+        self._closed = False
+        self.tick_count = self.batch_scan_count = self.max_batch_size = 0
+
+    def _get_wakeup(self):
+        if self._wakeup is None:
+            self._wakeup = asyncio.Event()
+        return self._wakeup
+
+    def _notify(self, w):
+        w["tick_seq"] += 1
+        fut = w.get("tick_future")
+        if fut is not None and not fut.done():
+            fut.set_result(None)
+
+    def subscribe(self, tag_agent_key, *, get_conv_id=None, fallback_tag_key=None, min_mtime=None, initial_sig=None, poll_interval_s=10.0, start_mono=None):
+        self._seq += 1
+        wid, poll_s = self._seq, max(0.01, float(poll_interval_s))
+        w = {
+            "id": wid, "tag_agent_key": tag_agent_key, "get_conv_id": get_conv_id,
+            "fallback_tag_key": fallback_tag_key, "min_mtime": min_mtime,
+            "transcript_path": None, "last_sig": initial_sig, "has_seen_progress": False,
+            "last_progress_mono": time.monotonic() if start_mono is None else float(start_mono),
+            "poll_s": poll_s, "tick_seq": 0, "tick_future": None,
+        }
+        self._waiters[wid] = w
+        if not self._closed:
+            if self._task is None or self._task.done():
+                self._get_wakeup().clear()
+                self._cur_interval = poll_s
+                self._task = asyncio.create_task(self._poll_loop())
+            elif self._cur_interval is None or poll_s < self._cur_interval:
+                self._get_wakeup().set()
+        return w
+
+    def unsubscribe(self, wid):
+        w = self._waiters.pop(wid, None)
+        if w is not None:
+            fut = w.get("tick_future")
+            w["tick_future"] = None
+            if fut is not None and not fut.done():
+                fut.cancel()
+        if not self._waiters and self._wakeup is not None:
+            self._wakeup.set()
+
+    def _poll_sync(self, unresolved, resolved):
+        found = arena_core.scan_agent_transcripts_batch(self.run_id, unresolved, brain_dir=self.brain_dir) if unresolved else {}
+        all_p = dict(resolved)
+        all_p.update(found)
+        return found, {wid: arena_core.read_transcript_progress_signature(p) for wid, p in all_p.items()}
+
+    async def _poll_once(self):
+        snap = list(self._waiters.values())
+        if not snap:
+            return
+        unresolved, resolved = [], {}
+        for w in snap:
+            if w["transcript_path"] is None:
+                cid = None
+                if callable(w["get_conv_id"]):
+                    try:
+                        cid = w["get_conv_id"]()
+                    except Exception:
+                        cid = None
+                unresolved.append({"id": w["id"], "agent_key": w["tag_agent_key"], "fallback_agent_key": w["fallback_tag_key"], "conv_id": cid, "min_mtime": w["min_mtime"]})
+            else:
+                resolved[w["id"]] = w["transcript_path"]
+        found, sigs = await asyncio.to_thread(self._poll_sync, unresolved, resolved)
+        now = time.monotonic()
+        self.tick_count += 1
+        if unresolved:
+            self.batch_scan_count += 1
+            if len(unresolved) > self.max_batch_size:
+                self.max_batch_size = len(unresolved)
+        for w in snap:
+            wid = w["id"]
+            if wid not in self._waiters:
+                continue
+            if wid in found and w["transcript_path"] is None:
+                w["transcript_path"] = found[wid]
+            sig = sigs.get(wid)
+            if sig is not None and sig != w["last_sig"]:
+                if w["last_sig"] is not None:
+                    w["has_seen_progress"] = True
+                w["last_sig"] = sig
+                w["last_progress_mono"] = now
+            self._notify(w)
+
+    async def _poll_loop(self):
+        wakeup, last_tick = self._get_wakeup(), time.monotonic()
+        try:
+            while not self._closed and self._waiters:
+                interval = min(w["poll_s"] for w in self._waiters.values())
+                self._cur_interval = interval
+                wait_s = max(0.0, (last_tick + interval) - time.monotonic())
+                if wait_s > 0.0:
+                    wakeup.clear()
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=wait_s)
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+                if self._closed or not self._waiters:
+                    break
+                try:
+                    await self._poll_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    for w in list(self._waiters.values()):
+                        self._notify(w)
+                last_tick = time.monotonic()
+        finally:
+            self._cur_interval = None
+            if self._task is asyncio.current_task():
+                self._task = None
+
+    async def aclose(self):
+        self._closed = True
+        for w in list(self._waiters.values()):
+            self._notify(w)
+        self._waiters.clear()
+        if self._wakeup is not None:
+            self._wakeup.set()
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+
+brain_dir = args.get("brain_dir") or os.environ.get("FOXSWARM_BRAIN_DIR") or arena_core.BRAIN_DIR_PATH
+transcript_poller = SharedTranscriptPoller(run_id=run_id, brain_dir=brain_dir)
+
+
 async def await_with_stall_watchdog(
     awaitable_obj,
     phase_name,
@@ -425,6 +571,9 @@ async def await_with_stall_watchdog(
     stall_timeout_s=None,
     hard_timeout_s=None,
     poll_interval_s=None,
+    initial_think_timeout_s=None,
+    is_focused=False,
+    poller=None,
 ):
     """Await an agent while polling its transcript progress; cancel cleanly on stall or hard timeout."""
     bounds = arena_core.resolve_agent_timeouts(
@@ -433,40 +582,29 @@ async def await_with_stall_watchdog(
         stall_override=stall_timeout_s if stall_timeout_s is not None else agent_stall_timeout_override,
         hard_override=hard_timeout_s if hard_timeout_s is not None else agent_hard_timeout_override,
         poll_override=poll_interval_s if poll_interval_s is not None else agent_watchdog_poll_override,
+        initial_think_override=initial_think_timeout_s,
+        is_focused=is_focused,
     )
     stall_lim = bounds["stall_timeout_s"]
+    init_lim = bounds["initial_think_timeout_s"]
     hard_lim = bounds["hard_timeout_s"]
     poll_s = bounds["poll_interval_s"]
 
+    active_poller = poller if poller is not None else transcript_poller
     task = asyncio.ensure_future(awaitable_obj)
     start_mono = time.monotonic()
-    last_progress_mono = start_mono
-    transcript_path = None
-    last_sig = initial_sig
+    waiter = active_poller.subscribe(
+        tag_agent_key, get_conv_id=get_conv_id, fallback_tag_key=fallback_tag_key,
+        min_mtime=min_mtime, initial_sig=initial_sig, poll_interval_s=poll_s, start_mono=start_mono,
+    )
+    seen_tick, loop = waiter["tick_seq"], asyncio.get_running_loop()
 
     try:
         while not task.done():
-            done_set, _ = await asyncio.wait({task}, timeout=poll_s)
-            if done_set:
-                break
             now = time.monotonic()
             elapsed = now - start_mono
-            if transcript_path is None:
-                cid = get_conv_id() if callable(get_conv_id) else None
-                transcript_path = await asyncio.to_thread(
-                    arena_core.find_agent_transcript_file,
-                    run_id,
-                    tag_agent_key,
-                    conv_id=cid,
-                    fallback_agent_key=fallback_tag_key,
-                    min_mtime=min_mtime,
-                )
-            if transcript_path is not None:
-                sig = arena_core.read_transcript_progress_signature(transcript_path)
-                if sig is not None and sig != last_sig:
-                    last_sig = sig
-                    last_progress_mono = now
-            idle = now - last_progress_mono
+            idle = now - waiter["last_progress_mono"]
+            active_stall_lim = stall_lim if waiter["has_seen_progress"] else init_lim
             if elapsed >= hard_lim:
                 task.cancel()
                 try:
@@ -479,18 +617,42 @@ async def await_with_stall_watchdog(
                     elapsed_s=elapsed,
                     idle_s=idle,
                 )
-            if idle >= stall_lim:
+            if idle >= active_stall_lim:
+                tr_p = waiter["transcript_path"]
+                if tr_p is not None:
+                    sig = arena_core.read_transcript_progress_signature(tr_p)
+                    if sig is not None and sig != waiter["last_sig"]:
+                        if waiter["last_sig"] is not None:
+                            waiter["has_seen_progress"] = True
+                        waiter["last_sig"], waiter["last_progress_mono"] = sig, now
+                        continue
                 task.cancel()
                 try:
                     await task
                 except BaseException:
                     pass
                 raise arena_core.AgentStallError(
-                    f"Agent '{role}' stalled silently with zero progress for {idle:.1f}s (limit {stall_lim:.1f}s).",
+                    f"Agent '{role}' stalled silently with zero progress for {idle:.1f}s "
+                    f"({'mid-run' if waiter['has_seen_progress'] else 'initial-think'} limit {active_stall_lim:.1f}s).",
                     kind="stall",
                     elapsed_s=elapsed,
                     idle_s=idle,
                 )
+            if waiter["tick_seq"] != seen_tick:
+                seen_tick = waiter["tick_seq"]
+                continue
+            rem = min(poll_s, max(0.005, hard_lim - elapsed), max(0.005, active_stall_lim - idle))
+            tick_fut = loop.create_future()
+            waiter["tick_future"] = tick_fut
+            try:
+                await asyncio.wait({task, tick_fut}, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiter["tick_future"] = None
+                if not tick_fut.done():
+                    tick_fut.cancel()
+            seen_tick = waiter["tick_seq"]
+            if task.done():
+                break
         return task.result()
     except asyncio.CancelledError:
         if not task.done():
@@ -500,6 +662,8 @@ async def await_with_stall_watchdog(
             except BaseException:
                 pass
         raise
+    finally:
+        active_poller.unsubscribe(waiter["id"])
 
 
 def _extract_judge_partial(val, phase_name, role, conv_id):
@@ -537,6 +701,7 @@ async def safe_run_agent(
     studio_id="",
     type_name="self",
     transient_retries=2,
+    is_focused=False,
 ):
     chosen_model = model or model_tier
     chosen_type = arena_core.resolve_worker_type_name(
@@ -583,8 +748,10 @@ async def safe_run_agent(
         stall_override=agent_stall_timeout_override,
         hard_override=agent_hard_timeout_override,
         poll_override=agent_watchdog_poll_override,
+        is_focused=is_focused,
     )
     cur_stall_lim = base_bounds["stall_timeout_s"]
+    cur_init_lim = base_bounds["initial_think_timeout_s"]
     cur_hard_lim = base_bounds["hard_timeout_s"]
     while attempt < attempts:
         t0 = time.monotonic()
@@ -611,6 +778,8 @@ async def safe_run_agent(
                 min_mtime=attempt_wall_t0 - 5.0,
                 stall_timeout_s=cur_stall_lim,
                 hard_timeout_s=cur_hard_lim,
+                initial_think_timeout_s=cur_init_lim,
+                is_focused=is_focused,
             )
             dur = round(time.monotonic() - t0, 2)
             conv_id = getattr(a, "conversation_id", None)
@@ -714,17 +883,19 @@ async def safe_run_agent(
                 stall_recovery_attempt += 1
                 active_tag_key = f"{agent_key}_rec{stall_recovery_attempt}"
                 cur_stall_lim = round(max(0.05, cur_stall_lim * 0.75), 3)
+                cur_init_lim = cur_stall_lim
                 cur_hard_lim = round(max(cur_stall_lim, cur_hard_lim * 0.75), 3)
                 log(
                     f"[ANTI-HANG] Agent '{role}' stopped after {exc.kind} ({dur:.1f}s); "
                     "launching 1 focused recovery attempt with bounded timeouts."
                 )
-                base_prompt = (
-                    "Recovery Mode: The prior attempt froze silently without completing. "
-                    "Skip redundant exploration, execute ONLY your core assignment directly, put strict bounded timeouts "
-                    "on every shell command or probe, and call finish promptly.\n\n"
-                    f"{prompt}"
-                )
+                if not base_prompt.startswith("Recovery Mode:"):
+                    base_prompt = (
+                        "Recovery Mode: The prior attempt froze silently without completing. "
+                        "Skip redundant exploration, execute ONLY your core assignment directly, put strict bounded timeouts "
+                        "on every shell command or probe, and call finish promptly.\n\n"
+                        f"{base_prompt}"
+                    )
                 active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
             log(f"[ANTI-HANG] Agent '{role}' timed out ({exc.kind}); releasing peer wave and handing off to fallback.")
@@ -865,7 +1036,9 @@ async def safe_call_stateful_agent(
         pre_cid = getattr(handle, "conversation_id", None) or known_conv_id or last_conv_id
         initial_sig = None
         if pre_cid:
-            pre_path = arena_core.find_agent_transcript_file(run_id, active_key, conv_id=pre_cid)
+            pre_path = await asyncio.to_thread(
+                arena_core.find_agent_transcript_file, run_id, active_key, brain_dir=brain_dir, conv_id=pre_cid, min_mtime=run_wall_t0 - 5.0
+            )
             if pre_path:
                 initial_sig = arena_core.read_transcript_progress_signature(pre_path)
         turn_call = None
@@ -882,6 +1055,7 @@ async def safe_call_stateful_agent(
                     or _k
                 ),
                 fallback_tag_key=fallback_tag_key,
+                min_mtime=run_wall_t0 - 5.0,
                 initial_sig=initial_sig,
             )
             dur = round(time.monotonic() - t0, 2)
@@ -940,6 +1114,13 @@ async def safe_call_stateful_agent(
                 error=last_err,
                 stalled=True,
             )
+            st_bounds = arena_core.resolve_agent_timeouts(
+                phase_name,
+                active_studios=active_studios,
+                stall_override=agent_stall_timeout_override,
+                hard_override=agent_hard_timeout_override,
+                poll_override=agent_watchdog_poll_override,
+            )
             emit_live(
                 "agent_stalled",
                 {
@@ -949,6 +1130,8 @@ async def safe_call_stateful_agent(
                     "kind": exc.kind,
                     "elapsed_s": exc.elapsed_s,
                     "idle_s": exc.idle_s,
+                    "stall_timeout_s": st_bounds["stall_timeout_s"],
+                    "hard_timeout_s": st_bounds["hard_timeout_s"],
                     "recovery_attempt": 1 if recover_on_stall else 0,
                 },
             )
@@ -1020,7 +1203,8 @@ def _deliverable_text(candidate):
     return f"{candidate.get('summary', '')}\n{candidate.get('deliverable', '')}"
 
 
-git_enabled = apply_to_workspace and git_safety and arena_core.is_git_repo(cwd)
+_git_ok, _git_top = arena_core.detect_git_repo_root(cwd) if (apply_to_workspace and git_safety) else (False, None)
+git_enabled = bool(_git_ok)
 fast_start_pack = (
     arena_core.build_fast_start_director_pack(
         raw_task=raw_task,
@@ -1050,7 +1234,7 @@ exec_plan = arena_core.resolve_execution_mode(
 execution_mode = exec_plan["mode"]
 if execution_mode == "focused" and competitors_count == 1 and explicit_judges_arg is None and judges_count < 2:
     judges_count = 2
-git_root = arena_core.get_git_root(cwd) if git_enabled else None
+git_root = _git_top if git_enabled else None
 temp_git_dir = tempfile.mkdtemp(prefix="arena_git_") if git_enabled else None
 temp_git_index = os.path.join(temp_git_dir, "index") if temp_git_dir else None
 pre_run_git_tree = None
@@ -1225,22 +1409,24 @@ try:
                 "  - Sharpen (deeper, NOT bigger): explicitly integrate (1) what a world-class pro does here "
                 "unasked, (2) the rawest source material to start from, (3) exact local methods/tools/MCPs to use, "
                 "and (4) external objective proof of correctness (rendered PNGs, exit-0 tests, probes). Prototype "
-                "choices an experiment can settle; never invent or break explicit constraints from RAW USER REQUEST."
+                "choices an experiment can settle; never invent or break explicit constraints from User Request."
             )
         else:
-            sharpen_rule = "Keep RAW USER REQUEST verbatim in `sharpened_task` and list core terms in `expert_terms_and_analogies`."
+            sharpen_rule = "Keep User Request verbatim in `sharpened_task` and list core terms in `expert_terms_and_analogies`."
 
         angles_hint = f"\nRequested angles: {', '.join(str(x) for x in custom_angles)}" if custom_angles else ""
-        conv_block = f"\nRECENT CONVERSATION CONTEXT:\n{conversation_context}\n" if conversation_context else ""
+        conv_block = f"\nRecent Conversation Context\n{conversation_context}\n" if conversation_context else ""
         scaling_rule = (
             f"4. Dynamically choose the exact optimal number of parallel specialists/tracks in `angles` "
             f"(no artificial ceiling: use 2-3 for a focused fix, 4-6 for a feature/UI, or 8-20+ when a "
-            f"multi-module project genuinely benefits from dedicated parallel specialists; baseline hint: {competitors_count}){angles_hint}."
+            f"multi-module project genuinely benefits from dedicated parallel specialists; baseline hint: {competitors_count}){angles_hint}. "
+            "For every track in angles, populate concise disjoint owned_scope, do_not_touch, and deliverable_contract fields so concurrent specialists never collide or duplicate work."
             if allow_director_scaling
             else (
                 f"4. Design exactly 1 deeply specified focused specialist track in `angles` with explicit owned_scope, do_not_touch, and deliverable_contract{angles_hint}."
                 if competitors_count == 1
-                else f"4. Design exactly {competitors_count} radically distinct competing tracks/specialists in `angles`{angles_hint}."
+                else f"4. Design exactly {competitors_count} radically distinct competing tracks/specialists in `angles`{angles_hint}. "
+                "For every track in angles, populate concise disjoint owned_scope, do_not_touch, and deliverable_contract fields so concurrent specialists never collide or duplicate work."
             )
         )
         preplanned_hint_block = ""
@@ -1297,7 +1483,7 @@ Scoping Instructions
 1. {sharpen_rule}
 2. Synthesize a dense look_dev_and_anti_slop (palette/tone/craft/audience + banned cliches): RAW USER REQUEST always takes absolute precedence; when the user does not lock a specific aesthetic, anchor Look-Dev in current flagship studio aesthetics (Apple, Google, Linear, Pixar, Awwwards SOTD) rather than dated templates. Also synthesize skills_playbook (max 15 crisp actionable rules).
 3. Define verifiable must_haves (max 8) and concrete objective verification_checks (max 6, including mandatory visual PNG/capture inspection whenever producing visual UI, video, 3D, game, or brand assets).
-{scaling_rule} For every track in angles, populate concise disjoint owned_scope, do_not_touch, and deliverable_contract fields so concurrent specialists never collide or duplicate work.
+{scaling_rule}
 5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys so isolated builders never drift; set "focused" when designing 1 single-specialist track; otherwise set "compete" and shared_contracts: [].
 6. Populate concise goal_title (4 to 8 words reformulating the core goal cleanly, never echoing file paths or prefixes) and goal_subtitle (1 crisp line <= 14 words summarizing scope/outcome).
 7. Strictly ZERO em-dashes or en-dashes. Write concise, crystal-clear English (preserving any target language explicitly requested in User Request). Do NOT use raw Markdown hashes (#, ##) or ** bold wrappers in fields.
@@ -1329,11 +1515,16 @@ Scoping Instructions
                     ),
                 )
             prof = profiles_data["studios"].get(sid, profiles_data["studios"]["general"])
-            filtered_checklist = arena_core.filter_grounding_checklist_for_ecosystem(
-                prof.get("pre_creation_grounding", []),
-                installed_skills=installed_skill_names,
-                installed_mcps=enabled_mcp_names,
-                available_binaries=available_binaries,
+            cached_g = (studio_blend.get("pre_creation_grounding_by_studio") or {}).get(sid)
+            filtered_checklist = (
+                cached_g
+                if cached_g is not None
+                else arena_core.filter_grounding_checklist_for_ecosystem(
+                    prof.get("pre_creation_grounding", []),
+                    installed_skills=installed_skill_names,
+                    installed_mcps=enabled_mcp_names,
+                    available_binaries=available_binaries,
+                )
             )
             return (
                 "grounder",
@@ -1464,7 +1655,9 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     execution_mode = exec_plan["mode"]
     is_parallel_builders = execution_mode == "parallel_builders"
     is_focused_single = execution_mode == "focused" and len(angles) == 1
-    if is_focused_single and explicit_judges_arg is None and judges_count < 2:
+    if is_focused_single and not isinstance(_raw_visual_ab, bool):
+        enable_visual_ab = False
+    if (is_focused_single or len(angles) >= 5) and explicit_judges_arg is None and judges_count < 2:
         judges_count = 2
     _can_disjoint = is_parallel_builders and apply_to_workspace and workspace_mode == "inherit"
     disjoint_check = arena_core.are_track_scopes_disjoint(angles, cwd) if _can_disjoint else {"disjoint": False, "reason": "not_applicable", "resolved_paths": []}
@@ -1518,6 +1711,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     opt_brief_line = f"- Optional deep reference (skip unless needed): {brief_file_path}"
     speed_rule_worker = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules inline here) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
     speed_rule_focused = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read or edit do_not_touch files; batch read_file; NO scratch clones; run verification tests, lint, and silent QA ONCE in 1-2 combined commands with explicit bounded timeouts."
+    speed_rule_semi = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; read-only synthesis only (do NOT edit files or run builds/tests); batch read_file on every listed track file."
     speed_rule_lead = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; inspect ONLY edited line ranges and cross-module glue (never re-read whole untouched files); batch read_file; combine final syntax/build/tests/hygiene into 1-2 shell commands ONCE with explicit bounded timeouts."
     speed_rule_judge = "Stage 0/1 rules/criteria are inline; skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; audit from 0-token preflight probes, Changed Lines Digest/diff file, and PNG read_file first (only open full source files on suspicious lines); NEVER re-run heavy builds/tests/renders; keep every check bounded."
     goal_line = (
@@ -1579,7 +1773,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             runs_dir,
             run_id,
             "backups",
-            "pre_run_disjoint" if direct_disjoint_write else "pre_run_workspace",
+            "pre_run_disjoint" if direct_disjoint_write else ("pre_run_focused" if (is_focused_single and nongit_backup_scopes) else "pre_run_workspace"),
         )
         full_inv = arena_core.snapshot_workspace_inventory(
             cwd,
@@ -1596,7 +1790,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         else:
             nongit_inventory_scopes = None
             pre_run_nongit_inventory = full_inv
-        if direct_disjoint_write:
+        if direct_disjoint_write or (is_focused_single and nongit_backup_scopes):
             pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(
                 cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir]
             )
@@ -1723,7 +1917,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 "in `solution` with `files_touched: []`, any rendered preview paths in `rendered_artifacts`, and checks in `self_checks_run`."
             )
         if parallel_mode and ws == "inherit" and direct_disjoint:
-            return "DIRECT DISJOINT DISK WRITE MODE (backup saved): Edit ONLY `owned_scope` files on disk, NEVER read or edit `do_not_touch`/siblings; run at most 1 fast syntax check (NO VM/Playwright test harnesses, NO scratch clones/full builds). In `solution` (< 600 words), list exact edited paths, changed line ranges/symbols, and syntax check output (no giant diffs)."
+            return "DIRECT DISJOINT DISK WRITE MODE (backup saved): Edit ONLY `owned_scope` files on disk and run at most 1 fast syntax check. In `solution` (< 600 words), list exact edited paths, changed line ranges/symbols, and syntax check output (no giant diffs)."
         if parallel_mode and ws != "inherit":
             return (
                 "Implement and run targeted module tests ONLY inside your assigned `owned_scope` in your "
@@ -1792,7 +1986,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         )
         if apply_to_workspace:
             workspace_dirty_unverified = True
-        focused_followup_block = await poll_live_followups("stage_2_compete") if is_focused_single else ""
+        stage2_followup_block = await poll_live_followups("stage_2_compete")
         focused_jury_notes_block = arena_core.format_jury_notes_block(arena_core.load_jury_notes(run_dir)) if is_focused_single else ""
         all_candidates = []
         stalled_or_failed_tracks = []
@@ -1801,11 +1995,13 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         while pending_angles:
             waves_run += 1
             w_idx = waves_run
-            cur_wsz = (
-                arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, arena_core.get_free_ram_gb(), override=requested_wave_size, studio_ram_profile=studio_blend["studio_ram_profile"])
-                if len(pending_angles) >= 20
-                else min(len(pending_angles), wave_size)
-            )
+            if requested_wave_size is not None and str(requested_wave_size).strip() != "":
+                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, free_ram_gb, override=requested_wave_size, studio_ram_profile=studio_blend["studio_ram_profile"])
+            elif len(pending_angles) >= 20:
+                cur_ram = free_ram_gb if w_idx == 1 else arena_core.get_free_ram_gb()
+                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, cur_ram, override=None, studio_ram_profile=studio_blend["studio_ram_profile"])
+            else:
+                cur_wsz = len(pending_angles)
             wave_angles, pending_angles = pending_angles[:cur_wsz], pending_angles[cur_wsz:]
             est_waves = w_idx + ((len(pending_angles) + max(1, cur_wsz) - 1) // max(1, cur_wsz))
             log(f"Wave {w_idx}/{est_waves}: launching {len(wave_angles)} agents in parallel...")
@@ -1852,7 +2048,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                     else ""
                 )
                 fallback_mission_block = (
-                    f"\nMission Context\n{arena_core.truncate_clean_boundary(task_plain, 1200)}\n\nMust-Haves\n{must_haves_md}\n"
+                    f"\nMission Context\n{arena_core.truncate_clean_boundary(task_plain, 1200)}\n\nMust-Haves\n{must_haves_inline_md}\n"
                     if len(deliverable_contract) < 160
                     else ""
                 )
@@ -1871,13 +2067,14 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 )
                 curated_vocab_block = ("\n" + curated_vocab_md.strip() + "\n") if curated_vocab_md else ""
                 grounding_block = ("\n" + grounding_md.strip() + "\n") if grounding_md else ""
-                focused_top_block = f"{focused_followup_block}{focused_jury_notes_block}" if is_focused_single else ""
+                worker_top_block = f"{stage2_followup_block}{focused_jury_notes_block}" if is_focused_single else stage2_followup_block
                 focused_req_block = inline_req_block if is_focused_single else fallback_mission_block
                 focused_proof_lines = [
                     f"- Goal: {goal_line}",
                     f"- Visual proof: {visual_artifact_rule}",
-                    f"- Visual A/B: {visual_ab_rule}",
                 ]
+                if enable_visual_ab:
+                    focused_proof_lines.append(f"- Visual A/B: {visual_ab_rule}")
                 if video_fast_rule:
                     focused_proof_lines.append(f"- Video keyframes-first: {video_fast_rule}")
                 focused_proof_lines.append(
@@ -1885,10 +2082,20 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 )
                 focused_proof_block = ("\nExecution & Proof Rules\n" + "\n".join(focused_proof_lines) + "\n") if is_focused_single else ""
                 active_speed_rule = speed_rule_focused if is_focused_single else speed_rule_worker
+                isolation_line = (
+                    "- Isolation: You are the sole specialist on this run; never invent missing files or APIs, report gaps explicitly."
+                    if is_focused_single
+                    else "- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly."
+                )
+                write_why = (
+                    "BECAUSE concise, concrete reporting speeds independent Jury verification."
+                    if is_focused_single
+                    else "BECAUSE concise diffs prevent context truncation during synthesis."
+                )
                 return await safe_run_agent(
                     "stage_2_compete",
                     f"""{worker_header}
-{focused_top_block}
+{worker_top_block}
 Assignment
 - Track: {a['name']}
 - Strategy: {strategy_plain}
@@ -1904,9 +2111,9 @@ Look-Dev & Quality Bar
 {look_dev_snippet}
 {curated_vocab_block}{grounding_block}
 Working Rules
-- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
+{isolation_line}
 {active_speed_rule}
-- DON'T violate workspace write rules or dump whole files/boilerplate. INSTEAD follow: {comp_write_rule} Keep solution under {word_cap_hint} with exact patches/decisions and 3 to 6 sharpest items in key_decisions. BECAUSE concise diffs prevent context truncation during synthesis.
+- DON'T violate workspace write rules or dump whole files/boilerplate. INSTEAD follow: {comp_write_rule} Keep solution under {word_cap_hint} with exact patches/decisions and 3 to 6 sharpest items in key_decisions. {write_why}
 - DON'T guess unseen interfaces or emit em-dashes/en-dashes. INSTEAD inspect real files before referencing symbols, report any missing contract explicitly, and keep zero long dashes. BECAUSE fabricated APIs or dash leaks trigger automatic Jury rejection.
 """,
                     focused_specialist_schema if is_focused_single else competitor_schema,
@@ -1914,6 +2121,7 @@ Working Rules
                     workspace=comp_workspace,
                     model=model_tier,
                     retries=1 if is_focused_single else 0,
+                    is_focused=is_focused_single,
                     detail_fr=(
                         f"Executing focused specialist '{a['name']}'"
                         if is_focused_single
@@ -2071,7 +2279,7 @@ Group #{g_idx} Track Files ({len(g_entries)} Agents, Read Every File via read_fi
 
 Constraints & Isolation
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
-{speed_rule_lead}
+{speed_rule_semi}
 - DON'T summarize from the index alone or drop concrete file paths, line numbers, unified diffs, edge-case fixes, or test assertions. INSTEAD call read_file on every listed track file above and merge all compatible decisions/patches within 2,000 words, flagging any cross-module conflict explicitly. BECAUSE Lead Integrator/Synthesizer relies on your group output with zero lost details.
 - DON'T emit em-dashes or en-dashes. INSTEAD use short hyphens, colons, or commas. BECAUSE long dashes fail automated quality gates.
 """,
@@ -2093,7 +2301,20 @@ Constraints & Isolation
                 )
 
             group_outcomes = await parallel(list(enumerate(groups, start=1)), run_group_synth)
-            reduced = [o["value"] for o in group_outcomes if o["ok"]]
+            reduced = []
+            for g_idx, (g_entries, o) in enumerate(zip(groups, group_outcomes), start=1):
+                if o["ok"]:
+                    reduced.append(o["value"])
+                else:
+                    g_names = ", ".join(str(e.get("angle_name") or f"Track {e.get('index', '?')}") for e in g_entries[:6])
+                    g_files = ", ".join(str(e.get("file_path") or "") for e in g_entries[:6] if e.get("file_path"))
+                    stalled_or_failed_tracks.append({
+                        "name": f"Group P{synth_pass} G{g_idx} ({len(g_entries)} tracks: {g_names})",
+                        "owned_scope": g_files,
+                        "deliverable_contract": "Inspect listed track files via read_file and integrate their changes directly.",
+                        "stalled": bool(o.get("stalled")),
+                        "reason": arena_core.truncate_clean_boundary(str(o.get("error") or "group synthesis failed"), 160),
+                    })
             if not reduced:
                 all_candidates = all_candidates[:10]
                 current_track_entries = current_track_entries[:10]
@@ -2370,6 +2591,7 @@ Mandate
 {opt_brief_line}
 - {speed_rule_judge}
 - Audit technical correctness, every must-have, selected skills compliance, security boundaries, and real proofs.
+- Set concrete_proof_verified: true when probes/tests prove real execution; set world_benchmark_passed: true unless engineering quality, architecture, or correctness falls below studio bar (never fail it for visual aesthetics owned by the Benchmark Judge).
 - Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
 - Write verdict_summary (1 crisp everyday English sentence, <= 22 words), strengths (2-3 short scannable bullets, <= 16 words each), minor_polish_issues, and blocking_issues in plain English. Return [] when none exist. Zero em-dashes or en-dashes.
 {inline_req_block}{worker_workspace_block}{compact_contracts_block}
@@ -2425,6 +2647,7 @@ Constraints & Isolation
     experiment_log = []
     stagnation_count = 0
     last_preflight = {}
+    preflight_probe_cache = {}
 
     if state.get("stage_3_completed_rounds"):
         start_round = int(state["stage_3_completed_rounds"]) + 1
@@ -2463,7 +2686,8 @@ Constraints & Isolation
                 "detail_fr": f"Running 0-token disk probes and independent Jury review (Round {round_idx})",
             },
         )
-        preflight = arena_core.run_local_preflight_probes(
+        preflight = await asyncio.to_thread(
+            arena_core.run_local_preflight_probes,
             cwd,
             files_touched=current_candidate.get("files_touched") or [],
             rendered_artifacts=current_candidate.get("rendered_artifacts") or [],
@@ -2478,6 +2702,7 @@ Constraints & Isolation
             round_idx=round_idx,
             runs_dir=runs_dir,
             require_visual_proof=require_visual_proof,
+            probe_cache=preflight_probe_cache,
         )
         last_preflight = preflight
         emit_live("preflight_done", {"round": round_idx, **preflight})
@@ -2527,6 +2752,11 @@ Constraints & Isolation
         active_judge_notes = [n for n in round_jury_notes if n.get("status") != "resolved"]
         judge_jury_notes_block = arena_core.format_jury_notes_block(active_judge_notes)
 
+        ab_judge_md = (
+            f"\nReal-Pixel Visual A/B Decision\n- Winner: {ab_visual_decision.get('winner_label', '?')} ({ab_visual_decision.get('winner_artifact_path', '')})\n- Rationale: {arena_core.truncate_clean_boundary(ab_visual_decision.get('visual_rationale_fr', ''), 200)}\n"
+            if isinstance(ab_visual_decision, dict) and ab_visual_decision
+            else ""
+        )
         if judges_count == 1:
             combined_prompt = f"""Role: Full Jury Judge (Round {round_idx}/{effective_max_rounds})
 
@@ -2542,7 +2772,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
 - Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{judge_jury_notes_block}{worker_workspace_block}{compact_contracts_block}
+{inline_req_block}{judge_jury_notes_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -2581,16 +2811,9 @@ Scoring Rules & Constraints
 
 Scoring Rules
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100).
-- Return 3 genuine 0-100 sub-scores (score_engineering, score_design, score_polish) alongside overall score.
-- Reserve minor_polish_issues (-1 pt each, max -3) for genuine user-visible polish; NEVER penalize invisible internal code comments or formatting nitpicks when tests, output, and code quality are clean.
 - Give concise exact edits in surgical_fix_instructions ONLY if score < {target_score} or blockers exist, and 1 concise reusable lesson in durable_lessons (plain English, zero long dashes).
 """
 
-            ab_judge_md = (
-                f"\nReal-Pixel Visual A/B Decision\n- Winner: {ab_visual_decision.get('winner_label', '?')} ({ab_visual_decision.get('winner_artifact_path', '')})\n- Rationale: {arena_core.truncate_clean_boundary(ab_visual_decision.get('visual_rationale_fr', ''), 200)}\n"
-                if isinstance(ab_visual_decision, dict) and ab_visual_decision
-                else ""
-            )
             bench_prompt = f"""Role: World Benchmark Judge (Round {round_idx}/{effective_max_rounds})
 
 Fresh-eyes fast read-only audit (1 to 2 min max). {speed_rule_judge}
@@ -2601,7 +2824,7 @@ Audit Mandate
 {bench_standards_bullet}
 {opt_brief_line}
 - Visual & probe rule: {vis_inspect_rule}
-- Strict world benchmark required: {strict_world_benchmark}.
+- Strict world benchmark required: {strict_world_benchmark}; set concrete_proof_verified: true when local preflight probes, self-checks, and required visual artifacts are clean on disk.
 - Animation & opportunistic probes: Any choppy low-frame slideshow (< 20 frames or < 15 fps) on an animation/mascot/video request is a hard blocker; check active web/media probes below (ignore skipped ones).
 {inline_req_block}{judge_jury_notes_block}{ab_judge_md}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
@@ -2677,7 +2900,11 @@ Scoring Rules & Constraints
                     workspace="inherit",
                     model=devil_model,
                     retries=0,
-                    detail_fr=f"Comparing pixels against Apple/Linear/Pixar benchmark (round {round_idx})",
+                    detail_fr=(
+                        f"Comparing pixels against Apple/Linear/Pixar benchmark (round {round_idx})"
+                        if slot == "bench"
+                        else f"Running {j_title.lower()} audit (round {round_idx})"
+                    ),
                 )
 
             j_outcomes = await parallel(["tech", "bench"] + [f"extra_{k}" for k in range(3, judges_count + 1)], run_dual_judge)
@@ -2689,6 +2916,22 @@ Scoring Rules & Constraints
                 v_copy["judge"] = o["label"]
                 raw_verdicts.append(v_copy)
         if not raw_verdicts:
+            if round_idx > 1 and apply_to_workspace and workspace_dirty_unverified:
+                preflight_probe_cache.clear()
+                if git_enabled and best_git_tree:
+                    arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
+                    workspace_dirty_unverified = False
+                elif best_nongit_backup or best_nongit_inventory is not None:
+                    arena_core.restore_workspace_files(
+                        best_nongit_backup,
+                        work_dir=cwd,
+                        baseline_files=best_nongit_inventory,
+                        scopes=nongit_inventory_scopes,
+                        candidate_files=current_candidate.get("files_touched") or [],
+                        exclude_dirs=[runs_dir],
+                    )
+                    workspace_dirty_unverified = False
+                maybe_emit_final_render_ready(best_champion, f"stage_3_r{round_idx}_rollback", round_idx)
             log(f"Round {round_idx}: judges unavailable, keeping current best champion.")
             break
 
@@ -2763,6 +3006,7 @@ Scoring Rules & Constraints
         else:
             decision = "DISCARD"
             stagnation_count += 1
+            preflight_probe_cache.clear()
             if git_enabled and best_git_tree:
                 ok_r = arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
                 git_action = f"rollback:{best_git_tree[:8]}({'ok' if ok_r else 'err'})"
@@ -2778,6 +3022,7 @@ Scoring Rules & Constraints
                 )
                 git_action = f"backup_restore({'ok' if ok_r else 'err'})"
                 workspace_dirty_unverified = False
+            maybe_emit_final_render_ready(best_champion, f"stage_3_r{round_idx}_rollback", round_idx)
 
         round_entry = {
             "round": round_idx,
@@ -2961,9 +3206,8 @@ Scoring Rules & Constraints
             for v in improver_verdicts
         ]
         imp_ws_note = (
-            "Update the real workspace files cleanly on top of the best champion, run verification checks ONCE "
-            "at the end of your patch (100% silently, 0 visible window, never loop heavy scans/builds), "
-            "produce/update real rendered visual proofs in `rendered_artifacts` if visual studio, and return."
+            "Patch real workspace files cleanly on top of best champion, list all modified files in `files_touched` "
+            "and refreshed visual proof paths in `rendered_artifacts`, and return."
             if apply_to_workspace
             else "Return the complete upgraded deliverable in `deliverable` strictly resolving every blocking issue."
         )
@@ -3030,6 +3274,14 @@ Scoring Rules & Constraints
             deliverable_file_path=best_champ_file_path,
         )
 
+        imp_scope_lines = ""
+        if is_focused_single and angles:
+            _f_own = arena_core._strip_raw_md_symbols(angles[0].get("owned_scope") or angles[0].get("name") or "")
+            _f_dnt = arena_core._strip_raw_md_symbols(angles[0].get("do_not_touch") or "")
+            if _f_own:
+                imp_scope_lines += f"\n- Owned scope (strict): {_f_own}"
+            if _f_dnt:
+                imp_scope_lines += f"\n- Do not touch: {_f_dnt}"
         imp_prompt = f"""Role: Surgical Improver (Round {round_idx + 1} · {fix_mode})
 
 Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
@@ -3040,7 +3292,7 @@ Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-
 Mission & Project Dossier
 - Goal: {goal_line}
 - Look-Dev bar: {look_dev_brief}
-{opt_brief_line}
+{opt_brief_line}{imp_scope_lines}
 {inline_req_block}{ab_block}{worker_workspace_block}{compact_contracts_block}
 {best_champ_md}
 
@@ -3067,6 +3319,7 @@ Constraints & Execution Rule
         )
         if not imp_res["ok"]:
             if apply_to_workspace:
+                preflight_probe_cache.clear()
                 if git_enabled and best_git_tree:
                     arena_core.restore_git_tree(git_root, temp_git_index, best_git_tree, best_git_files)
                 elif best_nongit_backup or best_nongit_inventory is not None:
@@ -3081,6 +3334,10 @@ Constraints & Execution Rule
             log("Surgical Improver failed; stopping cleanly on best verified champion.")
             break
         current_candidate = arena_core.sanitize_payload_dashes(imp_res["value"])
+        if isinstance(current_candidate, dict) and isinstance(best_champion, dict):
+            current_candidate["files_touched"] = arena_core._dedupe_str_list(
+                list(best_champion.get("files_touched") or []) + list(current_candidate.get("files_touched") or [])
+            )
         pending_jury_fix_round = bool(active_imp_notes)
         maybe_emit_final_render_ready(current_candidate, f"stage_3_r{round_idx}_improve", round_idx + 1)
         state["next_candidate"] = current_candidate
@@ -3219,7 +3476,12 @@ Constraints & Execution Rule
 except BaseException as exc:
     try:
         exc_name = type(exc).__name__
-        is_cancel = exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit") or "cancel" in str(exc).lower()
+        low_exc = str(exc).lower()
+        is_cancel = (
+            isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit))
+            or exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit")
+            or any(tok in low_exc for tok in ("cancelled by user", "workflow cancelled", "canceled by user"))
+        )
         term_status = "cancelled" if is_cancel else "failed"
         err_msg = f"{exc_name}: {str(exc)[:220]}"
         rollback_action = "none"
@@ -3242,6 +3504,7 @@ except BaseException as exc:
                             work_dir=cwd,
                             baseline_files=rb_inv,
                             scopes=nongit_inventory_scopes,
+                            candidate_files=(current_candidate.get("files_touched") or []) if "current_candidate" in locals() and isinstance(current_candidate, dict) else [],
                             exclude_dirs=[runs_dir],
                         )
                         rollback_action = f"nongit_rollback({'ok' if ok_rb else 'err'})"
@@ -3272,6 +3535,10 @@ except BaseException as exc:
         pass
     raise
 finally:
+    try:
+        await transcript_poller.aclose()
+    except BaseException:
+        pass
     if tech_judge_handle is not None:
         del tech_judge_handle
     tech_judge_state["handle"] = None

@@ -89,7 +89,7 @@ export function setUiPrefs(patch = {}) {
   };
   try {
     mkdirSync(PREFS_DIR, { recursive: true });
-    const tmp = `${PREFS_FILE}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${PREFS_FILE}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
     renameSync(tmp, PREFS_FILE);
     _prefsCache = { k: statKey(PREFS_FILE), val: next };
@@ -264,13 +264,16 @@ function decodePbtxtString(raw) {
         }
         const nxt = raw[i + 1];
         if (nxt === 'n') bytes.push(10);
+        else if (nxt === 'r') bytes.push(13);
         else if (nxt === 't') bytes.push(9);
         else if (nxt === '"' || nxt === '\\' || nxt === "'") bytes.push(nxt.charCodeAt(0));
         else bytes.push(nxt.charCodeAt(0));
         i += 1;
         continue;
       }
-      const buf = Buffer.from(raw[i], 'utf8');
+      const cp = raw.codePointAt(i);
+      const ch = cp > 0xffff ? (i += 1, String.fromCodePoint(cp)) : raw[i];
+      const buf = Buffer.from(ch, 'utf8');
       for (const b of buf) bytes.push(b);
     }
     return Buffer.from(bytes).toString('utf8').trim();
@@ -398,24 +401,23 @@ export const JURY_ATTACHMENT_EXT_MIME = Object.freeze({
 
 const _liveEventsCache = new LruCache(64);
 const _arenaStateCache = new LruCache(64);
-const _transcriptCache = new LruCache(64);
-const _transcriptIncrementalCache = new LruCache(32); // filePath -> >256KB byte-offset cache
-const _transcriptFoldCache = new LruCache(64); // convId -> incremental fold cursor
+const _transcriptCache = new LruCache(512);
+const _transcriptIncrementalCache = new LruCache(128); // filePath -> >256KB byte-offset cache
+const _transcriptFoldCache = new LruCache(256); // convId -> incremental fold cursor
 const _snapshotCache = new LruCache(64);
 const _liveChatCache = new LruCache(64);
 const _continuousChatCache = new LruCache(32);
-const _brainHeadCache = new LruCache(1024); // convId -> { k, meta }
+const _brainHeadCache = new LruCache(4096); // convId -> { k, meta }
 const _parentRunsCache = new LruCache(256); // convId -> { k, runIds }
 const _parentCancelCache = new LruCache(256); // key -> { k, result }
 const _parentQueueCache = new LruCache(256); // key -> { k, queued }
 const _foxswarmTriggerCache = new LruCache(512); // convId -> { k, hasTrigger }
 const _latestUserTurnCache = new LruCache(256); // convId -> { k, val }
-const _childInspectCache = new LruCache(256); // convId -> { tk, dbSig, expiresAt, val }
+const _childInspectCache = new LruCache(512); // convId -> { tk, dbSig, expiresAt, val }
 const _runMetaCache = new LruCache(512); // runDir -> { k, pCid, isPotentiallyRunning }
 const _rootConvCache = new LruCache(512); // convId -> { dbKey, root }
 let _brainScanAt = 0;
 let _brainDirKey = '';
-let _brainDirCount = -1;
 let _brainArenaList = [];
 let _runsListCache = { key: '', runs: [], runningExpiresAt: 0 };
 
@@ -497,20 +499,18 @@ function readTailBytes(filePath, maxBytes = 163840) {
 function getArenaBrainIndex() {
   const now = Date.now();
   if (!existsSync(BRAIN_DIR)) return [];
-  const dirs = readdirSync(BRAIN_DIR, { withFileTypes: true });
   const brainDirKey = statKey(BRAIN_DIR);
   if (
-    _brainArenaList.length > 0 &&
-    dirs.length === _brainDirCount &&
+    _brainScanAt > 0 &&
     brainDirKey &&
     brainDirKey === _brainDirKey &&
     now - _brainScanAt < 4000
   ) {
     return _brainArenaList;
   }
+  const dirs = readdirSync(BRAIN_DIR, { withFileTypes: true });
   _brainScanAt = now;
   _brainDirKey = brainDirKey;
-  _brainDirCount = dirs.length;
   const out = [];
 
   for (const d of dirs) {
@@ -651,18 +651,20 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
   }
   const taskTokens = extractTaskTokens(rawTask);
 
-  const inWindow = index.filter((item) => {
-    if (item.tagRun) return item.tagRun === runId;
-    if (runStartMs && (item.createdMs < runStartMs - 10 * 60 * 1000 || item.createdMs > runEndMs)) {
-      return false;
-    }
-    if (taskTokens.length === 0) return true;
-    // Require primary project token (first token) OR >= 2 matching task tokens to prevent cross-project bleed
-    const primary = taskTokens[0];
-    if (primary && item.headLow.includes(primary)) return true;
-    const hits = taskTokens.filter((tok) => item.headLow.includes(tok)).length;
-    return hits >= Math.min(2, taskTokens.length);
-  });
+  const needsHeuristicMatch = agents.some((ag) => !ag.conversation_id && !byTag.has(ag.id));
+  const inWindow = needsHeuristicMatch
+    ? index.filter((item) => {
+        if (item.tagRun) return item.tagRun === runId;
+        if (runStartMs && (item.createdMs < runStartMs - 10 * 60 * 1000 || item.createdMs > runEndMs)) {
+          return false;
+        }
+        if (taskTokens.length === 0) return true;
+        const primary = taskTokens[0];
+        if (primary && item.headLow.includes(primary)) return true;
+        const hits = taskTokens.filter((tok) => item.headLow.includes(tok)).length;
+        return hits >= Math.min(2, taskTokens.length);
+      })
+    : [];
 
   const used = new Set(agents.map((a) => a.conversation_id).filter(Boolean));
 
@@ -687,9 +689,17 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
     const r = String(ag.role || '').toLowerCase();
     let matched = null;
 
-    if (r.includes('juge technique') || (r.includes('technical') && r.includes('judge'))) {
+    if (
+      r.includes('juge technique') ||
+      ((r.includes('technical') || r.includes('engineering') || r.includes('proof')) && r.includes('judge'))
+    ) {
       matched = pickBest(
-        inWindow.filter((c) => c.firstLineLow.includes('juge technique') || c.firstLineLow.includes('technical')),
+        inWindow.filter(
+          (c) =>
+            c.firstLineLow.includes('juge technique') ||
+            c.firstLineLow.includes('technical') ||
+            c.firstLineLow.includes('engineering & proof')
+        ),
         true
       );
     } else if (
@@ -706,9 +716,14 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
         inWindow.filter((c) => c.firstLineLow.includes('avocat du diable') || c.firstLineLow.includes('devil')),
         true
       );
-    } else if (r.includes('benchmark mondial') || r.includes('world benchmark')) {
+    } else if (r.includes('benchmark mondial') || r.includes('world benchmark') || r.includes('full jury')) {
       matched = pickBest(
-        inWindow.filter((c) => c.firstLineLow.includes('benchmark mondial') || c.firstLineLow.includes('world benchmark')),
+        inWindow.filter(
+          (c) =>
+            c.firstLineLow.includes('benchmark mondial') ||
+            c.firstLineLow.includes('world benchmark') ||
+            c.firstLineLow.includes('full jury')
+        ),
         true
       );
     } else if (r.includes('grande finale') || r.includes('fusionneur') || r.includes('synthesizer') || r.includes('champion')) {
@@ -742,7 +757,13 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
       const keyPiece = cleanRole.slice(0, 20);
       if (keyPiece.length >= 5) {
         matched = pickBest(
-          inWindow.filter((c) => c.firstLineLow.includes('competitor') && c.firstLineLow.includes(keyPiece)),
+          inWindow.filter(
+            (c) =>
+              (c.firstLineLow.includes('competitor') ||
+                c.firstLineLow.includes('specialist') ||
+                c.firstLineLow.includes('parallel module builder')) &&
+              c.firstLineLow.includes(keyPiece)
+          ),
           false
         );
       }
@@ -762,9 +783,14 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
   }
 
   // Mirror matched judge conversation_ids and timestamps onto verdicts so clicking a Judge row opens its real chat too!
+  const agentsByRoleLow = new Map();
+  for (const a of agents) {
+    const k = String(a.role || '').toLowerCase();
+    if (k && !agentsByRoleLow.has(k)) agentsByRoleLow.set(k, a);
+  }
   for (const v of verdicts || []) {
     const jLow = String(v.judge || '').toLowerCase();
-    const agMatch = agents.find((a) => String(a.role || '').toLowerCase() === jLow);
+    const agMatch = agentsByRoleLow.get(jLow);
     if (agMatch) {
       if (!v.conversation_id && agMatch.conversation_id) v.conversation_id = agMatch.conversation_id;
       if (!v.ts && (agMatch.finished_at || agMatch.updated_at || agMatch.started_at)) {
@@ -1706,6 +1732,10 @@ function finalizeBoardPosts(rawPosts) {
       body_fr: item.body_fr,
     });
   }
+  if (result.length > 500) {
+    const trimmed = [result[0], ...result.slice(-499)];
+    return trimmed.map((p, idx) => ({ ...p, seq: idx + 1 }));
+  }
   return result;
 }
 
@@ -1721,9 +1751,7 @@ export function translateToolCall(toolName, rawArgs = {}) {
   let effectiveName = String(toolName || '').trim();
 
   if (effectiveName === 'call_mcp_tool' && args && args.ToolName) {
-    if (args && args.ToolName) {
-      effectiveName = String(args.ToolName).replace(/^"+|"+$/g, '').trim();
-    }
+    effectiveName = String(args.ToolName).replace(/^"+|"+$/g, '').trim();
     if (typeof args.Arguments === 'string') {
       const inner = safeJsonParse(args.Arguments, null);
       if (inner && typeof inner === 'object') args = { ...args, ...inner };
@@ -1870,6 +1898,7 @@ const TRANSCRIPT_HEAD_FP_BYTES = 1024;
 const TRANSCRIPT_FULL_CAP_BYTES = 4 * 1024 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const TRANSCRIPT_MAX_CACHED_STEPS = 50000;
+let _transcriptEpochSeq = 0;
 
 function readExactFd(fd, offset, length) {
   if (length <= 0) return Buffer.alloc(0);
@@ -1922,7 +1951,7 @@ function formatIncResult(e, mode, bytesRead, copySteps) {
   return {
     exists: true, size: e.size, mtimeMs: e.mtimeMs, ino: e.ino, headFingerprint: e.headFingerprint,
     parsedSteps, committedSteps: e.committedSteps, trailingStep: e.trailingStep, partialLine: e.partialLine,
-    lineCount: e.committedLineCount + e.trailingLineCount, truncated: e.truncated, mode, bytesRead, revision: e.revision,
+    lineCount: e.committedLineCount + e.trailingLineCount, truncated: e.truncated, mode, bytesRead, revision: e.revision, epochId: e.epochId || 0,
   };
 }
 
@@ -1942,7 +1971,7 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
   const copySteps = opts.copySteps !== false;
   const missing = {
     exists: false, size: 0, mtimeMs: 0, ino: 0, headFingerprint: '', parsedSteps: [], committedSteps: [],
-    trailingStep: null, partialLine: '', lineCount: 0, truncated: false, mode: 'missing', bytesRead: 0, revision: 0,
+    trailingStep: null, partialLine: '', lineCount: 0, truncated: false, mode: 'missing', bytesRead: 0, revision: 0, epochId: 0,
   };
   if (!filePath || typeof filePath !== 'string') return missing;
 
@@ -1965,10 +1994,15 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
     }
 
     const delta = prev ? size - prev.size : -1;
-    const isInc = Boolean(isLarge && prev && delta > 0 && delta <= TRANSCRIPT_FULL_CAP_BYTES && prev.headFingerprint && prev.headFingerprint === headFingerprint);
-    let committedSteps, committedLineCount, parsed, truncated, revision, bytesRead;
+    const sameIno = !prev || prev.ino === 0 || fst.ino === 0 || fst.ino === prev.ino;
+    let isInc = Boolean(isLarge && prev && sameIno && delta > 0 && delta <= fullCap && prev.headFingerprint && prev.headFingerprint === headFingerprint);
+    let deltaBuf = null;
     if (isInc) {
-      const deltaBuf = readExactFd(fd, prev.size, delta);
+      deltaBuf = readExactFd(fd, prev.size, delta);
+      if (deltaBuf.length !== delta) isInc = false;
+    }
+    let committedSteps, committedLineCount, parsed, truncated, revision, epochId, bytesRead;
+    if (isInc) {
       const combined = prev.partialBytes.length > 0 ? Buffer.concat([prev.partialBytes, deltaBuf]) : deltaBuf;
       parsed = parseJsonlBuffer(combined, false);
       committedSteps = prev.committedSteps;
@@ -1976,6 +2010,7 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
       committedLineCount = prev.committedLineCount + parsed.lineCount;
       truncated = prev.truncated;
       revision = prev.revision;
+      epochId = prev.epochId || ++_transcriptEpochSeq;
       bytesRead = headLen + deltaBuf.length;
     } else {
       truncated = size > fullCap;
@@ -1986,19 +2021,20 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
       committedSteps = parsed.steps;
       committedLineCount = parsed.lineCount;
       revision = isLarge ? (prev ? prev.revision : 0) + 1 : 0;
+      epochId = isLarge ? ++_transcriptEpochSeq : 0;
       bytesRead = buf.length;
     }
     if (committedSteps.length > TRANSCRIPT_MAX_CACHED_STEPS) {
       committedSteps.splice(0, committedSteps.length - TRANSCRIPT_MAX_CACHED_STEPS);
       truncated = true;
-      if (isInc) revision += 1;
+      if (isInc) { revision += 1; epochId = ++_transcriptEpochSeq; }
     }
     const entry = {
       size, mtimeMs: fst.mtimeMs, ino: fst.ino, headFingerprint, committedSteps, committedLineCount,
       partialBytes: parsed.partialBytes, partialLine: parsed.partialLine, trailingStep: parsed.trailingStep,
       trailingLineCount: parsed.trailingLineCount,
       parsedSteps: parsed.trailingStep ? [...committedSteps, parsed.trailingStep] : committedSteps,
-      truncated, revision,
+      truncated, revision, epochId,
     };
     if (isLarge) _transcriptIncrementalCache.set(filePath, entry);
     else _transcriptIncrementalCache.delete(filePath);
@@ -2064,7 +2100,7 @@ export function readAgentTranscript(convId, maxEvents = 80) {
   }
 
   const prevFold = _transcriptFoldCache.get(convId);
-  const resumeFold = Boolean(inc.revision > 0 && prevFold && prevFold.filePath === transcriptPath && prevFold.revision === inc.revision && prevFold.foldedCount <= inc.committedSteps.length);
+  const resumeFold = Boolean(inc.revision > 0 && inc.epochId > 0 && prevFold && prevFold.filePath === transcriptPath && prevFold.revision === inc.revision && prevFold.epochId === inc.epochId && prevFold.foldedCount <= inc.committedSteps.length);
   let events = resumeFold ? prevFold.events : [];
   let rawStepsTail = resumeFold ? prevFold.rawStepsTail : [];
   let latestActivity = resumeFold ? prevFold.latestActivity : null;
@@ -2075,7 +2111,7 @@ export function readAgentTranscript(convId, maxEvents = 80) {
   const stepQueue = inc.trailingStep ? [...pendingCommitted, null, inc.trailingStep] : pendingCommitted;
   const saveFold = () => {
     if (inc.revision > 0) {
-      _transcriptFoldCache.set(convId, { filePath: transcriptPath, revision: inc.revision, foldedCount: inc.committedSteps.length, events, rawStepsTail, latestActivity, lastModel, lastStatus, finalAnswer });
+      _transcriptFoldCache.set(convId, { filePath: transcriptPath, revision: inc.revision, epochId: inc.epochId, foldedCount: inc.committedSteps.length, events, rawStepsTail, latestActivity, lastModel, lastStatus, finalAnswer });
     } else {
       _transcriptFoldCache.delete(convId);
     }
@@ -2498,7 +2534,8 @@ export function inferMascotKey(role, stageId = '') {
   if (r.includes('diable') || r.includes('avocat') || r.includes('devil') || r.includes('advocate')) return 'avocat_diable';
   if ((r.includes('juge') || r.includes('judge')) && (r.includes('design') || r.includes('qualit') || r.includes('skill'))) return 'juge_design';
   if (r.includes('benchmark') || r.includes('mondial') || r.includes('world') || r.includes('audit')) return 'juge_mondial';
-  if (r.includes('juge') || r.includes('judge') || st.includes('jury')) return 'juge_tech';
+  if (r.includes('improv')) return 'codeur';
+  if (r.includes('juge') || r.includes('judge') || (st.includes('jury') && !r.includes('improv'))) return 'juge_tech';
   if (
     r.includes('directeur') ||
     r.includes('director') ||
@@ -2817,16 +2854,25 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
     const stepMs = step.created_at ? Date.parse(step.created_at) : 0;
     const afterRunStart = !runStartMs || !stepMs || stepMs >= runStartMs - 15000;
 
-    if (step.type === 'USER_INPUT') continue;
+    if (step.type === 'USER_INPUT') {
+      if (cancelled && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
+        cancelled = false;
+        cancelTs = '';
+        cancelMs = 0;
+        lastWorkflowWasRecent = false;
+      }
+      continue;
+    }
 
     if (step.type === 'PLANNER_RESPONSE') {
       lastWorkflowWasRecent = false;
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           if (tc?.name !== 'run_workflow') continue;
-          const sp = String(tc.args?.ScriptPath || '');
-          const desc = String(tc.args?.Description || '');
-          const rawArgsTxt = `${sp} ${desc} ${JSON.stringify(tc.args || {})}`.toLowerCase();
+          const tcArgs = parseToolArg(tc.args, {}) || {};
+          const sp = String(tcArgs.ScriptPath || '');
+          const desc = String(tcArgs.Description || '');
+          const rawArgsTxt = `${sp} ${desc} ${JSON.stringify(tcArgs)}`.toLowerCase();
           const isMatch =
             rawArgsTxt.includes('max_quality_arena') ||
             rawArgsTxt.includes('foxswarm') ||
@@ -2834,7 +2880,7 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
           if (isMatch && (!runStartMs || !stepMs || stepMs >= runStartMs - 120000)) {
             matchedWorkflowCall = true;
             lastWorkflowWasRecent = true;
-            if (cancelled && stepMs && cancelMs && stepMs > cancelMs + 1000) {
+            if (cancelled && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
               cancelled = false;
               cancelTs = '';
               cancelMs = 0;
@@ -3847,7 +3893,7 @@ export function buildLiveConversationSnapshot(convId) {
       (dbStatusRaw.includes('RUNNING') || Number(dbRow.not_fully_idle || 0) === 1)
   );
   const chatTitle = getConversationTitle(convId);
-  const dbChildren = getRecentChildSubagentsFromDb(convId, 10);
+  const dbChildren = getRecentChildSubagentsFromDb(convId, 30);
   const dbChildMap = new Map(dbChildren.map((r) => [String(r.conversation_id || '').trim(), r]));
 
   const prevHit = _liveChatCache.get(convId);
@@ -3902,13 +3948,16 @@ export function buildLiveConversationSnapshot(convId) {
 
   if (tk) {
     mtimeMs = Number(tk.split(':')[0]) || 0;
-    const headTxt = readHeadBytes(trPath, 6144);
-    const firstLine = headTxt.split(/\r?\n/)[0] || '';
-    const step0 = safeJsonParse(firstLine, null);
+    const incTr = readTranscriptStepsIncremental(trPath, { copySteps: false });
+    const parsed = incTr.parsedSteps;
+    let step0 = !incTr.truncated && parsed.length > 0 ? parsed[0] : null;
+    if (!step0) {
+      const headTxt = readHeadBytes(trPath, 6144);
+      const firstLine = headTxt.split(/\r?\n/)[0] || '';
+      step0 = safeJsonParse(firstLine, null);
+    }
     if (step0?.created_at) startedAtIso = step0.created_at;
     if (step0?.content) headTitle = cleanUserPromptTitle(step0.content);
-
-    const parsed = readTranscriptStepsIncremental(trPath, { copySteps: false }).parsedSteps;
 
     if (parsed.length > 0) {
       const last = parsed[parsed.length - 1];
@@ -4064,6 +4113,7 @@ export function buildLiveConversationSnapshot(convId) {
       live_action_fr: childRunning ? childInfo.latestActivityFr || 'Working in background' : '',
       detail_fr: childRunning && childInfo.latestActivityFr ? childInfo.latestActivityFr : missionFr,
       summary_fr: missionFr,
+      final_snippet_fr: childInfo.finalSnippetFr || '',
       step_count: childInfo.stepCount || Number(row.step_count || 1),
       exchange_count: exchCount,
       needs_user: childNeedsUser,
@@ -4171,7 +4221,7 @@ export function buildLiveConversationSnapshot(convId) {
   const activeSubs = subagents.filter((s) => s.status === 'running' || s.needs_user === true);
   const otherSubs = subagents.filter((s) => s.status !== 'running' && s.needs_user !== true);
   const keepInactiveCount = Math.max(0, 12 - activeSubs.length);
-  const recentSubs = [...activeSubs, ...otherSubs.slice(-keepInactiveCount)];
+  const recentSubs = keepInactiveCount > 0 ? [...activeSubs, ...otherSubs.slice(-keepInactiveCount)] : activeSubs;
 
   const anySubRunning = !isCancelled && runningSubs.length > 0;
   const effectiveRunning = !isCancelled && (isRunning || anySubRunning);
@@ -4490,11 +4540,13 @@ function findArenaRunsForConversation(rawConvId) {
           if (!step || step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
           for (const tc of step.tool_calls) {
             if (tc?.name !== 'run_workflow') continue;
-            const sp = String(tc.args?.ScriptPath || '');
+            const tcArgs = parseToolArg(tc.args, {}) || {};
+            const sp = String(tcArgs.ScriptPath || '');
             if (!sp.includes('max_quality_arena.py') && !sp.includes('foxswarm')) continue;
             const tMs = step.created_at ? Date.parse(step.created_at) : 0;
             if (Number.isFinite(tMs) && tMs > 0) launchTimes.push(tMs);
-            const taskTxt = String(tc.args?.Args?.task || tc.args?.Description || '').toLowerCase();
+            const wfArgs = parseToolArg(tcArgs.Args, {}) || {};
+            const taskTxt = String(wfArgs.task || tcArgs.Description || '').toLowerCase();
             if (taskTxt) launchTasks.push(taskTxt);
           }
         }
@@ -4554,7 +4606,8 @@ export function conversationHasFoxSwarmActivity(convId) {
       } else if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           if (tc?.name === 'run_workflow') {
-            const sp = String(tc.args?.ScriptPath || '');
+            const tcArgs = parseToolArg(tc.args, {}) || {};
+            const sp = String(tcArgs.ScriptPath || '');
             if (sp.includes('foxswarm') || sp.includes('max_quality_arena')) {
               hasTrigger = true;
               break;
@@ -4599,8 +4652,8 @@ export function resolveRunsForConversation(rawConvId) {
         active_studio_names: [],
         best_min_score: null,
         needs_user_count: Number(snap.needs_user_count || 0),
-        updated_at: snap.live_bar.started_at,
-        mtimeMs: Date.now(),
+        updated_at: snap.live_bar.updated_at || snap.live_bar.started_at,
+        mtimeMs: Date.parse(snap.live_bar.updated_at || '') || Date.now(),
         has_live_stream: true,
       },
     ];
@@ -4843,10 +4896,11 @@ function mapStageBucket(stageId, isLegacyV4) {
     if (s.includes('blind') || s.includes('audit')) return 'v4_5_audit';
     return 'v4_4_jury';
   }
-  if (s.includes('stage_1_director') || s.includes('stage_1_grounding') || s === 'stage_1') return 's1_director';
-  if (s.includes('stage_2_compete') || s.includes('stage_2_semi')) return 's2_tournoi';
-  if (s.includes('stage_2_synth') || s.includes('stage_2_visual_ab')) return 's3_fusion_ab';
-  if (s.includes('stage_3') || s.includes('judge') || s.includes('improve') || s.includes('preflight')) return 's4_jury_vision';
+  if (s === 's0_init' || s === 'stage_0' || s.startsWith('stage_0_')) return 's0_init';
+  if (s === 's1_director' || s.includes('stage_1_director') || s.includes('stage_1_grounding') || s === 'stage_1') return 's1_director';
+  if (s === 's2_tournoi' || s.includes('stage_2_compete') || s.includes('stage_2_semi') || s.includes('stage_2_specialist') || s.includes('stage_2_builder') || s.includes('stage_2_single') || s.includes('stage_2_focused') || s.includes('stage_2_worker') || s === 'stage_2' || s === 'specialist') return 's2_tournoi';
+  if (s === 's3_fusion_ab' || s.includes('stage_2_synth') || s.includes('stage_2_visual_ab') || s.includes('integrat') || s.includes('fusion')) return 's3_fusion_ab';
+  if (s === 's4_jury_vision' || s.includes('stage_3') || s.includes('judge') || s.includes('jury') || s.includes('improve') || s.includes('preflight')) return 's4_jury_vision';
   return 's1_director';
 }
 
@@ -4900,6 +4954,13 @@ function phaseBucketOfAgent(ag) {
   if (
     rawSt.includes('stage_2_compete') ||
     stId.includes('stage_2_compete') ||
+    rawSt.includes('stage_2_specialist') ||
+    rawSt.includes('stage_2_builder') ||
+    rawSt.includes('stage_2_single') ||
+    rawSt.includes('stage_2_focused') ||
+    rawSt.includes('stage_2_worker') ||
+    rawSt === 'stage_2' ||
+    rawSt === 'specialist' ||
     rawSt === 'subagent' ||
     rawSt === 'subagent_pending'
   ) {
@@ -4909,13 +4970,15 @@ function phaseBucketOfAgent(ag) {
     rawSt.includes('stage_2_synth') ||
     stId.includes('stage_2_synth') ||
     rawSt.includes('visual_ab') ||
-    stId.includes('visual_ab')
+    stId.includes('visual_ab') ||
+    rawSt.includes('integrat')
   ) {
     return 'integrator';
   }
   if (
     rawSt.includes('judge') ||
     stId.includes('judge') ||
+    rawSt.includes('jury') ||
     rawSt.includes('stage_3') ||
     stId.includes('stage_3')
   ) {
@@ -5370,12 +5433,12 @@ function remapFinalRenderForContinuous(baseFinalRender, mergedArtifacts, continu
   }
   const latestById = new Map((latestArtifacts || []).map((a) => [a.id, a]));
   const mergedByPath = new Map(
-    (mergedArtifacts || []).map((a) => [String(a?.path || '').toLowerCase(), a])
+    (mergedArtifacts || []).map((a) => [normalizePathForCompare(a?.path || ''), a])
   );
   const remappedItems = [];
   for (const item of baseFinalRender.items.slice(0, 3)) {
     const origArt = latestById.get(item.id);
-    const mergedMatch = origArt?.path ? mergedByPath.get(String(origArt.path).toLowerCase()) : null;
+    const mergedMatch = origArt?.path ? mergedByPath.get(normalizePathForCompare(origArt.path)) : null;
     const nextId = mergedMatch?.id || item.id;
     remappedItems.push({
       ...item,
@@ -5491,6 +5554,8 @@ function readJuryNotesRaw(runDir) {
   if (!existsSync(notesPath) || !isInsideDir(runDir, notesPath)) return [];
   let raw = '';
   try {
+    const st = statSync(notesPath);
+    if (!st.isFile() || st.size > 8 * 1024 * 1024) return [];
     raw = readFileSync(notesPath, 'utf8');
   } catch {
     return [];
@@ -5574,12 +5639,7 @@ export function readJuryNotes(runDir) {
 
 function juryNotesFingerprint(notes) {
   if (!Array.isArray(notes) || notes.length === 0) return '0';
-  return notes
-    .map(
-      (n) =>
-        `${n.id}:${n.status}:${n.timecode || ''}:${Array.isArray(n.attachments) ? n.attachments.length : 0}:${String(n.text || '').length}`
-    )
-    .join(',');
+  return createHash('sha1').update(JSON.stringify(notes)).digest('hex').slice(0, 16);
 }
 
 function sanitizeAttachmentFilename(rawName) {
@@ -5608,7 +5668,7 @@ function sanitizeAttachmentFilename(rawName) {
 function writeJuryNotesRawAtomic(runDir, records) {
   const notesPath = join(runDir, 'jury_notes.jsonl');
   const content = records.map((r) => JSON.stringify(r)).join('\n') + (records.length > 0 ? '\n' : '');
-  const tmpPath = `${notesPath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${notesPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     writeFileSync(tmpPath, content, 'utf8');
     renameSync(tmpPath, notesPath);
@@ -5671,7 +5731,7 @@ export function addJuryNote(runId, payload = {}) {
     if (!rawB64) {
       return { ok: false, status: 400, error: 'empty_attachment', message: 'Attachment dataBase64 is required.' };
     }
-    const strippedB64 = rawB64.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
+    const strippedB64 = rawB64.replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, '');
     if (!strippedB64 || strippedB64.length > maxB64Len) {
       return {
         ok: false,
@@ -5680,7 +5740,7 @@ export function addJuryNote(runId, payload = {}) {
         message: 'Attachment exceeds 10 MiB limit.',
       };
     }
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(strippedB64)) {
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(strippedB64) || strippedB64.length % 4 === 1 || (strippedB64.includes('=') && strippedB64.length % 4 !== 0)) {
       return { ok: false, status: 400, error: 'invalid_base64', message: 'Attachment base64 payload is malformed.' };
     }
     const buf = Buffer.from(strippedB64, 'base64');
@@ -5708,43 +5768,52 @@ export function addJuryNote(runId, payload = {}) {
   }
 
   const savedAttachments = [];
-  if (preparedAttachments.length > 0) {
-    const attDir = join(runDir, 'jury_attachments');
-    mkdirSync(attDir, { recursive: true });
-    if (!isInsideDir(runDir, attDir)) {
-      return { ok: false, status: 500, error: 'invalid_attachment_dir', message: 'Attachment directory containment failed.' };
+  const cleanupSavedAttachments = () => {
+    for (const saved of savedAttachments) {
+      if (saved?.path) { try { unlinkSync(saved.path); } catch {} }
     }
-    for (const item of preparedAttachments) {
-      const targetPath = join(attDir, item.diskFilename);
-      writeFileSync(targetPath, item.buf);
-      if (!isInsideDir(attDir, targetPath)) {
-        try { unlinkSync(targetPath); } catch {}
-        return { ok: false, status: 500, error: 'attachment_containment_error', message: 'Attachment path containment failed.' };
-      }
-      savedAttachments.push({
-        id: item.id,
-        name: item.name,
-        mime: item.mime,
-        artifact_id: SAFE_ARTIFACT_EXTS.has(item.ext) ? `jatt_${item.id}` : null,
-        filename: item.diskFilename,
-        rel_path: `jury_attachments/${item.diskFilename}`,
-        path: realpathSync(targetPath),
-        size: item.buf.length,
-      });
-    }
-  }
-
-  const noteRecord = {
-    id: `note_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
-    text: cleanText,
-    timecode: cleanTimecode,
-    attachments: savedAttachments,
-    status: 'queued',
-    created_at: new Date().toISOString(),
   };
-
-  const notesPath = join(runDir, 'jury_notes.jsonl');
-  appendFileSync(notesPath, `${JSON.stringify(noteRecord)}\n`, 'utf8');
+  let noteRecord;
+  try {
+    if (preparedAttachments.length > 0) {
+      const attDir = join(runDir, 'jury_attachments');
+      mkdirSync(attDir, { recursive: true });
+      if (!isInsideDir(runDir, attDir)) {
+        return { ok: false, status: 500, error: 'invalid_attachment_dir', message: 'Attachment directory containment failed.' };
+      }
+      for (const item of preparedAttachments) {
+        const targetPath = join(attDir, item.diskFilename);
+        writeFileSync(targetPath, item.buf);
+        if (!isInsideDir(attDir, targetPath)) {
+          try { unlinkSync(targetPath); } catch {}
+          cleanupSavedAttachments();
+          return { ok: false, status: 500, error: 'attachment_containment_error', message: 'Attachment path containment failed.' };
+        }
+        savedAttachments.push({
+          id: item.id,
+          name: item.name,
+          mime: item.mime,
+          artifact_id: SAFE_ARTIFACT_EXTS.has(item.ext) ? `jatt_${item.id}` : null,
+          filename: item.diskFilename,
+          rel_path: `jury_attachments/${item.diskFilename}`,
+          path: realpathSync(targetPath),
+          size: item.buf.length,
+        });
+      }
+    }
+    noteRecord = {
+      id: `note_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+      text: cleanText,
+      timecode: cleanTimecode,
+      attachments: savedAttachments,
+      status: 'queued',
+      created_at: new Date().toISOString(),
+    };
+    appendFileSync(join(runDir, 'jury_notes.jsonl'), `${JSON.stringify(noteRecord)}\n`, 'utf8');
+  } catch {
+    cleanupSavedAttachments();
+    return { ok: false, status: 500, error: 'note_write_failed', message: 'Failed to persist Jury note.' };
+  }
 
   _snapshotCache.delete(targetRunId);
   _continuousChatCache.clear();
@@ -5818,10 +5887,12 @@ export function deleteJuryNote(runId, noteId) {
 
 function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv, finishEv, rawTask) {
   const byId = new Map((agents || []).map((a) => [a.id, a]));
-  const findByRole = (role) => {
-    const low = String(role || '').toLowerCase();
-    return (agents || []).find((a) => String(a.role || '').toLowerCase() === low) || null;
-  };
+  const byRoleLow = new Map();
+  for (const a of agents || []) {
+    const k = String(a.role || '').toLowerCase();
+    if (k && !byRoleLow.has(k)) byRoleLow.set(k, a);
+  }
+  const findByRole = (role) => byRoleLow.get(String(role || '').toLowerCase()) || null;
   const posts = [];
 
   if (Array.isArray(events) && events.length > 0) {
@@ -5866,7 +5937,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           kind = 'handoff';
           mentions = ['@tracks', '@champion'];
           fallback = 'Verified real-world references shared with specialist tracks.';
-        } else if (stRaw.includes('compete') || stRaw.includes('semi') || stRaw.includes('tournoi')) {
+        } else if (stRaw.includes('compete') || stRaw.includes('semi') || stRaw.includes('tournoi') || stRaw.includes('specialist') || stRaw.includes('builder') || stRaw === 'stage_2') {
           kind = 'handoff';
           mentions = ['@champion'];
           fallback = 'Track proposal completed and handed off to Lead Synthesizer.';
@@ -5878,14 +5949,14 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           kind = 'handoff';
           mentions = startEv?.visual_ab_enabled ? ['@visual', '@jury'] : ['@jury'];
           fallback = 'Champion assembled and submitted to the Jury for evaluation.';
-        } else if (stRaw.includes('judge') || stRaw.includes('jury') || stRaw.includes('audit')) {
-          kind = 'verdict';
-          mentions = ['@champion', '@orchestrator'];
-          fallback = 'Jury evaluation complete and reported to Orchestrator.';
         } else if (stRaw.includes('improve')) {
           kind = 'handoff';
           mentions = ['@jury'];
           fallback = 'Targeted improvements applied and returned to the Jury.';
+        } else if (stRaw.includes('judge') || stRaw.includes('jury') || stRaw.includes('audit') || stRaw.includes('stage_3')) {
+          kind = 'verdict';
+          mentions = ['@champion', '@orchestrator'];
+          fallback = 'Jury evaluation complete and reported to Orchestrator.';
         }
 
         posts.push({
@@ -6641,6 +6712,8 @@ function buildRawRunSnapshot(runId) {
   let liveHeadlineFr = 'Idle';
   if (isCancelled) {
     liveHeadlineFr = 'Run cancelled';
+  } else if (isFailed) {
+    liveHeadlineFr = 'Run failed';
   } else if (isDone) {
     const scoreStr = finishEv?.best_min_score ?? state.best_min_score ?? (experimentLog.at(-1)?.min_score ?? null);
     liveHeadlineFr = scoreStr != null && scoreStr >= (startEv.target_score ?? 93) ? 'Approved by Jury' : 'Run completed';
@@ -6849,7 +6922,7 @@ function buildRawRunSnapshot(runId) {
         livePartialVerdicts.map((v) => `${v.judge}:${v.score}`),
         experimentLog.length,
         events.length,
-        artifacts.map((a) => `${a.id}:${a.filename}`),
+        artifacts.map((a) => `${a.id}:${a.filename}:${a.size || 0}:${a.mtime_ms || 0}`),
         abDecision?.winner_label || '',
         latestPreflight ? 1 : 0,
         latestWaveEv?.completed ?? '',
@@ -6970,7 +7043,7 @@ function mergeContinuousArtifacts(rawSnaps) {
   const merged = [];
   for (let i = rawSnaps.length - 1; i >= 0; i--) {
     for (const art of rawSnaps[i].artifacts || []) {
-      const key = String(art?.path || '').toLowerCase();
+      const key = normalizePathForCompare(art?.path || '');
       if (!key || seenPaths.has(key)) continue;
       seenPaths.add(key);
       merged.push({ ...art, id: `art_${merged.length}` });
@@ -7430,12 +7503,16 @@ function overlayLiveParentChat(baseSnap) {
     ? 'running'
     : parentLive.status === 'cancelled' && parentUpdatedMs > baseUpdatedMs
       ? 'cancelled'
-      : baseSnap.status;
+      : isNewRequestEpoch
+        ? 'done'
+        : baseSnap.status;
   const nextHeadline = parentActive
     ? parentLive.live_bar?.headline_fr || 'Analyzing your follow-up request…'
     : nextStatus === 'cancelled'
       ? 'Run cancelled'
-      : baseSnap.live_bar?.headline_fr;
+      : isNewRequestEpoch
+        ? parentLive.live_bar?.headline_fr || 'Ready · waiting for your next request'
+        : baseSnap.live_bar?.headline_fr;
 
   const existingPrevRuns = Array.isArray(baseSnap.previous_jury_runs) ? baseSnap.previous_jury_runs : [];
   const baseRunOrder =
@@ -7532,11 +7609,18 @@ function overlayLiveParentChat(baseSnap) {
     live_bar: {
       ...baseSnap.live_bar,
       headline_fr: nextHeadline,
+      progress_pct:
+        parentActive || isNewRequestEpoch
+          ? nextTasks.length > 0
+            ? Math.round((nextTasks.filter((t) => t?.status === 'done').length / nextTasks.length) * 100)
+            : parentActive ? 0 : 100
+          : baseSnap.live_bar?.progress_pct,
       active_agents_count: mergedAgents.filter((a) => a.status === 'running').length,
       total_agents_count: mergedAgents.length,
-      started_at: parentActive ? parentLive.live_bar?.started_at || baseSnap.live_bar?.started_at : baseSnap.live_bar?.started_at,
-      elapsed_s: parentActive ? Number(parentLive.live_bar?.elapsed_s || 0) : baseSnap.live_bar?.elapsed_s,
+      started_at: parentActive || isNewRequestEpoch ? parentLive.live_bar?.started_at || baseSnap.live_bar?.started_at : baseSnap.live_bar?.started_at,
+      elapsed_s: parentActive || isNewRequestEpoch ? Number(parentLive.live_bar?.elapsed_s || 0) : baseSnap.live_bar?.elapsed_s,
       updated_at: parentLive.live_bar?.updated_at || baseSnap.live_bar?.updated_at,
+      wave: isNewRequestEpoch ? null : baseSnap.live_bar?.wave,
     },
   };
   const promotedSig = taggedFollowUpSubs
@@ -8447,7 +8531,7 @@ export function readArtifactByteRange(realPath, start, end) {
 }
 
 export function readSafeArtifact(runId, artifactId, opts = {}) {
-  const meta = resolveSafeArtifactFile(runId, artifactId);
+  const meta = opts?.resolvedMeta || resolveSafeArtifactFile(runId, artifactId);
   if (!meta) return null;
 
   const rawCap = Number(opts?.maxBytes);
@@ -8539,4 +8623,227 @@ export function readSafeArtifact(runId, artifactId, opts = {}) {
       try { closeSync(fd); } catch {}
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// LOSSLESS INCREMENTAL SNAPSHOT DELTA SYNC
+// ---------------------------------------------------------------------------
+const SNAPSHOT_DELTA_MAJOR_KEYS = Object.freeze([
+  'run_id',
+  'is_demo',
+  'is_legacy_v4',
+  'is_live_chat',
+  'is_continuous_chat',
+  'engine_version',
+  'latest_run_id',
+  'parent_conversation_id',
+]);
+const UNSAFE_PATCH_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
+
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function cloneJsonValue(val) {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => (item === undefined ? null : cloneJsonValue(item)));
+  }
+  const out = {};
+  for (const k of Object.keys(val)) {
+    if (UNSAFE_PATCH_KEYS.has(k)) continue;
+    const v = val[k];
+    if (v !== undefined) out[k] = cloneJsonValue(v);
+  }
+  return out;
+}
+
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return Number.isNaN(a) && Number.isNaN(b);
+  }
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualJson(a[i] === undefined ? null : a[i], b[i] === undefined ? null : b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const aKeys = Object.keys(a).filter((k) => a[k] !== undefined);
+  const bKeys = Object.keys(b).filter((k) => b[k] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || b[k] === undefined) return false;
+    if (!deepEqualJson(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+function hasUniqueAgentIds(list) {
+  if (!Array.isArray(list)) return false;
+  const seen = new Set();
+  for (const item of list) {
+    if (!isPlainObject(item) || typeof item.id !== 'string' || !item.id || seen.has(item.id)) {
+      return false;
+    }
+    seen.add(item.id);
+  }
+  return true;
+}
+
+export function computeSnapshotDelta(prevSnap, nextSnap) {
+  if (!isPlainObject(prevSnap) || !isPlainObject(nextSnap)) return null;
+  const baseEtag = typeof prevSnap.etag === 'string' && prevSnap.etag ? prevSnap.etag : '';
+  const nextEtag = typeof nextSnap.etag === 'string' && nextSnap.etag ? nextSnap.etag : '';
+  if (!baseEtag || !nextEtag) return null;
+
+  for (const majorKey of SNAPSHOT_DELTA_MAJOR_KEYS) {
+    if (!deepEqualJson(prevSnap[majorKey], nextSnap[majorKey])) return null;
+  }
+
+  const prevKeys = new Set(Object.keys(prevSnap).filter((k) => prevSnap[k] !== undefined));
+  const nextKeys = new Set(Object.keys(nextSnap).filter((k) => nextSnap[k] !== undefined));
+  const canDiffAgents = hasUniqueAgentIds(prevSnap.agents) && hasUniqueAgentIds(nextSnap.agents);
+
+  const setMap = {};
+  const unsetKeys = [];
+  let agentsPatch = null;
+
+  if (canDiffAgents) {
+    const prevById = new Map();
+    const prevOrder = [];
+    for (const ag of prevSnap.agents) {
+      prevById.set(ag.id, ag);
+      prevOrder.push(ag.id);
+    }
+    const nextIds = new Set();
+    const nextOrder = [];
+    const upsert = [];
+    for (const ag of nextSnap.agents) {
+      nextIds.add(ag.id);
+      nextOrder.push(ag.id);
+      const oldAg = prevById.get(ag.id);
+      if (!oldAg || !deepEqualJson(oldAg, ag)) upsert.push(cloneJsonValue(ag));
+    }
+    const remove = prevOrder.filter((id) => !nextIds.has(id));
+    const orderChanged =
+      prevOrder.length !== nextOrder.length || prevOrder.some((id, i) => id !== nextOrder[i]);
+    if (upsert.length > 0 || remove.length > 0 || orderChanged) {
+      agentsPatch = {};
+      if (upsert.length > 0) agentsPatch.upsert = upsert;
+      if (remove.length > 0) agentsPatch.remove = remove;
+      if (orderChanged) agentsPatch.order = nextOrder;
+    }
+  }
+
+  for (const k of nextKeys) {
+    if (k === 'etag' || (k === 'agents' && canDiffAgents)) continue;
+    if (UNSAFE_PATCH_KEYS.has(k)) return null;
+    if (!prevKeys.has(k) || !deepEqualJson(prevSnap[k], nextSnap[k])) {
+      setMap[k] = cloneJsonValue(nextSnap[k]);
+    }
+  }
+  for (const k of prevKeys) {
+    if (k === 'etag' || (k === 'agents' && canDiffAgents)) continue;
+    if (UNSAFE_PATCH_KEYS.has(k)) return null;
+    if (!nextKeys.has(k)) unsetKeys.push(k);
+  }
+
+  const patch = {};
+  if (Object.keys(setMap).length > 0) patch.set = setMap;
+  if (unsetKeys.length > 0) patch.unset = unsetKeys;
+  if (agentsPatch) patch.agents = agentsPatch;
+
+  const deltaPayload = { delta: true, base_etag: baseEtag, etag: nextEtag, patch };
+  const deltaBytes = Buffer.byteLength(JSON.stringify(deltaPayload), 'utf8');
+  const fullBytes = Buffer.byteLength(JSON.stringify(nextSnap), 'utf8');
+  return deltaBytes < fullBytes ? deltaPayload : null;
+}
+
+export function applySnapshotDelta(baseSnap, deltaPayload) {
+  if (!isPlainObject(baseSnap) || !isPlainObject(deltaPayload)) return null;
+  if (deltaPayload.delta !== true) return null;
+  if (typeof deltaPayload.base_etag !== 'string' || !deltaPayload.base_etag) return null;
+  if (typeof deltaPayload.etag !== 'string' || !deltaPayload.etag) return null;
+  if (typeof baseSnap.etag !== 'string' || baseSnap.etag !== deltaPayload.base_etag) return null;
+  const patch = deltaPayload.patch;
+  if (!isPlainObject(patch)) return null;
+
+  const out = cloneJsonValue(baseSnap);
+
+  if (patch.unset !== undefined) {
+    if (!Array.isArray(patch.unset)) return null;
+    for (const k of patch.unset) {
+      if (typeof k !== 'string' || !k || UNSAFE_PATCH_KEYS.has(k)) return null;
+      delete out[k];
+    }
+  }
+  if (patch.set !== undefined) {
+    if (!isPlainObject(patch.set)) return null;
+    for (const k of Object.keys(patch.set)) {
+      if (UNSAFE_PATCH_KEYS.has(k)) return null;
+      const v = patch.set[k];
+      if (v === undefined) delete out[k];
+      else out[k] = cloneJsonValue(v);
+    }
+  }
+  if (patch.agents !== undefined) {
+    if (!isPlainObject(patch.agents)) return null;
+    const baseAgents = Array.isArray(out.agents) ? out.agents : [];
+    const byId = new Map();
+    for (const ag of baseAgents) {
+      if (isPlainObject(ag) && typeof ag.id === 'string' && ag.id) byId.set(ag.id, ag);
+    }
+    if (patch.agents.remove !== undefined) {
+      if (!Array.isArray(patch.agents.remove)) return null;
+      for (const id of patch.agents.remove) {
+        if (typeof id !== 'string' || !id) return null;
+        byId.delete(id);
+      }
+    }
+    if (patch.agents.upsert !== undefined) {
+      if (!Array.isArray(patch.agents.upsert)) return null;
+      for (const row of patch.agents.upsert) {
+        if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id) return null;
+        byId.set(row.id, cloneJsonValue(row));
+      }
+    }
+    const nextAgents = [];
+    const seen = new Set();
+    if (patch.agents.order !== undefined) {
+      if (!Array.isArray(patch.agents.order)) return null;
+      for (const id of patch.agents.order) {
+        if (typeof id !== 'string' || !id || seen.has(id) || !byId.has(id)) return null;
+        seen.add(id);
+        nextAgents.push(byId.get(id));
+      }
+    } else {
+      for (const orig of baseAgents) {
+        const id = orig?.id;
+        if (typeof id === 'string' && id && !seen.has(id) && byId.has(id)) {
+          seen.add(id);
+          nextAgents.push(byId.get(id));
+        }
+      }
+      if (Array.isArray(patch.agents.upsert)) {
+        for (const row of patch.agents.upsert) {
+          if (row && typeof row.id === 'string' && !seen.has(row.id) && byId.has(row.id)) {
+            seen.add(row.id);
+            nextAgents.push(byId.get(row.id));
+          }
+        }
+      }
+    }
+    out.agents = nextAgents;
+  }
+
+  out.etag = deltaPayload.etag;
+  return out;
 }

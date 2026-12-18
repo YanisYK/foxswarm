@@ -55,7 +55,7 @@ flowchart TD
 
   Backend --> Sidecar
   Backend --> McpSrv
-  Sidecar -->|"SSE /api/stream + ETag GET"| AuxPane
+  Sidecar -->|"SSE /api/stream, ETag GET, 206 Range & /api/jury-note"| AuxPane
   McpSrv -->|"ui://foxswarm/app.html + callServerTool"| GlobalApp
   Bundle -.->|"served by"| McpSrv
 ```
@@ -66,18 +66,18 @@ flowchart TD
 
 | Path | Runtime / Stack | Role |
 | --- | --- | --- |
-| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.1.0), icon (`assets/logo.svg`), and suggested prompts. |
+| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.2.0), icon (`assets/logo.svg`), and suggested prompts. |
 | `mcp_config.json` | Antigravity MCP config | Registers the stdio MCP App server (`node ${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs`). |
 | `package.json` | Node.js `>=22.5.0` ESM (`"type": "module"`) | Declares `engines.node >=22.5.0` and only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
 | `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, Systematic Jury Rule with adaptive sizing (Focused 1-Specialist + 2-Judge vs 2 to 50+ builders), Turn-1 launch plan, and Focused/Multi-Track Fast-Start defaults. |
-| `skills/foxswarm/scripts/foxswarm_workflow.py` | Python 3 stdlib (`run_workflow`) | Async pipeline (Stage 0 to Stage 4), Focused 1-Specialist bypass, watchdog execution, `final_render_ready`, live Jury notes injection, Jury/Improver rounds, rollback, and final telemetry output. |
-| `skills/foxswarm/scripts/foxswarm_core.py` | Python 3 stdlib (zero third-party deps) | Pure-Python core library: `resolve_execution_mode()` (including `"focused"`), `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`), studio detection, ecosystem auto-discovery, RAM wave sizing, 0-token preflight probes, Jury note helpers (`load_jury_notes`, `mark_jury_notes_status`, `format_jury_notes_block`), Git checkpoints, non-Git backups, and memory persistence. |
+| `skills/foxswarm/scripts/foxswarm_workflow.py` | Python 3 stdlib (`run_workflow`) | Async pipeline (Stage 0 to Stage 3), Focused 1-Specialist bypass, `SharedTranscriptPoller` O(1) watchdog execution, Stage 3 incremental preflight cache with rollback invalidation, `final_render_ready`, live Jury notes injection, Jury/Improver rounds, rollback, and final telemetry output. |
+| `skills/foxswarm/scripts/foxswarm_core.py` | Python 3 stdlib (zero third-party deps) | Pure-Python core library: `resolve_execution_mode()` (including `"focused"`), `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`), studio detection, ecosystem auto-discovery, RAM wave sizing, 0-token incremental preflight probes (fingerprinted by `(realpath, mtime_ns, size)` + local HTML asset deps), `scan_agent_transcripts_batch`, Jury note helpers (`load_jury_notes`, `mark_jury_notes_status`, `format_jury_notes_block`), Git checkpoints, non-Git backups, and memory persistence. |
 | `skills/foxswarm/studios/studio_profiles.json` | JSON (`schema_version: "5.5"`) | Declarative registry of 7 domain studio profiles with detection keywords, workspace signals, skills/MCP mappings, quality gates, rubrics, and anti-patterns. |
-| `shared/backend_core.mjs` | Node.js `>=22.5` ESM + built-in `node:sqlite` | Run indexer, incremental transcript parser with solo-turn mascot fidelity, visual-only `final_render` + `jury_chat_open` + `jury_notes` resolver, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
-| `sidecars/foxswarm/main.mjs` & `sidecar.json` | Node.js ESM + `sidecar_sdk` | RAM-preloaded Sidecar HTTP server powering the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), HTTP `206` Range video streaming, CSRF-protected `/api/jury-note`, and `--standalone` HTTP server for local QA. |
+| `shared/backend_core.mjs` | Node.js `>=22.5` ESM + built-in `node:sqlite` | Run indexer, incremental transcript parser with solo-turn mascot fidelity, `computeSnapshotDelta`/`applySnapshotDelta` delta engine, visual-only `final_render` + `jury_chat_open` + `jury_notes` resolver, conversation-scoped snapshot builder, continuous multi-run merger, Jury pillar aggregator, and safe artifact reader. |
+| `sidecars/foxswarm/main.mjs` & `sidecar.json` | Node.js ESM + `sidecar_sdk` | RAM-preloaded Sidecar HTTP server powering the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), Shared SSE Watcher Hub, `/api/run?sinceEtag=` delta serving, HTTP `206` Range video streaming, CSRF-protected `/api/jury-note`, and `--standalone` HTTP server for local QA. |
 | `mcp/foxswarm_app_server.mjs` | Node.js ESM + MCP SDK | Stdio MCP server exposing `open_foxswarm` (global sidebar entrypoint), `ui://foxswarm/app.html`, and 7 app-only tools (5 read/prefs + 2 scoped Jury note tools). |
-| `ui/shell.html`, `ui/app.js`, `ui/graph.js`, `ui/styles.css` | Vanilla JS / CSS / SVG | 4-tab live monitor (`Overview`, `Members`, `Graph`, `Jury`), Option C Dynamic Island render-ready pill, visual-only Final Render viewer, scoped Jury feedback chat, and dual `Steps`/`Network` SVG graph engine. |
-| `ui/bridge_entry.mjs` & `ui/build_ui.mjs` | Bun bundler + `@modelcontextprotocol/ext-apps` | Dual-transport runtime bridge (`window.ArenaBridge`) and build script producing the single-file offline `ui/foxswarm.html` bundle under a 4 MiB ceiling. |
+| `ui/shell.html`, `ui/app.js`, `ui/graph.js`, `ui/styles.css` | Vanilla JS / CSS / SVG | 4-tab live monitor (`Overview`, `Members`, `Graph`, `Jury`), unified Option C Dynamic Island (Needs-you & Final render ready), smooth in-place 366ms Jury score bar patching, visual-only Final Render viewer, scoped Jury feedback chat, and dual `Steps`/`Network` SVG graph engine. |
+| `ui/bridge_entry.mjs` & `ui/build_ui.mjs` | Bun bundler + `@modelcontextprotocol/ext-apps` | Dual-transport runtime bridge (`window.ArenaBridge`) with transparent per-run incremental delta cache/merge and build script producing the single-file offline `ui/foxswarm.html` bundle under a 4 MiB ceiling. |
 
 ---
 
@@ -144,7 +144,7 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 
 ### Focused Execution Mode (1 Specialist + 2 Independent Judges)
 
-`resolve_execution_mode()` in `foxswarm_core.py` resolves `execution_mode="focused"` explicitly or automatically when `execution_mode="auto"` receives exactly `1` preplanned track in `args["tracks"]`. `fast_start_enabled = len(preplanned_tracks) >= 1` and `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`) allow single-track Fast-Start whenever explicit `owned_scope`/`deliverable_contract` and `verification_checks` are present (still rejecting raw or vague prompts). When `execution_mode == "focused"` and `len(raw_angles) == 1`, `foxswarm_workflow.py` executes the single specialist directly on disk in Stage 2, persists lossless handoffs to `tracks/track_1.md` and `champion_r1.md`, bypasses Stage 2 Group Synthesis and redundant Lead Integrator merge, then runs Stage 3 0-token preflight probes, `final_render_ready` emission, independent Jury (`>= 2` judges by default), and the Stage 4 Surgical Improver loop normally.
+`resolve_execution_mode()` in `foxswarm_core.py` resolves `execution_mode="focused"` explicitly or automatically when `execution_mode="auto"` receives exactly `1` preplanned track in `args["tracks"]`. `fast_start_enabled = len(preplanned_tracks) >= 1` and `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`) allow single-track Fast-Start whenever explicit `owned_scope`/`deliverable_contract` and `verification_checks` are present (still rejecting raw or vague prompts). When `execution_mode == "focused"` and `len(raw_angles) == 1`, `foxswarm_workflow.py` executes the single specialist directly on disk in Stage 2, persists lossless handoffs to `tracks/track_1.md` and `champion_r1.md`, bypasses Stage 2 Group Synthesis and redundant Lead Integrator merge, then runs Stage 3 0-token preflight probes, `final_render_ready` emission, independent Jury (`>= 2` judges by default), and the Stage 3 Surgical Improver loop normally.
 
 ### Resilience, Worker Routing, and Anti-Hang Watchdog
 
@@ -190,11 +190,11 @@ API endpoints use `Cache-Control: no-store` and remain read-only except for sync
 | --- | --- | --- |
 | `GET /api/health` | None | `{"ok":true,"service":"foxswarm"}` |
 | `GET /api/runs` | `convId` (or `conversationId`), `strict` (`1`/`true`) | `{ runs, conversationId, rootConversationId, chatTitle, scoped, uiPrefs }` |
-| `GET /api/run` | `runId` (required), `etag` (optional), `demoStep` (optional) | Full snapshot with composite `etag` and `ui_prefs`, or `{"unchanged":true}` on ETag hit (404 `run_not_found` if missing). |
+| `GET /api/run` | `runId` (required), `etag` (optional), `sinceEtag` (optional), `demoStep` (optional) | Full snapshot with composite `etag` and `ui_prefs`, lightweight `{ delta: true, base_etag, etag, patch }` when `sinceEtag` matches cached base (automatic full-snapshot fallback on mismatch), or `{"unchanged":true}` on ETag hit (404 `run_not_found` if missing). |
 | `GET /api/chat` | `runId`, `agentId`, `convId` | Plain-English translated timeline events and current activity for the target agent transcript. |
 | `GET /api/artifact` | `runId`, `artifactId` | Streams allowlisted visual artifacts and Jury attachments with RFC HTTP `206 Partial Content` Range support (`Accept-Ranges: bytes`, `Content-Range`, `416`) for `.mp4` playback, sandboxed SVG headers, and traversal/NTFS ADS rejection. |
 | `GET /api/prefs` | Optional `showSubagents`, `focusMode`, `hideInactive`, `graphView` (`steps`/`network`) | Reads or atomically updates synced UI preferences and returns `{ prefs }`. |
-| `GET /api/stream` | Optional `runId` | `200 OK` Server-Sent Events stream (`text/event-stream; charset=utf-8`, `Cache-Control: no-cache`) emitting `event: ping` and debounced (~120 ms) `event: update` notifications via `fs.watch`, closing all watchers and `unref()` timers on `req.on('close')`. |
+| `GET /api/stream` | Optional `runId` | `200 OK` Server-Sent Events stream (`text/event-stream; charset=utf-8`, `Cache-Control: no-cache`) backed by a ref-counted Shared SSE Watcher Hub emitting `event: ping` and debounced `event: update` notifications across concurrent subscribers with zero duplicate OS watchers and clean teardown on `req.on('close')`. |
 | `POST /api/jury-note` | JSON `{ runId, text, timecode?, attachments? }` | CSRF-protected (`Origin`/`Sec-Fetch-Site` check, `403` on cross-site) append to `<run_dir>/jury_notes.jsonl` + sanitized base64 image saves under `jury_attachments/` with immediate ETag invalidation. |
 | `DELETE /api/jury-note` | `runId`, `noteId` (`POST /api/jury-note/delete` fallback) | CSRF-protected removal permitted strictly while note `status === "queued"` (4xx once `seen_by_jury`), invalidating snapshot ETag. |
 
@@ -241,12 +241,12 @@ Because MCP App HTML resources run in sandboxed iframes without external network
 
 The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
 - **Strict per-conversation scoping**: Passes `strict=1` with `window.sidecar.conversationId` (or `?conversationId=`). Conversations without FoxSwarm activity display a calm sleeping-fox empty state and never leak agents from unrelated chats.
-- **Dynamic Island (`#focusIslandShell`)**: Single-surface activity indicator (`buildFocusIslandPayload`) prioritizing Needs you (#1) > native macOS Option C Final render ready (#2, `.is-render-ready`, crisp `"Render ready"` compact label with zero nested pill, expanded `"Final render ready"` + `"Jury stage"` footer + inline `"Open Jury"` link `#focusActionLink`, per-revision acknowledgment via `seenFinalRenderRev`) > active running agent (#3), with `180 ms` hover-intent, `14px/14px` symmetry, and `0px` CLS.
+- **Dynamic Island (`#focusIslandShell` / `#focusIsland`)**: Single-surface Option C activity indicator (`buildFocusIslandPayload`) prioritizing Needs you (#1, `.is-needs-you`, amber dot, `"Needs you"` | `Chat` chevron via `#focusActionLabelText`, expanded `"Action needed"` + `"Open chat"` cue) > Final render ready (#2, `.is-render-ready`, emerald dot, `"Render ready"` | `Jury` chevron, expanded `"Final render ready"` + `"Jury stage"` footer + `"Open Jury"` cue, per-revision acknowledgment via `seenFinalRenderRev`) > active running agent (#3). Both Option C alert modes inherit the native 220px compact width with zero nested HTML pills, neutral monochrome borders/rails, `180 ms` hover-intent, `14px/14px` symmetry, and `0px` CLS.
 - **4 Synchronized Tabs**:
   - `Overview`: Swarm-styled reformulated goal card with calm `Recovered by Integrator` task reconciliation, current-run Jury score hero card (shown only once the current run's Jury finishes), and grouped agent status list (`Needs you` pinned first, `Orchestrator`, `Active`, and completed agents) with enlarged pixel mascot tiles.
   - `Members`: Complete team directory with filters and compact wave accordions.
   - `Graph`: Interactive SVG renderer (`ui/graph.js`) supporting `Steps` (5-lane constellation: `Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) and `Network` (radial hub-and-spoke topology with exchange counters), playback timeline scrubbing, `Current`/`History` scope toggle, `Hide inactive` live filter, and `prefers-reduced-motion` compliance.
-  - `Jury`: Visual-only Final Render viewer (`#juryFinalRender`, `#juryFinalVideo`, `#juryFinalImg`, `#renderLightbox`; hidden on pure-code runs), `jury_chat_open`-scoped live feedback composer (`#juryChatBox`, `#juryNotesList`, `#juryAttachBtn`, `#juryPinTimeBtn`), Output Quality summary card with 3 pillar bars (`Engineering`, `Design`, `Polish`), chronological round/verdict timeline, verified artifact previews, and collapsible `Previous jury runs` archive.
+  - `Jury`: Visual-only Final Render viewer (`#juryFinalRender`, `#juryFinalVideo`, `#juryFinalImg`, `#renderLightbox`; hidden on pure-code runs), `jury_chat_open`-scoped live feedback composer (`#juryChatBox`, `#juryNotesList`, `#juryAttachBtn`, `#juryPinTimeBtn`), Output Quality summary card with smooth in-place 366ms score & 3-pillar bar micro-transitions (`Engineering`, `Design`, `Polish`, `prefers-reduced-motion` safe), chronological round/verdict timeline, verified artifact previews, and collapsible `Previous jury runs` archive.
 
 ---
 

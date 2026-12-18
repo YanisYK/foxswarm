@@ -1,7 +1,7 @@
 {
   "name": "foxswarm",
   "displayName": "FoxSwarm",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Adaptive multi-agent swarm and live monitor for Antigravity: scales parallel specialists dynamically, enforces independent Jury scoring with self-correction, and tracks every agent in real time.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
