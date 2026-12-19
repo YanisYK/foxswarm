@@ -16,7 +16,10 @@ import time
 import tokenize
 import unittest
 
-import yaml
+try:
+    import yaml  # Optional for stdlib-only CI runners
+except ImportError:
+    yaml = None
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ARENA_ROOT = os.path.dirname(SCRIPTS_DIR)
@@ -2779,9 +2782,18 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         )
         self.assertEqual(r_git_overlap["effective_workspace"], "share")
 
-        # 2. Smart Group Synthesis threshold: 18 in direct disjoint mode vs 10 otherwise
-        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=True), 18)
-        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=False), 10)
+        # 2. Smart Group Synthesis threshold: 10 in direct disjoint mode vs 6 otherwise (overrideable via env)
+        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=True), 10)
+        self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=False), 6)
+        _prev_gt = os.environ.get("FOXSWARM_GROUP_SYNTH_THRESHOLD")
+        try:
+            os.environ["FOXSWARM_GROUP_SYNTH_THRESHOLD"] = "18"
+            self.assertEqual(arena_core.resolve_group_synthesis_threshold(direct_disjoint_write=True), 18)
+        finally:
+            if _prev_gt is None:
+                os.environ.pop("FOXSWARM_GROUP_SYNTH_THRESHOLD", None)
+            else:
+                os.environ["FOXSWARM_GROUP_SYNTH_THRESHOLD"] = _prev_gt
 
         # 3. 0-token non-Git backup diff digest (difflib) + compiled bundle skip + markdown rendering
         tmp_ws = tempfile.mkdtemp(prefix="foxswarm_opt_ws_")
@@ -2871,7 +2883,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 self.assertEqual(r_git14["result"]["effective_workspace"], "inherit")
                 keys_14 = [c["key"] for c in r_git14["calls"]]
                 self.assertEqual(sum(1 for k in keys_14 if k.startswith("stage_2_compete")), 14)
-                self.assertFalse(any(k.startswith("stage_2_semi") for k in keys_14), "14 direct-disjoint builders should skip stage_2_semi (<= 18)")
+                self.assertTrue(any(k.startswith("stage_2_semi") for k in keys_14), "14 direct-disjoint builders should trigger stage_2_semi under v1.3.0 default threshold (10)")
 
                 w_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_2_compete"))
                 l_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_2_synth"))
@@ -3514,7 +3526,11 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             )
             self.assertEqual(cap_sec[0]["score"], 75)
             self.assertIn("secret_leak_cap_75", cap_sec[0]["caps_applied"])
-            self.assertEqual(cap_sec[1]["score"], 0)
+            self.assertIsNone(cap_sec[1]["score"])
+            self.assertFalse(cap_sec[1]["graded"])
+            rank_sec = arena_core.compute_round_ranking(cap_sec)
+            self.assertEqual(rank_sec["min_score"], 75)
+            self.assertEqual(rank_sec["ungraded_count"], 1)
 
             # 5. find_agent_transcript_file skips empty dirs & enforces min_mtime
             empty_cid = "e1112222-3333-4444-5555-666677778801"

@@ -82,7 +82,7 @@ const MUTABLE_NOTE_DELETE_ANNOTATIONS = {
 };
 
 const server = new Server(
-  { name: 'foxswarm', version: '1.2.0' },
+  { name: 'foxswarm', version: '1.3.0' },
   { capabilities: { tools: {}, resources: {} } }
 );
 

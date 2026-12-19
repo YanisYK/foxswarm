@@ -9,7 +9,7 @@ description: >
   media edit (never auto-launch on a brand-new conversation).
 license: MIT
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   author: FoxSwarm
 ---
 

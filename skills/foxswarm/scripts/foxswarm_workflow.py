@@ -1287,8 +1287,11 @@ temp_git_dir = tempfile.mkdtemp(prefix="arena_git_") if git_enabled else None
 temp_git_index = os.path.join(temp_git_dir, "index") if temp_git_dir else None
 pre_run_git_tree = None
 pre_run_git_files = set()
-best_git_tree = None
-best_git_files = set()
+best_git_tree = state.get("best_git_tree") or None
+best_git_files = set(state.get("best_git_files") or ())
+_harness_guards_mod = _load_sibling_module("foxswarm_harness_guards")
+_lesson_attr_mod = _load_sibling_module("foxswarm_lesson_attribution")
+_git_snap_task = None
 pre_run_nongit_backup = []
 pre_run_nongit_inventory = None
 best_nongit_backup = []
@@ -1304,8 +1307,12 @@ effective_goal_subtitle = arg_goal_subtitle
 
 try:
     if git_enabled:
-        pre_run_git_tree, pre_run_git_files = arena_core.snapshot_git_tree(git_root, temp_git_index)
-        best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
+        _git_snap_task = asyncio.create_task(
+            asyncio.to_thread(arena_core.snapshot_git_tree, git_root, temp_git_index)
+        )
+        if best_git_tree:
+            pre_run_git_tree = state.get("pre_run_git_tree") or best_git_tree
+            pre_run_git_files = set(state.get("pre_run_git_files") or best_git_files)
 
     # Emit run_started + latest_run.json immediately for FoxSwarm UI
     emit_live(
@@ -1820,19 +1827,34 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     bench_standards_line = "; ".join(
         arena_core.strip_long_dashes(str(s)) for s in (benchmark_rubric_brief.get("reference_standards") or [])[:4]
     )
-    _mem_lead_cap = 450 if len(angles) >= 8 else 800
-    _smart_mem_lead_raw = arena_core._strip_raw_md_symbols(
-        arena_core.load_memory_lessons(
-            active_studios=active_studios,
-            max_chars=_mem_lead_cap,
-            raw_task=task,
-            files_touched=_ws_rel_files or None,
+    _mem_lead_cap = 1200 if len(angles) >= 8 else 1800
+    _mem_spec_cap = 1200
+    _attr_mode = _lesson_attr_mod.attribution_mode() if (_lesson_attr_mod is not None and hasattr(_lesson_attr_mod, "attribution_mode")) else "off"
+    _mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)
+    _smart_mem_lead_raw = ""
+    if _lesson_attr_mod is not None and _attr_mode == "enforce" and hasattr(_lesson_attr_mod, "select_top_k"):
+        _picked_lessons = _lesson_attr_mod.select_top_k(
+            _mem_dir_path,
+            candidates=list(_ws_rel_files or ()) + [task],
+            studio_tags=active_studios,
             top_k=5,
-            include_permanent=False,
+            max_chars=_mem_lead_cap,
         )
-    )
+        if _picked_lessons:
+            _smart_mem_lead_raw = _lesson_attr_mod.format_compact_bullets(_picked_lessons, max_chars=_mem_lead_cap)
+    if not _smart_mem_lead_raw:
+        _smart_mem_lead_raw = arena_core._strip_raw_md_symbols(
+            arena_core.load_memory_lessons(
+                active_studios=active_studios,
+                max_chars=_mem_lead_cap,
+                raw_task=task,
+                files_touched=_ws_rel_files or None,
+                top_k=5,
+                include_permanent=False,
+            )
+        )
     _smart_mem_spec_raw = (
-        arena_core.truncate_clean_boundary(_smart_mem_lead_raw, 550)
+        arena_core.truncate_clean_boundary(_smart_mem_lead_raw, _mem_spec_cap)
         if _smart_mem_lead_raw
         else ""
     )
@@ -1929,6 +1951,14 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             "best_nongit_inventory": best_nongit_inventory,
         })
         persist_state(run_id, state)
+
+    if _git_snap_task is not None:
+        pre_run_git_tree, pre_run_git_files = await _git_snap_task
+        _git_snap_task = None
+        if not best_git_tree:
+            best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
+        state["pre_run_git_tree"] = pre_run_git_tree
+        state["pre_run_git_files"] = sorted(pre_run_git_files)
 
     # -----------------------------------------------------------------------
     # STAGE 2: FULL PARALLEL COMPETITION / BUILDERS WAVES + HIERARCHICAL INTEGRATION + SYNTHESIS
@@ -2632,8 +2662,8 @@ Working Rules
                 if o["ok"]:
                     reduced.append(o["value"])
                 else:
-                    g_names = ", ".join(str(e.get("angle_name") or f"Track {e.get('index', '?')}") for e in g_entries[:6])
-                    g_files = ", ".join(str(e.get("file_path") or "") for e in g_entries[:6] if e.get("file_path"))
+                    g_names = ", ".join(str(e.get("angle_name") or f"Track {e.get('index', '?')}") for e in g_entries)
+                    g_files = ", ".join(str(e.get("file_path") or "") for e in g_entries if e.get("file_path"))
                     stalled_or_failed_tracks.append({
                         "name": f"Group P{synth_pass} G{g_idx} ({len(g_entries)} tracks: {g_names})",
                         "owned_scope": g_files,
@@ -3426,6 +3456,7 @@ Scoring Rules & Constraints
             animation_quality=preflight.get("animation_quality"),
             web_probe=preflight.get("web_probe"),
             media_probe=preflight.get("media_probe"),
+            contract_drift=preflight.get("contract_drift"),
         )
         ranking = arena_core.compute_round_ranking(verdicts)
         telemetry.record_round_caps(ranking)
@@ -3520,12 +3551,15 @@ Scoring Rules & Constraints
             "round": round_idx,
             "decision": decision,
             "git_action": git_action,
-            "scores": {v["judge"]: v["score"] for v in verdicts},
+            "scores": {v["judge"]: v["score"] for v in verdicts if v.get("graded", True) is not False},
             "min_score": ranking["min_score"],
             "avg_score": ranking["avg_score"],
             "blocking_issues": ranking["blocking_total"],
             "visual_artifacts_verified": len(preflight["visual_artifacts"]["verified"]),
             "disk_long_dashes": preflight["disk_long_dashes"]["total_count"],
+            "caps_applied": sorted({c for v in verdicts for c in (v.get("caps_applied") or [])}),
+            "ungraded_count": int(ranking.get("ungraded_count", 0)),
+            "probe_cache_stats": preflight.get("probe_cache_stats"),
         }
         experiment_log.append(round_entry)
         emit_live(
@@ -3556,6 +3590,8 @@ Scoring Rules & Constraints
         state["stagnation_count"] = stagnation_count
         state["best_nongit_backup"] = best_nongit_backup
         state["best_nongit_inventory"] = best_nongit_inventory
+        state["best_git_tree"] = best_git_tree
+        state["best_git_files"] = sorted(best_git_files) if best_git_files else []
         state["pre_jury_fix_used"] = pre_jury_fix_used
         state["prev_round_visual_snapshots"] = prev_round_visual_snapshots
         state["prev_visual_round_idx"] = prev_visual_round_idx
@@ -3823,6 +3859,7 @@ Constraints & Execution Rule
                         work_dir=cwd,
                         baseline_files=best_nongit_inventory,
                         scopes=nongit_inventory_scopes,
+                        candidate_files=(current_candidate.get("files_touched") or []) if isinstance(current_candidate, dict) else [],
                         exclude_dirs=[runs_dir],
                     )
                 workspace_dirty_unverified = False
@@ -3852,10 +3889,6 @@ Constraints & Execution Rule
         collected_lessons.extend(v.get("durable_lessons") or v.get("durable_lessons_fr") or [])
     collected_lessons = arena_core._dedupe_str_list(collected_lessons)[:3]
 
-    memory_saved = False
-    if save_memory and collected_lessons:
-        memory_saved = arena_core.append_memory_lessons(raw_task, collected_lessons, studios=active_studios)
-
     _final_unseen_jury = [n for n in arena_core.load_jury_notes(run_dir) if n.get("status") == "queued"]
     final_approved = bool(
         best_verdicts
@@ -3864,6 +3897,49 @@ Constraints & Execution Rule
         and (bool((best_ranking or {}).get("all_benchmarks_passed", False)) if strict_world_benchmark else True)
         and not _final_unseen_jury
     )
+
+    # Gate durable memory writes strictly AFTER final_approved and validate against verdict leakage.
+    memory_saved = False
+    _validate_exp_fn = (
+        _harness_guards_mod.validate_experience_entry
+        if (_harness_guards_mod is not None and _harness_guards_mod.guards_enabled())
+        else None
+    )
+    if save_memory and collected_lessons and final_approved:
+        _admitted_lessons = []
+        for _ls in collected_lessons:
+            if callable(_validate_exp_fn):
+                _ok_l, _, _clean_l = _validate_exp_fn(
+                    _ls,
+                    final_approved=final_approved,
+                    strict=(os.environ.get("FOXSWARM_STRICT_EXPERIENCE", "0").strip() == "1"),
+                )
+                if _ok_l and _clean_l:
+                    _admitted_lessons.append(_clean_l if isinstance(_clean_l, str) else _clean_l.get("lesson", ""))
+            else:
+                _admitted_lessons.append(_ls)
+        _admitted_lessons = [x for x in _admitted_lessons if str(x).strip()]
+        if _admitted_lessons:
+            memory_saved = arena_core.append_memory_lessons(raw_task, _admitted_lessons, studios=active_studios)
+            if _lesson_attr_mod is not None and hasattr(_lesson_attr_mod, "admit_lesson"):
+                for _ls_txt in _admitted_lessons:
+                    try:
+                        _lesson_attr_mod.admit_lesson(
+                            os.path.dirname(arena_core.MEMORY_FILE_PATH),
+                            {
+                                "domain": active_studios[0] if active_studios else "global",
+                                "studio_tags": active_studios or ["global"],
+                                "cue": effective_goal_title or "",
+                                "lesson": _ls_txt,
+                                "error_signature": f"run_{profile_name}_{active_studios[0] if active_studios else 'global'}",
+                                "source_score": best_min_score,
+                                "files_touched": list((best_champion or {}).get("files_touched") or []) if isinstance(best_champion, dict) else [],
+                            },
+                            final_approved=final_approved,
+                            run_id=run_id,
+                        )
+                    except Exception:
+                        pass
     summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
     blind_audit = {
         "approved": final_approved,
@@ -3971,6 +4047,8 @@ Constraints & Execution Rule
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 except BaseException as exc:
+    if _git_snap_task is not None and not _git_snap_task.done():
+        _git_snap_task.cancel()
     try:
         exc_name = type(exc).__name__
         low_exc = str(exc).lower()

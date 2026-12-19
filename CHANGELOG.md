@@ -7,15 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-19
+
 ### Added
 
+- **Harness2-Inspired Reliability Guards (`foxswarm_harness_guards.py`)**: Zero-dependency stdlib runtime guards adapted selectively from Google Research's [Harness2](https://github.com/google-research/harness2) ([arXiv:2610.14224](https://arxiv.org/abs/2610.14224)) behind `FOXSWARM_HARNESS_GUARDS=1`: durable-lesson verdict-leakage tripwire (`validate_experience_entry` covering FoxSwarm and Harness2 grader markers plus multiline parsing), deterministic SHA-1 blind candidate IDs (`assign_blind_ids`, opt-in via `FOXSWARM_BLIND_IDS=1`), `RunLedger` duplicate-call/budget tracking, content-addressed `compute_run_identity` (`SHA-256[:16]`), fail-closed `promote_gate`, pairwise line-Jaccard diversity check, `parse_optional_score` (never coercing `None`/malformed scores to `0`), cross-platform `atomic_lockfile`, and `scrub_personal_paths`.
+- **Lesson Attribution & Lifecycle Engine (`foxswarm_lesson_attribution.py`)**: Additive sidecar (`lessons_events.jsonl` append-only source of truth + rebuildable `lessons_store.json`) beside untouched `lessons_learned.md`, behind `LESSON_ATTRIBUTION_MODE=off|shadow|enforce` (default `shadow`). Tracks 10% deterministic shadow holdout lift, recency-decayed asymmetric Beta-LCB scoring (half-life 15, `2x` harm penalty), 4-state lifecycle (`candidate`, `active`, `probation`, `quarantined` evaluated before `probation`), Jaccard deduplication (`>= 0.70`), opposite-polarity conflict suppression, compact bullet-only injection, and `--as-of <seq>` deterministic replay.
+- **0-Token Evaluation Fixture Runner (`foxswarm_eval_fixtures.py`)**: Standalone stdlib benchmark suite (`E1` to `E6`) verifying memory hygiene, attribution lifecycle, blind selector stability, ledger/cache identity, judge calibration, and resume checkpoint contracts in `< 0.5 s` with zero tokens and zero host state.
+- **Overview GOAL Card Phase Groups & Clickable Mascots (`ui/app.js`, `ui/styles.css`, `ui/foxswarm.html`)**: Adds quiet inline phase mini-headers (`Prep`, `Builders`, `Groups`, `Champion`, `Jury` with tabular `done/total` counters) strictly when tasks span `>= 2` phases, plus accessible clickable mascot buttons (`.task-mascot-btn`) opening the matching agent chat (`Open <role> chat`) or Jury tab (`Open <role> in Jury`), showing a compact role tag only at `>= 700 px` to protect narrow `300-420 px` side panels.
+- **Community & Ecosystem Additions (PRs #25-#31)**: Stdlib TOML and optional `yaml.compose_all` (`SafeLoader`) config syntax preflight probe with `OSError` path redaction (`#25`, `#30`), `1-4` keyboard shortcuts for monitor tabs (`#27`), optional `why` rationale lines on `shared_contracts` (`#29`), HOL Plugin Scanner `100/100` (Grade A) security fixes and SHA-pinned scanner CI (`#28`), and Glama MCP Server badge & directory section in `README.md` (`#31`).
 - **Workspace Share Fast-Path & Direct Disjoint Resolver (`foxswarm_fastpath.py`)**: Added zero-side-effect `can_use_workspace_share()` and `resolve_direct_disjoint_write()` pre-checks so Stage 2 validates Git worktree eligibility and direct disjoint disk-write rollback protection before launching parallel builders.
-- **Pipelined Wave & Early 8-10 Group Synthesis (`foxswarm_pipeline.py`)**: Added `run_wave_with_pipelined_groups()` to overlap early 8-10 Group Synthesis with slower concurrent wave workers while preserving deterministic `wave_angles` ordering and safe exception/cancellation handling.
-- **Extended 0-Token Preflight Probes & Mechanical Blocker Triage (`foxswarm_probes_ext.py`)**: Added cached JS/MJS/CJS syntax probing (`probe_js_syntax_files`), bounded `CREATE_NO_WINDOW` TypeScript checking (`probe_typescript_tsc`), cross-platform personal path leak scanning (`scan_personal_path_leaks`), and deterministic mechanical blocker classification (`classify_mechanical_preflight_blockers`).
+- **Pipelined Wave & Early 8-10 Group Synthesis (`foxswarm_pipeline.py`)**: Added `run_wave_with_pipelined_groups()` to overlap early Group Synthesis with slower concurrent wave workers while preserving deterministic `wave_angles` ordering and safe exception/cancellation handling.
+- **Extended 0-Token Preflight Probes & Mechanical Blocker Triage (`foxswarm_probes_ext.py`)**: Added cached JS/MJS/CJS syntax probing (`probe_js_syntax_files`), bounded `CREATE_NO_WINDOW` TypeScript checking (`probe_typescript_tsc` with cross-file touched-TS cache invalidation), cross-platform personal path leak scanning (`uv.lock`, `poetry.lock`, `cargo.lock` skipped), oversized-file coverage reporting, and mechanical blocker classification including `animation_quality.low_fps_hits`.
 - **Cross-Module Contract Drift Detector (`foxswarm_contracts.py`)**: Added sub-second pure-stdlib `check_cross_module_contracts()` and `format_contract_drift_block()` (`ast` + regex) across JS/MJS/CJS/TS/TSX and Python with zero false positives on external packages or TypeScript `import type` syntax.
-- **Stack-Aware Persistent Memory Ranking (`foxswarm_memory.py`)**: Added `extract_task_stack_tokens()` and `rank_memory_lessons()` to rank domain lessons by stack, studio, and touched-file relevance with deterministic tie-breaking and clean empty-memory fallback.
-- **Backstage-Only Round Visual Diff Sheets (`foxswarm_visual_diff.py`)**: Added `snapshot_round_visuals()`, `build_backstage_before_after_sheets()`, and `format_backstage_diff_block()` generating Round 1 vs Round 2+ comparison sheets strictly under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury judges only, never modifying `rendered_artifacts`, `final_render_ready`, or UI state.
-- **CWD-Independent Sibling Loading, Verification & Docs**: Added CWD-independent sibling module loading across `foxswarm_core.py`/`foxswarm_workflow.py`, comprehensive unit/integration/UI-isolation tests (`test_54` through `test_60` in `skills/foxswarm/scripts/test_foxswarm.py`), and updated `docs/ARCHITECTURE.md` and `docs/WORKFLOW_STAGES.md`.
+- **Stack-Aware Persistent Memory Ranking (`foxswarm_memory.py`)**: Added `extract_task_stack_tokens()`, `rank_memory_lessons()`, and `format_compact_memory_bullets()` with deterministic tie-breaking and clean empty-memory fallback.
+- **Backstage-Only Round Visual Diff Sheets (`foxswarm_visual_diff.py`)**: Added `snapshot_round_visuals()`, `build_backstage_before_after_sheets()`, and `format_backstage_diff_block()` strictly under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury judges only.
+
+### Fixed
+
+- **Durable Memory Write Ordering & Path Hygiene (`foxswarm_workflow.py`, `foxswarm_core.py`)**: Moved `append_memory_lessons` and `admit_lesson` strictly AFTER `final_approved` is evaluated so unapproved or failed runs never pollute durable memory; wrapped read-modify-write in `atomic_lockfile`; scrubbed local user-home paths; fixed mid-word `[:90]` title clipping and `include_permanent=False` non-`##` fallback.
+- **Resume Checkpoint Rollback (`foxswarm_workflow.py`)**: Persisted `best_git_tree` and `best_git_files` after every Stage 3 round and passed `candidate_files` on non-Git Improver rollback so resuming after Round 1 never reverts kept improvements.
+- **Clean-Runner CI Portability (`test_foxswarm.py`)**: Guarded top-level `import yaml` cleanly so stdlib-only Python environments pass without PyYAML installed.
+- **Judge Calibration & Drift Caps (`foxswarm_core.py`)**: Excluded ungraded (`None`/malformed) judge verdicts from round denominators instead of coercing to `0`, wired `contract_drift_cap_75`, preserved `sub_scores_before_cap`, and surfaced `severe_overflow_hits` and `probe_coverage` notices in preflight markdown.
+
+### Changed
+
+- **Lossless Runtime Overlaps & Priority Diffs (`foxswarm_workflow.py`, `foxswarm_core.py`)**: Overlapped read-only `snapshot_git_tree` with Stage 1 (awaited strictly before Stage 2 mutates disk), lowered default group synthesis threshold to `6` (`10` in direct-disjoint mode, overridable via `FOXSWARM_GROUP_SYNTH_THRESHOLD`), tightened `improve` idle stall timeouts (`270s`/`360s`) with soft `no_file_change_s` telemetry, raised Stage 2 compact memory budget to `1,200`/`1,800` chars, removed `[:6]` truncation on failed group track lists, and upgraded `build_preflight_change_digest` to hunk-priority sorting (`8 KB/file`, `96 KB` total budget).
+- **Deliberately Not Adopted from Harness2**: Outer `R=4k / P=3k` recursion (`~6x-45x` token overhead), self-mutating `C1..C8` runtime prompt/plugin trees, Docker/EU-restricted/HF benchmark adapters (`WorkBuddy-Bench`, `JobBench`, `LAB`), POSIX-only substrates (`fcntl`/`os.killpg`/Vertex/LiteLLM), and unchecked `del base` forced selection.
 
 ## [1.2.0] - 2026-12-18
 
@@ -82,7 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Automated Node.js backend and UI invariant test suite (`tests/backend_core.test.mjs`) and Python orchestrator, Jury, and hygiene test suite (`skills/foxswarm/scripts/test_foxswarm.py`).
   - MIT license, launch visual kit, and initial open-source repository documentation.
 
-[Unreleased]: https://github.com/YanisYK/foxswarm/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/YanisYK/foxswarm/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/YanisYK/foxswarm/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/YanisYK/foxswarm/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/YanisYK/foxswarm/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/YanisYK/foxswarm/releases/tag/v1.0.0

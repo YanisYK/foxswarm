@@ -1,0 +1,524 @@
+"""Additive, rebuildable lesson attribution and lifecycle engine for FoxSwarm.
+
+Sidecar storage beside lessons_learned.md:
+- lessons_events.jsonl (append-only source of truth; enables --as-of <seq> replay)
+- lessons_store.json (materialized v1 index; safe to delete and rebuild)
+lessons_learned.md is never rewritten or mutated by this module.
+"""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+import re
+import time
+
+try:
+    from foxswarm_harness_guards import atomic_lockfile, scrub_personal_paths, validate_experience_entry
+except ImportError:
+    def scrub_personal_paths(text: str) -> str:
+        return str(text or "")
+
+    def validate_experience_entry(entry, *, final_approved: bool, strict: bool = False, forbidden_markers=None):
+        return (bool(final_approved and entry), "ok" if final_approved else "run_not_approved", entry)
+
+    @contextmanager
+    def atomic_lockfile(lock_path, *, timeout_s: float = 5.0, stale_s: float = 30.0):
+        yield os.fspath(lock_path)
+
+__all__ = [
+    "admit_lesson",
+    "attribution_mode",
+    "format_compact_bullets",
+    "rebuild_store",
+    "record_injection",
+    "record_outcome",
+    "select_top_k",
+]
+
+EVENTS_FILENAME = "lessons_events.jsonl"
+STORE_FILENAME = "lessons_store.json"
+LEGACY_MD_FILENAME = "lessons_learned.md"
+LOCK_FILENAME = ".lessons_sidecar.lock"
+HALF_LIFE_SEQ = 15.0
+TOKEN_RE = re.compile(r"[a-z0-9_./-]{2,}", re.IGNORECASE)
+LEGACY_BULLET_RE = re.compile(r"^\s*[-*]\s+(.+)$")
+
+
+def attribution_mode() -> str:
+    raw = os.environ.get("LESSON_ATTRIBUTION_MODE", "shadow").strip().lower()
+    return raw if raw in ("off", "shadow", "enforce") else "shadow"
+
+
+def _paths(memory_dir):
+    base = os.fspath(memory_dir)
+    return (
+        os.path.join(base, EVENTS_FILENAME),
+        os.path.join(base, STORE_FILENAME),
+        os.path.join(base, LOCK_FILENAME),
+        os.path.join(base, LEGACY_MD_FILENAME),
+    )
+
+
+def _tokens(text: str) -> set:
+    return {t.lower() for t in TOKEN_RE.findall(str(text or ""))}
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _stable_lesson_id(domain: str, cue: str, lesson: str) -> str:
+    norm = f"{domain.strip().lower()}|{cue.strip().lower()}|{lesson.strip().lower()}"
+    return "L-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+
+
+def _read_events(events_path: str, as_of_seq=None) -> list:
+    if not os.path.isfile(events_path):
+        return []
+    out = []
+    with open(events_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if as_of_seq is not None and int(ev.get("seq", 0)) > int(as_of_seq):
+                continue
+            out.append(ev)
+    return out
+
+
+def _next_seq(events_path: str) -> int:
+    evs = _read_events(events_path)
+    return (max(int(e.get("seq", 0)) for e in evs) + 1) if evs else 1
+
+
+def _append_event(events_path: str, event: dict) -> int:
+    os.makedirs(os.path.dirname(events_path), exist_ok=True)
+    seq = _next_seq(events_path)
+    payload = dict(event)
+    payload["seq"] = seq
+    payload.setdefault("ts", round(time.time(), 3))
+    with open(events_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    return seq
+
+
+def _write_store_atomic(store_path: str, store: dict) -> None:
+    os.makedirs(os.path.dirname(store_path), exist_ok=True)
+    tmp_path = f"{store_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(store, fh, indent=2, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp_path, store_path)
+
+
+def _derive_state(events: list, as_of_seq=None):
+    lessons = {}
+    max_seq = 0
+    for ev in events:
+        seq = int(ev.get("seq", 0))
+        if seq > max_seq:
+            max_seq = seq
+        kind = ev.get("type")
+        if kind == "admit":
+            data = dict(ev.get("lesson") or {})
+            lid = data.get("id")
+            if not lid:
+                continue
+            lessons[lid] = {
+                "meta": {
+                    "id": lid,
+                    "domain": data.get("domain", "general"),
+                    "studio_tags": list(data.get("studio_tags") or []),
+                    "cue": scrub_personal_paths(data.get("cue", "")),
+                    "lesson": scrub_personal_paths(data.get("lesson", "")),
+                    "error_signature": str(data.get("error_signature", "")),
+                    "polarity": str(data.get("polarity", "require")).lower(),
+                    "cited_verdicts": list(data.get("cited_verdicts") or []),
+                    "source_run_id": str(data.get("source_run_id", "")),
+                    "source_score": data.get("source_score"),
+                    "approved": bool(data.get("approved", False)),
+                    "is_permanent": bool(data.get("is_permanent", False)),
+                    "files_touched": list(data.get("files_touched") or []),
+                    "created_seq": seq,
+                },
+                "events": [],
+                "evidence_count": 1 if data.get("approved") else 0,
+                "injected_count": 0,
+                "helpful_count": 0,
+                "harmed_count": 0,
+                "last_matched_seq": None,
+                "last_applied_seq": None,
+                "override_reset": False,
+                "superseded_by": "",
+            }
+        elif kind == "inject":
+            for lid in ev.get("lesson_ids") or ():
+                if lid in lessons:
+                    lessons[lid]["injected_count"] += 1
+                    lessons[lid]["last_matched_seq"] = seq
+        elif kind == "holdout":
+            for lid in ev.get("lesson_ids") or ():
+                if lid in lessons:
+                    lessons[lid]["last_matched_seq"] = seq
+        elif kind == "outcome":
+            lid = ev.get("lesson_id")
+            if lid in lessons:
+                lessons[lid]["events"].append(ev)
+                cls = ev.get("outcome_class")
+                if cls == "prevented":
+                    lessons[lid]["helpful_count"] += 1
+                    lessons[lid]["evidence_count"] += 1
+                elif cls == "harmed":
+                    lessons[lid]["harmed_count"] += 1
+                    lessons[lid]["evidence_count"] += 1
+                elif cls == "failed_to_prevent":
+                    lessons[lid]["evidence_count"] += 1
+                if ev.get("cohort") == "applied":
+                    lessons[lid]["last_applied_seq"] = seq
+        elif kind == "override":
+            lid = ev.get("lesson_id")
+            if lid in lessons and ev.get("action") == "reset_candidate":
+                lessons[lid]["override_reset"] = True
+                lessons[lid]["events"] = []
+
+    current_seq = int(as_of_seq) if as_of_seq is not None else max_seq
+    derived = {}
+    for lid, rec in lessons.items():
+        w_help = w_miss = w_harm = 0.0
+        n_isolated = n_isolated_harm = n_eligible = n_applied = n_holdout = 0
+        app_fail = hol_fail = 0
+        for ev in rec["events"]:
+            dt = max(0, current_seq - int(ev.get("seq", current_seq)))
+            lam = 0.5 ** (dt / HALF_LIFE_SEQ)
+            iso = bool(ev.get("isolated", False))
+            cls = str(ev.get("outcome_class", "neutral"))
+            cohort = str(ev.get("cohort", "injected_only"))
+            failed = bool(ev.get("error_recurred") or ev.get("regression"))
+            if cohort in ("applied", "injected_only"):
+                n_eligible += 1
+            if cohort == "applied":
+                n_applied += 1
+                if failed:
+                    app_fail += 1
+            elif cohort == "holdout":
+                n_holdout += 1
+                if failed:
+                    hol_fail += 1
+            if cls == "prevented":
+                w_help += lam * (1.0 if iso else 0.25)
+                if iso:
+                    n_isolated += 1
+            elif cls == "failed_to_prevent":
+                w_miss += lam * (1.0 if iso else 0.25)
+                if iso:
+                    n_isolated += 1
+            elif cls == "harmed":
+                w_harm += lam * (1.0 if iso else 0.50)
+                if iso:
+                    n_isolated += 1
+                    n_isolated_harm += 1
+
+        alpha = 2.0 + w_help
+        beta = 2.0 + w_miss + 2.0 * w_harm
+        p_hat = alpha / (alpha + beta)
+        u_lcb = max(0.0, p_hat - 1.28 * math.sqrt(p_hat * (1.0 - p_hat) / (alpha + beta + 1.0)))
+        h_hat = (w_harm + 0.5) / (w_help + w_miss + w_harm + 1.0)
+        lift = ((hol_fail / n_holdout) - (app_fail / n_applied)) if (n_holdout > 0 and n_applied > 0) else None
+        last_ref = rec["last_matched_seq"] if rec["last_matched_seq"] is not None else rec["meta"]["created_seq"]
+        idle_tasks = max(0, current_seq - int(last_ref))
+
+        # Quarantine MUST be evaluated before probation so severe harm never stops at probation.
+        quarantined = (
+            n_isolated_harm >= 2
+            or (n_applied >= 3 and h_hat >= 0.35)
+            or (lift is not None and n_holdout >= 3 and n_applied >= 3 and lift < -0.10)
+            or (n_applied >= 6 and w_help < 0.50)
+            or idle_tasks >= 40
+        )
+        probation = (
+            w_harm >= 1.0
+            or (n_eligible >= 5 and u_lcb < 0.35)
+            or idle_tasks >= 20
+        )
+        cited = {str(v).strip().lower() for v in rec["meta"]["cited_verdicts"]}
+        confounded_only = bool(cited) and cited == {"confounded"}
+        if quarantined:
+            status = "quarantined"
+        elif probation:
+            status = "probation"
+        elif not confounded_only and n_isolated >= 2 and u_lcb >= 0.50 and n_isolated_harm == 0:
+            status = "active"
+        else:
+            status = "candidate"
+
+        derived[lid] = {
+            "meta": dict(rec["meta"], status=status, superseded_by=rec["superseded_by"],
+                         last_matched_seq=rec["last_matched_seq"], last_applied_seq=rec["last_applied_seq"],
+                         evidence_count=rec["evidence_count"], injected_count=rec["injected_count"],
+                         helpful_count=rec["helpful_count"], harmed_count=rec["harmed_count"]),
+            "stats": {"w_help": w_help, "w_miss": w_miss, "w_harm": w_harm, "u_lcb": u_lcb,
+                      "h_hat": h_hat, "lift": lift, "idle_tasks": idle_tasks,
+                      "n_isolated": n_isolated, "n_applied": n_applied, "n_holdout": n_holdout},
+        }
+
+    # Jaccard dedup >= 0.70 (keep higher u_lcb, newer on tie)
+    ids = list(derived.keys())
+    toks = {lid: _tokens(derived[lid]["meta"]["cue"] + " " + derived[lid]["meta"]["lesson"]) for lid in ids}
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a, b = ids[i], ids[j]
+            if derived[a]["meta"]["superseded_by"] or derived[b]["meta"]["superseded_by"]:
+                continue
+            if _jaccard(toks[a], toks[b]) >= 0.70:
+                sa = (derived[a]["stats"]["u_lcb"], derived[a]["meta"]["created_seq"])
+                sb = (derived[b]["stats"]["u_lcb"], derived[b]["meta"]["created_seq"])
+                winner, loser = (a, b) if sa >= sb else (b, a)
+                derived[loser]["meta"]["superseded_by"] = winner
+
+    # Opposite polarity conflict guard on same error_signature
+    by_sig = {}
+    for lid, item in derived.items():
+        sig = item["meta"]["error_signature"].strip().lower()
+        if sig and not item["meta"]["superseded_by"] and item["meta"]["status"] != "quarantined":
+            by_sig.setdefault(sig, []).append(lid)
+    for group in by_sig.values():
+        pols = {derived[lid]["meta"]["polarity"] for lid in group}
+        if "require" in pols and "forbid" in pols:
+            for lid in group:
+                derived[lid]["meta"]["status"] = "probation"
+                derived[lid]["meta"]["conflict_suppressed"] = True
+
+    return current_seq, derived
+
+
+def rebuild_store(memory_dir, *, as_of_seq=None) -> dict:
+    events_path, store_path, lock_path, _ = _paths(memory_dir)
+    if attribution_mode() == "off":
+        return {"schema_version": "1.0", "seq": 0, "lessons": []}
+    with atomic_lockfile(lock_path):
+        events = _read_events(events_path, as_of_seq=as_of_seq)
+        seq, derived = _derive_state(events, as_of_seq=as_of_seq)
+        store = {
+            "schema_version": "1.0",
+            "seq": seq,
+            "lessons": [derived[lid]["meta"] for lid in sorted(derived.keys())],
+        }
+        _write_store_atomic(store_path, store)
+        return store
+
+
+def admit_lesson(memory_dir, entry: dict, *, final_approved: bool, run_id: str) -> dict:
+    if attribution_mode() == "off":
+        return {"admitted": False, "reason": "attribution_off"}
+    if not isinstance(entry, dict):
+        return {"admitted": False, "reason": "invalid_entry_type"}
+    if entry.get("is_fallback"):
+        return {"admitted": False, "reason": "fallback_rejected"}
+    sig = str(entry.get("error_signature") or "").strip()
+    if not sig:
+        return {"admitted": False, "reason": "empty_error_signature"}
+    ok, reason, cleaned = validate_experience_entry(entry, final_approved=final_approved, strict=False)
+    if not ok or not isinstance(cleaned, dict):
+        return {"admitted": False, "reason": reason}
+    domain = str(cleaned.get("domain") or "general").strip()
+    cue = scrub_personal_paths(str(cleaned.get("cue") or "")).strip()
+    lesson = scrub_personal_paths(str(cleaned.get("lesson") or "")).strip()
+    if not lesson:
+        return {"admitted": False, "reason": "empty_lesson"}
+    lid = str(cleaned.get("id") or _stable_lesson_id(domain, cue, lesson))
+    events_path, store_path, lock_path, _ = _paths(memory_dir)
+    with atomic_lockfile(lock_path):
+        record = {
+            "id": lid,
+            "domain": domain,
+            "studio_tags": list(cleaned.get("studio_tags") or [domain]),
+            "cue": cue,
+            "lesson": lesson,
+            "error_signature": sig,
+            "polarity": str(cleaned.get("polarity") or "require").lower(),
+            "cited_verdicts": list(cleaned.get("cited_verdicts") or cleaned.get("verdicts") or []),
+            "source_run_id": str(run_id or ""),
+            "source_score": cleaned.get("source_score"),
+            "approved": bool(final_approved),
+            "is_permanent": bool(cleaned.get("is_permanent", False)),
+            "files_touched": [scrub_personal_paths(p) for p in (cleaned.get("files_touched") or [])],
+        }
+        seq = _append_event(events_path, {"type": "admit", "lesson": record})
+        events = _read_events(events_path)
+        cur_seq, derived = _derive_state(events)
+        _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
+                                         "lessons": [derived[k]["meta"] for k in sorted(derived)]})
+    return {"admitted": True, "id": lid, "seq": seq, "status": derived[lid]["meta"]["status"]}
+
+
+def record_injection(memory_dir, lesson_ids, *, task_id: str, run_id: str) -> list:
+    if attribution_mode() == "off" or not lesson_ids:
+        return []
+    held_out = []
+    injected = []
+    for raw_id in lesson_ids:
+        lid = str(raw_id)
+        # Non-cryptographic deterministic 10% shadow holdout bucketing
+        bucket = int(hashlib.sha1(f"{task_id}|{lid}".encode("utf-8")).hexdigest()[:8], 16) % 10
+        (held_out if bucket == 0 else injected).append(lid)
+    events_path, store_path, lock_path, _ = _paths(memory_dir)
+    with atomic_lockfile(lock_path):
+        if injected:
+            _append_event(events_path, {"type": "inject", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": injected})
+        if held_out:
+            _append_event(events_path, {"type": "holdout", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": held_out})
+        events = _read_events(events_path)
+        cur_seq, derived = _derive_state(events)
+        _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
+                                         "lessons": [derived[k]["meta"] for k in sorted(derived)]})
+    return held_out
+
+
+def record_outcome(memory_dir, lesson_id: str, *, cohort: str, error_recurred: bool, regression: bool,
+                   isolated: bool, outcome_class: str, n_coapplied: int = 1) -> None:
+    if attribution_mode() == "off":
+        return
+    events_path, store_path, lock_path, _ = _paths(memory_dir)
+    with atomic_lockfile(lock_path):
+        _append_event(events_path, {
+            "type": "outcome",
+            "lesson_id": str(lesson_id),
+            "cohort": str(cohort),
+            "error_recurred": bool(error_recurred),
+            "regression": bool(regression),
+            "isolated": bool(isolated),
+            "outcome_class": str(outcome_class),
+            "n_coapplied": int(n_coapplied),
+        })
+        events = _read_events(events_path)
+        cur_seq, derived = _derive_state(events)
+        _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
+                                         "lessons": [derived[k]["meta"] for k in sorted(derived)]})
+
+
+def _hydrate_legacy_md(md_path: str) -> list:
+    if not os.path.isfile(md_path):
+        return []
+    out = []
+    with open(md_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for idx, line in enumerate(fh, 1):
+            m = LEGACY_BULLET_RE.match(line)
+            if not m:
+                continue
+            txt = scrub_personal_paths(m.group(1)).strip()
+            if not txt:
+                continue
+            lid = _stable_lesson_id("legacy", "", txt)
+            out.append({
+                "meta": {"id": lid, "domain": "legacy", "studio_tags": [], "cue": "", "lesson": txt,
+                         "error_signature": f"legacy_{idx}", "polarity": "require", "status": "candidate",
+                         "superseded_by": "", "is_permanent": False, "evidence_count": 0, "created_seq": 0},
+                "stats": {"u_lcb": 0.5, "idle_tasks": 0},
+            })
+    return out
+
+
+def _trim_boundary(text: str, limit: int) -> str:
+    s = scrub_personal_paths(str(text or "")).strip()
+    if len(s) <= limit:
+        return s
+    cut = s[: max(0, limit - 3)]
+    for sep in (". ", "; ", " "):
+        pos = cut.rfind(sep)
+        if pos >= max(12, limit // 2):
+            return cut[:pos].rstrip(".,; ") + "..."
+    return cut.rstrip() + "..."
+
+
+def format_compact_bullets(lessons, *, max_chars: int = 1200) -> str:
+    """Format bullet-only lesson lines respecting max_chars without mid-word clipping."""
+    lines = []
+    used = 0
+    for item in (lessons or ()):
+        meta = item["meta"] if isinstance(item, dict) and "meta" in item else item
+        tag = "[CONTESTED] " if meta.get("status") == "probation" else ""
+        cue = str(meta.get("cue") or "").strip()
+        body = str(meta.get("lesson") or "").strip()
+        raw = f"- {tag}{cue}: {body}" if cue else f"- {tag}{body}"
+        raw = " ".join(raw.split())
+        remain = int(max_chars) - used - (1 if lines else 0)
+        if remain < 18:
+            break
+        if len(raw) > remain:
+            raw = _trim_boundary(raw, remain)
+        if not raw or len(raw) > remain:
+            break
+        lines.append(raw)
+        used += len(raw) + (1 if len(lines) > 1 else 0)
+    return "\n".join(lines)
+
+
+def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: str = "",
+                 top_k: int = 5, max_chars: int = 1200) -> list:
+    if attribution_mode() == "off":
+        return []
+    events_path, _, _, md_path = _paths(memory_dir)
+    events = _read_events(events_path)
+    cur_seq, derived = _derive_state(events) if events else (0, {})
+    pool = list(derived.values()) if derived else _hydrate_legacy_md(md_path)
+    q_toks = _tokens(" ".join(candidates or ()) + " " + str(owned_scope or ""))
+    st_set = {str(s).lower() for s in (studio_tags or ())}
+    scored = []
+    for item in pool:
+        m = item["meta"]
+        if m.get("superseded_by") or m.get("status") == "quarantined" or m.get("conflict_suppressed"):
+            continue
+        doc_toks = _tokens(m.get("cue", "") + " " + m.get("lesson", "") + " " + " ".join(m.get("files_touched") or ()))
+        overlap = _jaccard(q_toks, doc_toks) if q_toks else 0.0
+        studio_hit = 1.0 if (st_set & {str(t).lower() for t in (m.get("studio_tags") or ())}) else 0.0
+        recency = 0.5 ** (max(0, cur_seq - int(m.get("created_seq", 0))) / HALF_LIFE_SEQ) if cur_seq else 0.5
+        util = float((item.get("stats") or {}).get("u_lcb", 0.5))
+        ev_score = min(1.0, float(m.get("evidence_count", 0)) / 5.0)
+        score = 0.42 * overlap + 0.22 * studio_hit + 0.14 * recency + 0.12 * util + 0.10 * ev_score
+        scored.append((score, m))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    chosen, n_cand, n_prob = [], 0, 0
+    for _, m in scored:
+        if len(chosen) >= int(top_k):
+            break
+        st = m.get("status", "candidate")
+        if st == "candidate":
+            if n_cand >= 1 and len(derived) >= 3:
+                continue
+            n_cand += 1
+        elif st == "probation":
+            if n_prob >= 1:
+                continue
+            n_prob += 1
+        chosen.append(m)
+    # Trim returned items to fit max_chars compactly
+    kept = []
+    for m in chosen:
+        trial = kept + [m]
+        if len(format_compact_bullets(trial, max_chars=max_chars)) <= max_chars and (
+            not kept or len(format_compact_bullets(trial, max_chars=max_chars).splitlines()) == len(trial)
+        ):
+            kept.append(m)
+    return kept
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Rebuild FoxSwarm lessons_store.json from lessons_events.jsonl.")
+    parser.add_argument("--memory-dir", required=True)
+    parser.add_argument("--as-of", type=int, default=None)
+    args = parser.parse_args()
+    store = rebuild_store(args.memory_dir, as_of_seq=args.as_of)
+    print(json.dumps({"seq": store["seq"], "lessons": len(store["lessons"])}))
+
+
+if __name__ == "__main__":
+    main()

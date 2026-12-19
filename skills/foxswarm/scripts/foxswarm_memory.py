@@ -1108,3 +1108,40 @@ def format_ranked_memory_lessons(ranked_blocks: object, max_chars: int = 5500) -
         selected.append(text)
         used += sep + len(text)
     return "\n\n".join(selected)
+
+
+def format_compact_memory_bullets(ranked_blocks: object, max_chars: int = 1200, max_bullets: int = 6) -> str:
+    """Render bullet-only compact lessons (dropping 90-char raw headers) within max_chars."""
+    if not ranked_blocks or not isinstance(ranked_blocks, (list, tuple)):
+        return ""
+    try:
+        cap = max(0, int(max_chars))
+    except (TypeError, ValueError):
+        cap = 1200
+    if cap <= 0:
+        return ""
+    bullets: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for block in ranked_blocks:
+        raw = str(block.get("raw") or "") if isinstance(block, dict) else str(block or "")
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s.startswith(("- ", "* ")):
+                continue
+            item = "- " + " ".join(s[2:].strip().split())
+            key = item.lower()
+            if key in seen or len(item) < 5:
+                continue
+            sep = 1 if bullets else 0
+            remain = cap - used - sep
+            if remain < 18 or len(bullets) >= max(1, int(max_bullets)):
+                return "\n".join(bullets)
+            if len(item) > remain:
+                cut = item[: max(0, remain - 3)]
+                pos = max(cut.rfind(". "), cut.rfind("; "), cut.rfind(" "))
+                item = (cut[:pos].rstrip(".,; ") if pos >= max(12, remain // 2) else cut.rstrip()) + "..."
+            bullets.append(item)
+            seen.add(key)
+            used += sep + len(item)
+    return "\n".join(bullets)

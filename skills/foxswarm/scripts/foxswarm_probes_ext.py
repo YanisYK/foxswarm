@@ -52,6 +52,9 @@ _PII_SKIP_BASENAMES = frozenset({
     "pnpm-lock.yaml",
     "bun.lock",
     "bun.lockb",
+    "uv.lock",
+    "poetry.lock",
+    "cargo.lock",
 })
 _PII_SKIP_SUFFIXES = (".min.js", ".min.css", ".map")
 
@@ -510,6 +513,8 @@ def probe_js_syntax_files(
     uncached = []
     for raw_p, abs_p, ext_low, fp in entries[:_MAX_JS_FILES_DEFAULT]:
         if fp is not None and fp[2] > _MAX_JS_FILE_BYTES:
+            if isinstance(cache_stats, dict):
+                cache_stats.setdefault("skipped_oversized", []).append(_display_rel_path(abs_p, work_dir))
             continue
         is_failed = isinstance(failed_fps, set) and fp in failed_fps
         if node_cache is not None and fp is not None and node_cache.get(fp) is True and not is_failed:
@@ -689,6 +694,8 @@ def probe_config_syntax_files(
 
     for raw_p, abs_p, ext_low, fp in entries[:_MAX_CONFIG_FILES_DEFAULT]:
         if fp is not None and fp[2] > _MAX_CONFIG_FILE_BYTES:
+            if isinstance(cache_stats, dict):
+                cache_stats.setdefault("skipped_oversized", []).append(_format_config_rel_path(raw_p, abs_p, work_dir))
             continue
         if ext_low == ".toml" and tomllib is None:
             continue
@@ -1094,6 +1101,7 @@ def probe_typescript_tsc(
     last_skip_reason = ""
     primary_cfg_disp = _display_rel_path(projects[project_order[0]]["tsconfig"], work_dir)
 
+    all_touched_ts_fps = tuple(sorted(fp for _, _, _, fp in entries if fp is not None))
     for norm_cfg in project_order:
         proj = projects[norm_cfg]
         cfg_path = proj["tsconfig"]
@@ -1102,7 +1110,8 @@ def probe_typescript_tsc(
         proj_fps = tuple(sorted(fp for _, _, fp in proj_entries if fp is not None))
         cfg_fp = _file_fingerprint(cfg_path)
         pkg_fp = _file_fingerprint(os.path.join(cfg_dir, "package.json"))
-        cache_key = ("tsc", norm_cfg, cfg_fp, pkg_fp, proj_fps)
+        # Include all touched TS/TSX/MTS/CTS fingerprints so edits to imported files outside proj_fps invalidate cache.
+        cache_key = ("tsc", norm_cfg, cfg_fp, pkg_fp, proj_fps, all_touched_ts_fps)
 
         has_prior_fail = isinstance(failed_fps, set) and any(fp in failed_fps for fp in proj_fps)
         if tsc_cache is not None and not has_prior_fail and tsc_cache.get(cache_key) is True:
@@ -1508,6 +1517,14 @@ def classify_mechanical_preflight_blockers(preflight_result):
     if drift_blockers:
         categories.add("contracts")
         blockers.extend(drift_blockers)
+
+    # 6. Animation / low FPS mechanical hits (when present)
+    anim_q = preflight_result.get("animation_quality")
+    if isinstance(anim_q, dict):
+        for hit in (anim_q.get("low_fps_hits") or [])[:6]:
+            if str(hit or "").strip():
+                categories.add("media")
+                blockers.append(f"Animation low-FPS hit: {str(hit).strip()}")
 
     clean_blockers = _dedupe_clean_blockers(blockers)
     if not clean_blockers:

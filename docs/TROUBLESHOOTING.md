@@ -101,4 +101,22 @@ node --test tests/backend_core.test.mjs
 python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
+## Harness2-Inspired Feature Flags & Instant Rollback (v1.3.0)
+
+Every `v1.3.0` reliability guard can be toggled or rolled back with one environment variable (no file edits or schema migrations required):
+
+| Environment Variable | Default | Effect / Rollback |
+| --- | --- | --- |
+| `FOXSWARM_HARNESS_GUARDS` | `1` | Set to `0` to bypass durable-lesson verdict-leakage and experience validation guards. |
+| `FOXSWARM_STRICT_EXPERIENCE` | `0` | Set to `1` to require structured `cue`, `lesson`, and `evidence` fields on durable lessons. |
+| `FOXSWARM_BLIND_IDS` | `0` | Set to `1` to enable deterministic anonymized `A..Z` candidate labels in evaluation calls. |
+| `LESSON_ATTRIBUTION_MODE` | `shadow` | `off` ignores `lessons_events.jsonl` and `lessons_store.json` completely; `enforce` enables Beta-LCB ranked compact bullet injection. |
+| `FOXSWARM_GROUP_SYNTH_THRESHOLD` | `6` (`10` disjoint) | Override with `10` (or `18`) to restore pre-`v1.3.0` Stage 2 Group Synthesis thresholds. |
+
+To rebuild `lessons_store.json` deterministically from the append-only event log (including time-travel inspection):
+
+```bash
+python -B skills/foxswarm/scripts/foxswarm_lesson_attribution.py --memory-dir ~/.gemini/foxswarm/memory --as-of 42
+```
+
 If a test fails or you hit an unexpected issue, open a report using the [Bug Report template](../.github/ISSUE_TEMPLATE/bug_report.yml) or ask a question in [GitHub Discussions](https://github.com/YanisYK/foxswarm/discussions).
