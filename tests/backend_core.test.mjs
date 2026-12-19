@@ -8791,7 +8791,7 @@ describe('GOAL card phase groups & clickable mascot jump', () => {
 
     const patched = appJs
       .replace(
-        /\n  boot\(\);\n\}\)\(\);\s*$/,
+        /\r?\n  boot\(\);\r?\n\}\)\(\);\s*$/,
         '\n  window.__testHooks = { state, renderGoalCard, setTab };\n})();\n'
       );
     ok(patched.includes('window.__testHooks'), 'must locate boot() hook inside ui/app.js');
