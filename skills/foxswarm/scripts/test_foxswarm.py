@@ -1981,6 +1981,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                         "prompt_bytes": len((self.prompt or "").encode("utf-8")),
                         "brief_ready": os.path.isfile(os.path.join(wf_args["runs_dir"], rid, "brief.md")) if rid else False,
                         "props": sorted((self.schema or {}).get("properties", {}).keys()),
+                        "schema": self.schema,
                     })
 
             def _reply(self):
@@ -1994,9 +1995,24 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     "prompt_bytes": len((self.prompt or "").encode("utf-8")),
                     "brief_ready": brief_ready,
                     "props": sorted((self.schema or {}).get("properties", {}).keys()),
+                    "schema": self.schema,
                 })
                 if key.startswith("stage_1_director"):
-                    return {"goal_title": "Director Goal \u2014 Clean", "goal_subtitle": "Scoped in Stage 1", "sharpened_task": "Ship clean", "expert_terms_and_analogies": ["T1"], "look_dev_and_anti_slop": "Crisp", "skills_playbook": "1. Verify.", "selected_skills": [], "selected_mcp_servers": [], "must_haves": ["Pass"], "verification_checks": ["Test"], "execution_mode": "compete", "shared_contracts": [], "angles": [{"name": "A", "strategy": "S1"}, {"name": "B", "strategy": "S2"}]}
+                    return {
+                        "goal_title": "Director Goal \u2014 Clean",
+                        "goal_subtitle": "Scoped in Stage 1",
+                        "sharpened_task": "Ship clean",
+                        "expert_terms_and_analogies": ["T1"],
+                        "look_dev_and_anti_slop": "Crisp",
+                        "skills_playbook": "1. Verify.",
+                        "selected_skills": [],
+                        "selected_mcp_servers": [],
+                        "must_haves": ["Pass"],
+                        "verification_checks": ["Test"],
+                        "execution_mode": ov.get("director_execution_mode", "compete"),
+                        "shared_contracts": list(ov.get("director_shared_contracts") or []),
+                        "angles": list(ov.get("director_angles") or [{"name": "A", "strategy": "S1"}, {"name": "B", "strategy": "S2"}]),
+                    }
                 if key.startswith("stage_1_grounding"):
                     return {"studio_id": "code_strategy", "grounding_verified": True, "verified_references": ["Ref 1"], "extracted_specs": ["Spec 1"], "banned_cliches": []}
                 if key.startswith(("stage_2_compete", "stage_2_semi")):
@@ -5814,6 +5830,338 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             os.chdir(orig_cwd)
             for d in (tmp_wf_ws, tmp_wf_runs):
                 shutil.rmtree(d, ignore_errors=True)
+
+
+    def test_62_shared_contracts_why_rationale_and_e2e(self):
+        # 1. Single-entry parsing: plain string, pipes without why, inline | why:/| rationale:, dicts, multiline, hygiene
+        self.assertIsNone(arena_core.parse_shared_contract_entry(None))
+        self.assertIsNone(arena_core.parse_shared_contract_entry("   "))
+        self.assertIsNone(arena_core.parse_shared_contract_entry({"contract": "  ", "why": "orphan"}))
+
+        plain = arena_core.parse_shared_contract_entry("DOM Contract: #gHideInactive")
+        self.assertEqual(plain, {"contract": "DOM Contract: #gHideInactive", "why": ""})
+
+        pipe_enum = arena_core.parse_shared_contract_entry("Status enum: running | done | failed")
+        self.assertEqual(pipe_enum, {"contract": "Status enum: running | done | failed", "why": ""})
+
+        inline_why = arena_core.parse_shared_contract_entry(
+            "Keep #gHideInactive scoped to live cards | why: prevents hiding replay | history nodes"
+        )
+        self.assertEqual(
+            inline_why,
+            {
+                "contract": "Keep #gHideInactive scoped to live cards",
+                "why": "prevents hiding replay | history nodes",
+            },
+        )
+
+        inline_rat = arena_core.parse_shared_contract_entry(
+            "## **Keep** v1 payload \u2014 frozen | RATIONALE: **Why:** external clients parse \u2013 legacy keys"
+        )
+        self.assertEqual(
+            inline_rat,
+            {"contract": "Keep v1 payload - frozen", "why": "external clients parse - legacy keys"},
+        )
+
+        empty_inline_why = arena_core.parse_shared_contract_entry("Keep export foo | why:   ")
+        self.assertEqual(empty_inline_why, {"contract": "Keep export foo", "why": ""})
+
+        multiline_rt = arena_core.parse_shared_contract_entry("Keep queue isolated\n  Why: prevents event loop starvation")
+        self.assertEqual(
+            multiline_rt,
+            {"contract": "Keep queue isolated", "why": "prevents event loop starvation"},
+        )
+
+        dict_std = arena_core.parse_shared_contract_entry(
+            {"contract": "Separate read/write stores", "why": "Why: prevents monitor lock contention"}
+        )
+        self.assertEqual(
+            dict_std,
+            {"contract": "Separate read/write stores", "why": "prevents monitor lock contention"},
+        )
+
+        dict_none_why = arena_core.parse_shared_contract_entry({"contract": "Freeze API route", "why": None})
+        self.assertEqual(dict_none_why, {"contract": "Freeze API route", "why": ""})
+
+        dict_alias = arena_core.parse_shared_contract_entry(
+            {"rule": "Keep GIT_INDEX_FILE isolated", "rationale": "avoids mutating user staging area"}
+        )
+        self.assertEqual(
+            dict_alias,
+            {"contract": "Keep GIT_INDEX_FILE isolated", "why": "avoids mutating user staging area"},
+        )
+
+        dict_embedded = arena_core.parse_shared_contract_entry(
+            {"contract": "Pin .is-expanded class | why: CSS grid 0fr-to-1fr transition hooks onto it"}
+        )
+        self.assertEqual(
+            dict_embedded,
+            {
+                "contract": "Pin .is-expanded class",
+                "why": "CSS grid 0fr-to-1fr transition hooks onto it",
+            },
+        )
+
+        # 2. normalize_shared_contracts: mixed formats, JSON string, malformed '{...}' literal, tuple, dedupe + upgrade
+        norm = arena_core.normalize_shared_contracts([
+            "DOM Contract: #gHideInactive",
+            {"contract": "dom contract: #ghideinactive", "why": "keeps historical replay visible"},
+            "Export buildSnapshot() | why: sidecar and MCP App import the same helper",
+            {"rule": "Zero BOM in patch exports", "rationale": "git apply rejects UTF-8 BOM headers"},
+            {"contract": "", "why": "skip empty"},
+            "Status enum: ok | warn | fail",
+        ])
+        self.assertEqual(
+            norm,
+            [
+                {"contract": "DOM Contract: #gHideInactive", "why": "keeps historical replay visible"},
+                {"contract": "Export buildSnapshot()", "why": "sidecar and MCP App import the same helper"},
+                {"contract": "Zero BOM in patch exports", "why": "git apply rejects UTF-8 BOM headers"},
+                {"contract": "Status enum: ok | warn | fail", "why": ""},
+            ],
+        )
+
+        json_norm = arena_core.normalize_shared_contracts(
+            json.dumps([{"contract": "API v2", "why": "keeps old clients working"}, "Plain rule"])
+        )
+        self.assertEqual(len(json_norm), 2)
+        self.assertEqual(json_norm[0]["why"], "keeps old clients working")
+        self.assertEqual(json_norm[1], {"contract": "Plain rule", "why": ""})
+
+        brace_literal = arena_core.normalize_shared_contracts(
+            "{status, data} response shape | why: backward-compatible wire payload"
+        )
+        self.assertEqual(
+            brace_literal,
+            [{"contract": "{status, data} response shape", "why": "backward-compatible wire payload"}],
+        )
+
+        tuple_norm = arena_core.normalize_shared_contracts(("Keep port 4577", {"contract": "Keep port 4577", "why": "pinned client default"}))
+        self.assertEqual(tuple_norm, [{"contract": "Keep port 4577", "why": "pinned client default"}])
+
+        # 3. Formatting helpers: exact '- <contract>' + '  Why: <rationale>' layout, no empty Why line, guard line
+        bullets = arena_core.format_shared_contracts_bullets([
+            "Plain contract only",
+            {"contract": "Keep #gHideInactive scoped", "why": "avoids hiding replay steps"},
+        ])
+        self.assertEqual(
+            bullets,
+            "- Plain contract only\n- Keep #gHideInactive scoped\n  Why: avoids hiding replay steps",
+        )
+        self.assertEqual(arena_core.format_shared_contracts_bullets([]), "- (none)")
+        self.assertEqual(arena_core.format_shared_contracts_block([]), "")
+
+        block = arena_core.format_shared_contracts_block([
+            {"contract": "## **Keep** #gHideInactive \u2014 live only", "why": "**Avoids** hiding replay \u2013 steps"},
+            "Plain invariant",
+        ])
+        self.assertTrue(block.startswith("Shared Contracts (Must Honor)\n"))
+        self.assertIn('never refactor away or "clean up" a contract backed by a Why rationale', block)
+        self.assertIn("- Keep #gHideInactive - live only\n  Why: Avoids hiding replay - steps", block)
+        self.assertIn("\n- Plain invariant", block)
+        self.assertFalse(block.endswith("Why: "))
+        self.assertNotIn("##", block)
+        self.assertNotIn("**", block)
+        self.assertFalse(arena_core.detect_long_dashes(block)["found"])
+
+        # 4. filter_contracts_for_scope: matches tokens in BOTH contract and why, keeps string/dict compatibility
+        mixed_many = [
+            {"contract": "Pin #gHideInactive live filter", "why": "prevents ui/graph.js replay regression"},
+            {"contract": "Keep SQLite WAL read-only", "why": "shared/backend_core.mjs runs concurrent readers"},
+        ] + [{"contract": f"Backend rule {i}", "why": "isolated storage layer"} for i in range(6)]
+        scoped_dicts = arena_core.filter_contracts_for_scope(mixed_many, owned_scope="ui/graph.js", angle_name="Graph")
+        self.assertEqual(len(scoped_dicts), 1)
+        self.assertEqual(scoped_dicts[0]["contract"], "Pin #gHideInactive live filter")
+        self.assertIn("ui/graph.js", scoped_dicts[0]["why"])
+
+        inline_many = [
+            "Keep replay flag isolated | why: ui/graph.js scrubber restores it on Live return"
+        ] + [f"Storage contract {i}: backend_core.mjs" for i in range(7)]
+        scoped_strs = arena_core.filter_contracts_for_scope(inline_many, owned_scope="ui/graph.js", angle_name="Graph")
+        self.assertEqual(len(scoped_strs), 1)
+        self.assertIsInstance(scoped_strs[0], str)
+        self.assertIn("ui/graph.js", scoped_strs[0])
+
+        # 5. build_fast_start_director_pack + build_run_brief_document
+        blend = arena_core.detect_and_blend_studios("Python orchestration", ARENA_ROOT, self.profiles, explicit_studios="code_strategy")
+        pack = arena_core.build_fast_start_director_pack(
+            "Add why rationale support",
+            "Shared Contracts Rationale",
+            "Preserve intentional boundaries",
+            [{"name": "Core", "strategy": "Implement parser", "owned_scope": "foxswarm_core.py", "deliverable_contract": "Export helpers."}],
+            shared_contracts=[
+                "Plain contract",
+                "Keep inline parser | why: Fast-Start callers pass compact strings",
+                {"rule": "Keep dict format", "rationale": "Stage 1 Director emits structured JSON"},
+            ],
+            studio_blend=blend,
+        )
+        self.assertEqual(len(pack["shared_contracts"]), 3)
+        self.assertEqual(pack["shared_contracts"][1]["why"], "Fast-Start callers pass compact strings")
+        self.assertEqual(pack["shared_contracts"][2]["why"], "Stage 1 Director emits structured JSON")
+        brief_doc = arena_core.build_run_brief_document(
+            raw_task="Add why support",
+            director_pack=pack,
+            studio_rules_text="- Silent QA only",
+            shared_contracts=pack["shared_contracts"],
+        )
+        self.assertIn("Shared Cross-Module Contracts", brief_doc)
+        self.assertIn('never refactor away or "clean up"', brief_doc)
+        self.assertIn("- Plain contract\n- Keep inline parser\n  Why: Fast-Start callers pass compact strings", brief_doc)
+        self.assertIn("- Keep dict format\n  Why: Stage 1 Director emits structured JSON", brief_doc)
+        self.assertFalse(arena_core.detect_long_dashes(brief_doc)["found"])
+
+        # 6. End-to-End workflow verification across Stage 1 Director, brief.md, Stage 2 Builders/Group/Lead, Stage 3 Judges/Improver
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_why_e2e_")
+        try:
+            # A. Stage 1 Director emits structured {contract, why} -> canonical state + Builders/Lead/Judges/Improver/brief.md
+            r_dir = self._run_workflow_harness(
+                {
+                    "task": "Refactor cross-module contracts cleanly",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "enable_grounding": False,
+                    "judges_count": 2,
+                    "max_rounds": 2,
+                    "runs_dir": tmp_runs,
+                },
+                stub_overrides={
+                    "director_execution_mode": "compete",
+                    "director_shared_contracts": [
+                        {
+                            "contract": "Keep GIT_INDEX_FILE temp index isolated",
+                            "why": "prevents touching the developer working git staging area",
+                        },
+                        {"contract": "Zero BOM on emitted patches"},
+                    ],
+                    "judge_scores": [84, 96],
+                },
+            )
+            self.assertEqual(
+                r_dir["state"]["director_pack"]["shared_contracts"],
+                [
+                    {
+                        "contract": "Keep GIT_INDEX_FILE temp index isolated",
+                        "why": "prevents touching the developer working git staging area",
+                    },
+                    {"contract": "Zero BOM on emitted patches", "why": ""},
+                ],
+            )
+            dir_call = next(c for c in r_dir["calls"] if c["key"].startswith("stage_1_director"))
+            sc_schema = (dir_call.get("schema") or {}).get("properties", {}).get("shared_contracts") or {}
+            sc_items = sc_schema.get("items") or {}
+            self.assertEqual(sc_items.get("type"), "object")
+            self.assertIn("contract", sc_items.get("properties") or {})
+            self.assertIn("why", sc_items.get("properties") or {})
+            self.assertEqual(sc_items.get("required"), ["contract"])
+            self.assertIn('"why" rationale', dir_call["prompt"])
+            self.assertIn("never refactor it away", dir_call["prompt"])
+
+            expected_rendered = (
+                "- Keep GIT_INDEX_FILE temp index isolated\n"
+                "  Why: prevents touching the developer working git staging area\n"
+                "- Zero BOM on emitted patches"
+            )
+            self.assertIn(expected_rendered, r_dir["brief_txt"])
+            self.assertIn('never refactor away or "clean up"', r_dir["brief_txt"])
+
+            checked_prefixes = ("stage_2_compete", "stage_2_synth", "stage_3_tech_judge", "stage_3_r1_judge", "stage_3_r1_improve")
+            for pref in checked_prefixes:
+                matching = [
+                    c for c in r_dir["calls"]
+                    if c["key"].startswith(pref) and (pref != "stage_3_r1_judge" or "Benchmark" in c["role"])
+                ]
+                self.assertTrue(matching, f"Missing expected call for {pref}")
+                for call in matching:
+                    self.assertIn(expected_rendered, call["prompt"], f"Missing rendered Why rationale in {call['key']}")
+                    self.assertIn('never refactor away or "clean up"', call["prompt"], f"Missing boundary guard in {call['key']}")
+                    self.assertLessEqual(call["prompt_bytes"], 8192, f"{call['key']} exceeded 8 KB budget")
+                    self.assertFalse(arena_core.detect_long_dashes(call["prompt"])["found"])
+
+            # B. Fast-Start with 11 tracks + mixed plain/inline/dict contracts -> Group Integrator + Full Jury Judge (1-judge)
+            sf = self._sharpened_fast_fields()
+            tracks_11 = [
+                {"name": f"Mod{i}", "strategy": f"Implement mod_{i}", "owned_scope": f"mod_{i}.py", "deliverable_contract": f"Ship mod_{i}."}
+                for i in range(1, 12)
+            ]
+            r_fast = self._run_workflow_harness(
+                {
+                    **sf,
+                    "task": "Parallel build 11 modules honoring shared contracts with why rationales",
+                    "goal_title": "Verify Mixed Shared Contract Rationales",
+                    "goal_subtitle": "Render inline and dict rationales across all stages",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": tracks_11,
+                    "shared_contracts": [
+                        "Plain invariant: exit code 0",
+                        "Keep snapshot cache keyed by mtime_ns | why: avoids stale ETag replies",
+                        {"rule": "Never touch glama.json", "rationale": "directory manifest is frozen for this release"},
+                    ],
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            expected_fast = (
+                "- Plain invariant: exit code 0\n"
+                "- Keep snapshot cache keyed by mtime_ns\n"
+                "  Why: avoids stale ETag replies\n"
+                "- Never touch glama.json\n"
+                "  Why: directory manifest is frozen for this release"
+            )
+            self.assertIn(expected_fast, r_fast["brief_txt"])
+            for pref in ("stage_2_compete", "stage_2_semi", "stage_2_synth", "stage_3_r1_judge"):
+                call = next(c for c in r_fast["calls"] if c["key"].startswith(pref))
+                self.assertIn(expected_fast, call["prompt"], f"Missing mixed rationale rendering in {pref}")
+                self.assertLessEqual(call["prompt_bytes"], 8192, f"{pref} exceeded 8 KB budget")
+
+            # C. Fast-Start auto-sharpen fallback merges plain contract with Stage 1 Director rationale without duplicating
+            r_merge = self._run_workflow_harness(
+                {
+                    "task": "Polish the module boundary",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "enable_grounding": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [{"name": "A", "strategy": "Fix A"}, {"name": "B", "strategy": "Fix B"}],
+                    "shared_contracts": ["Keep #gHideInactive scoped"],
+                },
+                stub_overrides={
+                    "director_shared_contracts": [
+                        {"contract": "Keep #gHideInactive scoped", "why": "avoids hiding replay steps"},
+                    ],
+                    "judge_scores": [96],
+                },
+            )
+            merged_sc = r_merge["state"]["director_pack"]["shared_contracts"]
+            self.assertEqual(
+                merged_sc,
+                [{"contract": "Keep #gHideInactive scoped", "why": "avoids hiding replay steps"}],
+            )
+            self.assertIn("- Keep #gHideInactive scoped\n  Why: avoids hiding replay steps", r_merge["brief_txt"])
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+        # 7. SKILL.md documents shared_contracts why rationale while staying strictly under 95 lines
+        with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
+            skill_txt = f.read()
+        self.assertLess(len(skill_txt.splitlines()), 95)
+        self.assertIn("shared_contracts", skill_txt)
+        self.assertIn("Contract | why: rationale", skill_txt)
+        self.assertIn('"why": "..."', skill_txt)
 
 
 if __name__ == "__main__":
