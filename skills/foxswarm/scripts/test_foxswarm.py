@@ -4849,6 +4849,86 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertGreaterEqual(len(cls_bad["blockers"]), 4)
             self.assertTrue(isinstance(cls_bad["fix_brief"], str) and len(cls_bad["fix_brief"]) > 0)
             self.assertFalse(arena_core.detect_long_dashes(cls_bad["fix_brief"])["found"])
+
+            # 5. probe_config_syntax_files: valid/invalid TOML & YAML, cache hit, PyYAML unavailable fallback
+            with open(os.path.join(tmp, "pyproject.toml"), "w", encoding="utf-8") as f:
+                f.write('[project]\nname = "foxswarm"\nversion = "1.2.0"\n')
+            with open(os.path.join(tmp, "sub", "broken.toml"), "w", encoding="utf-8") as f:
+                f.write('[project\nname = "broken"\n')
+            with open(os.path.join(tmp, "ok.yaml"), "w", encoding="utf-8") as f:
+                f.write("name: foxswarm\nsteps:\n  - run: echo ok\n")
+            with open(os.path.join(tmp, "sub", "bad.yml"), "w", encoding="utf-8") as f:
+                f.write("jobs:\n  build: [unclosed\n")
+
+            self.assertEqual(pe.probe_config_syntax_files([], tmp), [])
+            cfg_cache, cfg_failed, cfg_stats = {}, set(), {"hits": 0, "misses": 0}
+            self.assertEqual(
+                pe.probe_config_syntax_files(
+                    ["pyproject.toml"], tmp, probe_cache=cfg_cache, failed_fps=cfg_failed, cache_stats=cfg_stats
+                ),
+                [],
+            )
+            self.assertEqual(cfg_stats["misses"], 1)
+            self.assertEqual(cfg_stats["hits"], 0)
+            # Second call on unchanged file hits cache
+            self.assertEqual(
+                pe.probe_config_syntax_files(
+                    ["pyproject.toml"], tmp, probe_cache=cfg_cache, failed_fps=cfg_failed, cache_stats=cfg_stats
+                ),
+                [],
+            )
+            self.assertEqual(cfg_stats["hits"], 1)
+
+            bad_toml_errs = pe.probe_config_syntax_files(
+                ["pyproject.toml", "sub/broken.toml"],
+                tmp,
+                probe_cache=cfg_cache,
+                failed_fps=cfg_failed,
+                cache_stats=cfg_stats,
+            )
+            self.assertEqual(len(bad_toml_errs), 1)
+            self.assertIn("sub/broken.toml", bad_toml_errs[0])
+            self.assertNotIn(tmp, bad_toml_errs[0])
+
+            # YAML checks when PyYAML is available, and clean no-op fallback when unavailable
+            try:
+                import yaml as _yaml_mod  # noqa: F401
+                has_yaml = True
+            except ImportError:
+                has_yaml = False
+            if has_yaml:
+                self.assertEqual(
+                    pe.probe_config_syntax_files(
+                        ["ok.yaml"], tmp, probe_cache=cfg_cache, failed_fps=cfg_failed, cache_stats=cfg_stats
+                    ),
+                    [],
+                )
+                bad_yaml_errs = pe.probe_config_syntax_files(
+                    ["ok.yaml", "sub/bad.yml"],
+                    tmp,
+                    probe_cache=cfg_cache,
+                    failed_fps=cfg_failed,
+                    cache_stats=cfg_stats,
+                )
+                self.assertEqual(len(bad_yaml_errs), 1)
+                self.assertIn("sub/bad.yml", bad_yaml_errs[0])
+                self.assertNotIn(tmp, bad_yaml_errs[0])
+
+            from unittest import mock
+
+            with mock.patch.dict(sys.modules, {"yaml": None}):
+                fallback_errs = pe.probe_config_syntax_files(["ok.yaml", "sub/bad.yml"], tmp)
+                self.assertEqual(fallback_errs, [])
+
+            # Wired into run_local_preflight_probes
+            pf_cfg = arena_core.run_local_preflight_probes(
+                tmp,
+                files_touched=["pyproject.toml", "sub/broken.toml"],
+                probe_cache={},
+            )
+            cfg_errs = (pf_cfg.get("static_checks") or {}).get("config_syntax_errors") or []
+            self.assertEqual(len(cfg_errs), 1)
+            self.assertIn("sub/broken.toml", cfg_errs[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -5226,6 +5306,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             "foxswarm_fastpath": ("can_use_workspace_share", "resolve_direct_disjoint_write"),
             "foxswarm_pipeline": ("run_wave_with_pipelined_groups",),
             "foxswarm_probes_ext": (
+                "probe_config_syntax_files",
                 "probe_js_syntax_files",
                 "probe_typescript_tsc",
                 "scan_personal_path_leaks",

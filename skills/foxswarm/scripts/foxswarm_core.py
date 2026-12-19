@@ -149,7 +149,7 @@ JURY_NOTE_STATUSES = frozenset({"queued", "seen_by_jury", "applying", "resolved"
 
 TEXT_SCAN_EXTS = frozenset({
     ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
-    ".json", ".md", ".html", ".css", ".scss", ".gd", ".gdshader",
+    ".json", ".toml", ".md", ".html", ".css", ".scss", ".gd", ".gdshader",
     ".txt", ".yml", ".yaml", ".ps1", ".sql", ".swift", ".kt", ".vue", ".svelte",
 })
 
@@ -3375,13 +3375,14 @@ def format_preflight_markdown(preflight):
     json_errs = sc.get("json_errors") or []
     py_errs = sc.get("py_syntax_errors") or []
     js_errs = sc.get("js_syntax_errors") or []
+    cfg_errs = sc.get("config_syntax_errors") or []
     ts_errs = sc.get("ts_errors") or []
     secrets_hits = sc.get("secret_hits") or []
     pii_hits = sc.get("personal_path_hits") or []
     ruff_issues = sc.get("ruff_issues") or []
-    if json_errs or py_errs or js_errs:
+    if json_errs or py_errs or js_errs or cfg_errs:
         lines.append("- Syntax/JSON errors (FAIL):")
-        for e in (json_errs + py_errs + js_errs)[:8]:
+        for e in (json_errs + py_errs + js_errs + cfg_errs)[:8]:
             lines.append(f"  - {strip_long_dashes(str(e))}")
     else:
         lines.append("- Syntax & JSON checks: Clean (0 errors)")
@@ -5421,6 +5422,26 @@ def scan_personal_path_leaks(content, raw_path):
     return hits
 
 
+def probe_config_syntax_files(config_files, work_dir, probe_cache=None, failed_fps=None, cache_stats=None):
+    """Delegate TOML/YAML config syntax probing to foxswarm_probes_ext (with safe fallback)."""
+    mod = load_sibling_module("foxswarm_probes_ext")
+    fn = getattr(mod, "probe_config_syntax_files", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(
+                config_files,
+                work_dir,
+                probe_cache=probe_cache,
+                failed_fps=failed_fps,
+                cache_stats=cache_stats,
+            )
+            if isinstance(res, list):
+                return res
+        except Exception:
+            return []
+    return []
+
+
 def probe_js_syntax_files(js_files, work_dir, node_exe, probe_cache=None, failed_fps=None, cache_stats=None):
     """Delegate JS/MJS/CJS syntax probing to foxswarm_probes_ext (with stdlib fallback)."""
     mod = load_sibling_module("foxswarm_probes_ext")
@@ -5536,6 +5557,7 @@ def classify_mechanical_preflight_blockers(preflight_result):
         ("JSON syntax error", "json_errors"),
         ("Python syntax error", "py_syntax_errors"),
         ("JS syntax error", "js_syntax_errors"),
+        ("Config syntax error", "config_syntax_errors"),
         ("TypeScript error", "ts_errors"),
         ("Personal path leak", "personal_path_hits"),
         ("Secret leak", "secret_hits"),
@@ -5689,7 +5711,7 @@ def run_local_preflight_probes(
     studios_set = set(active_studios or [])
     is_visual_studio = bool(studios_set & VISUAL_STUDIO_IDS)
     cache_enabled = isinstance(probe_cache, dict)
-    cache_ns = ("text_scan", "ruff", "node_js", "tsc", "animation", "web", "media")
+    cache_ns = ("text_scan", "ruff", "node_js", "config_syntax", "tsc", "animation", "web", "media")
     buckets = {ns: (_probe_cache_bucket(probe_cache, ns) if cache_enabled else None) for ns in cache_ns}
     by_probe = {ns: {"hits": 0, "misses": 0} for ns in cache_ns}
     text_cache, ruff_cache = buckets["text_scan"], buckets["ruff"]
@@ -5700,8 +5722,10 @@ def run_local_preflight_probes(
     json_errors = []
     py_syntax_errors = []
     js_syntax_errors = []
+    config_syntax_errors = []
     py_files_for_ruff = []
     js_files_for_node = []
+    config_files_for_probe = []
     ts_files_for_tsc = []
     secret_hits = []
     personal_path_hits = []
@@ -5726,6 +5750,8 @@ def run_local_preflight_probes(
             py_files_for_ruff.append((abs_p, fp))
         elif ext_low in (".js", ".mjs", ".cjs"):
             js_files_for_node.append((raw_p, abs_p, fp))
+        elif ext_low in (".toml", ".yml", ".yaml"):
+            config_files_for_probe.append((raw_p, abs_p, fp))
         elif ext_low in (".ts", ".tsx", ".mts", ".cts"):
             ts_files_for_tsc.append((raw_p, abs_p, fp))
         if text_cache is not None and fp is not None and text_cache.get(fp) is True:
@@ -5794,7 +5820,7 @@ def run_local_preflight_probes(
             uncached_py.append((abs_p, fp))
             by_probe["ruff"]["misses"] += 1
 
-    ruff_failed_fps, node_failed_fps, tsc_failed_fps = set(), set(), set()
+    ruff_failed_fps, node_failed_fps, config_failed_fps, tsc_failed_fps = set(), set(), set(), set()
     anim_failed_fps, web_failed_fps, media_failed_fps = set(), set(), set()
 
     def _run_ruff_check():
@@ -5961,11 +5987,21 @@ def run_local_preflight_probes(
         "summary_md": "",
     }
 
+    if config_files_for_probe:
+        config_syntax_errors = probe_config_syntax_files(
+            [raw_p for raw_p, _, _ in config_files_for_probe[:20]],
+            work_dir,
+            probe_cache=probe_cache,
+            failed_fps=config_failed_fps,
+            cache_stats=by_probe["config_syntax"],
+        )
+
     if cache_enabled:
         all_failed_fps = (
             text_failed_fps
             | ruff_failed_fps
             | node_failed_fps
+            | config_failed_fps
             | tsc_failed_fps
             | anim_failed_fps
             | web_failed_fps
@@ -6016,6 +6052,7 @@ def run_local_preflight_probes(
             "json_errors": json_errors[:6],
             "py_syntax_errors": py_syntax_errors[:6],
             "js_syntax_errors": js_syntax_errors[:6],
+            "config_syntax_errors": config_syntax_errors[:6],
             "ts_errors": ts_errors[:8],
             "ruff_issues": ruff_issues,
             "secret_hits": secret_hits[:6],
@@ -6146,6 +6183,7 @@ def enforce_dual_caps(
             list(static_err.get("json_errors") or [])
             + list(static_err.get("py_syntax_errors") or [])
             + list(static_err.get("js_syntax_errors") or [])
+            + list(static_err.get("config_syntax_errors") or [])
             + list(static_err.get("ts_errors") or [])
         ):
             clean_blockers.append(f"Syntax error detected by local probe: {syn}")
@@ -6209,6 +6247,7 @@ def enforce_dual_caps(
             static_err.get("json_errors")
             or static_err.get("py_syntax_errors")
             or static_err.get("js_syntax_errors")
+            or static_err.get("config_syntax_errors")
             or static_err.get("ts_errors")
         ):
             if capped_score > 75:

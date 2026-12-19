@@ -6,6 +6,7 @@ Self-contained sibling module (zero circular import on foxswarm_core.py) so it c
 be loaded cleanly via sys.path or importlib relative to Path(__file__).resolve().parent.
 
 Exports:
+- probe_config_syntax_files(config_files, work_dir, probe_cache=None, failed_fps=None, cache_stats=None) -> list[str]
 - probe_js_syntax_files(js_files, work_dir, node_exe, probe_cache=None, failed_fps=None, cache_stats=None) -> list[str]
 - probe_typescript_tsc(ts_files, work_dir, probe_cache=None, failed_fps=None, cache_stats=None, timeout=20) -> dict
 - scan_personal_path_leaks(content, raw_path) -> list[str]
@@ -25,6 +26,7 @@ import time
 
 __all__ = [
     "classify_mechanical_preflight_blockers",
+    "probe_config_syntax_files",
     "probe_js_syntax_files",
     "probe_typescript_tsc",
     "scan_personal_path_leaks",
@@ -32,8 +34,11 @@ __all__ = [
 
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+_CONFIG_SYNTAX_EXTS = frozenset({".toml", ".yml", ".yaml"})
 _JS_SYNTAX_EXTS = frozenset({".js", ".mjs", ".cjs"})
 _TS_PROBE_EXTS = frozenset({".ts", ".tsx", ".mts", ".cts"})
+_MAX_CONFIG_FILES_DEFAULT = 20
+_MAX_CONFIG_FILE_BYTES = 512 * 1024
 _MAX_JS_FILES_DEFAULT = 20
 _MAX_JS_FILE_BYTES = 512 * 1024
 _MAX_TS_CONFIGS = 3
@@ -633,6 +638,104 @@ def probe_js_syntax_files(
 
         errors.append(detail_msg)
         _mark_probe_fail(node_cache, fp, failed_fps)
+
+    return errors
+
+
+def _format_config_rel_path(raw_p, abs_p, work_dir):
+    """Format a workspace-relative path for config probe errors without leaking absolute home paths."""
+    if work_dir and os.path.isdir(work_dir):
+        try:
+            rel_p = os.path.relpath(os.path.realpath(abs_p), os.path.realpath(work_dir))
+            if rel_p and not rel_p.startswith("..") and not os.path.isabs(rel_p):
+                return rel_p.replace("\\", "/")
+        except ValueError:
+            pass
+    cleaned = str(raw_p or os.path.basename(abs_p)).replace("\\", "/")
+    if os.path.isabs(cleaned):
+        return os.path.basename(abs_p)
+    return cleaned
+
+
+def probe_config_syntax_files(
+    config_files,
+    work_dir,
+    probe_cache=None,
+    failed_fps=None,
+    cache_stats=None,
+):
+    """
+    Fast, fingerprint-cached syntax probe for .toml (stdlib tomllib on Python 3.11+)
+    and .yml/.yaml (opportunistic PyYAML yaml.safe_load_all when installed).
+    Degrades cleanly with a no-op skip when tomllib or PyYAML is unavailable.
+    """
+    entries = _normalize_file_entries(config_files, work_dir, _CONFIG_SYNTAX_EXTS)
+    if not entries:
+        return []
+
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        tomllib = None
+
+    try:
+        import importlib
+        yaml = importlib.import_module("yaml")  # Optional PyYAML
+    except ImportError:
+        yaml = None
+
+    config_cache = _probe_cache_bucket(probe_cache, "config_syntax")
+    errors = []
+
+    for raw_p, abs_p, ext_low, fp in entries[:_MAX_CONFIG_FILES_DEFAULT]:
+        if fp is not None and fp[2] > _MAX_CONFIG_FILE_BYTES:
+            continue
+        if ext_low == ".toml" and tomllib is None:
+            continue
+        if ext_low in (".yml", ".yaml") and yaml is None:
+            continue
+
+        is_failed = isinstance(failed_fps, set) and fp in failed_fps
+        if config_cache is not None and fp is not None and config_cache.get(fp) is True and not is_failed:
+            _bump_cache_stat(cache_stats, "hits")
+            continue
+        _bump_cache_stat(cache_stats, "misses")
+
+        try:
+            with open(abs_p, "r", encoding="utf-8") as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            disp = _format_config_rel_path(raw_p, abs_p, work_dir)
+            errors.append(_strip_long_dashes(f"{disp}: {str(exc)[:160]}"))
+            _mark_probe_fail(config_cache, fp, failed_fps)
+            continue
+
+        disp = _format_config_rel_path(raw_p, abs_p, work_dir)
+        if ext_low == ".toml":
+            try:
+                tomllib.loads(content)
+            except Exception as exc:
+                errors.append(_strip_long_dashes(f"{disp}: {str(exc)[:160]}"))
+                _mark_probe_fail(config_cache, fp, failed_fps)
+                continue
+        else:
+            try:
+                list(yaml.safe_load_all(content))
+            except Exception as exc:
+                mark = getattr(exc, "problem_mark", None)
+                problem = getattr(exc, "problem", None) or str(exc)
+                if mark is not None and getattr(mark, "line", None) is not None:
+                    line_no = int(mark.line) + 1
+                    col_no = int(getattr(mark, "column", 0)) + 1
+                    detail = f"{disp}:{line_no}:{col_no}: {str(problem)[:140]}"
+                else:
+                    detail = f"{disp}: {str(problem)[:160]}"
+                errors.append(_strip_long_dashes(detail))
+                _mark_probe_fail(config_cache, fp, failed_fps)
+                continue
+
+        if config_cache is not None and fp is not None and not (isinstance(failed_fps, set) and fp in failed_fps):
+            config_cache[fp] = True
 
     return errors
 
@@ -1339,6 +1442,11 @@ def classify_mechanical_preflight_blockers(preflight_result):
         if str(err or "").strip():
             categories.add("syntax")
             blockers.append(f"JavaScript syntax error: {str(err).strip()}")
+
+    for err in (sc.get("config_syntax_errors") or [])[:8]:
+        if str(err or "").strip():
+            categories.add("syntax")
+            blockers.append(f"Config syntax error: {str(err).strip()}")
 
     ts_raw_errs = list(sc.get("ts_errors") or []) + list(sc.get("tsc_errors") or [])
     for key in ("tsc_probe", "ts_probe", "typescript_probe"):
