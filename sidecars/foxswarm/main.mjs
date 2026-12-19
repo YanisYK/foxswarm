@@ -736,6 +736,15 @@ function createSseWatcherHub({
     return false;
   };
 
+  const promotePendingToLogs = (fromDir, targetClient, logsDir) => {
+    targetClient.pendingConvDirs.delete(fromDir);
+    targetClient.pinnedDirs?.delete(fromDir);
+    unsubscribe(fromDir, targetClient);
+    targetClient.pinnedDirs?.add(logsDir);
+    subscribe(logsDir, targetClient, false);
+    try { targetClient.notify?.('transcript.jsonl'); } catch {}
+  };
+
   const subscribe = (dir, client, isRootRunDir = false) => {
     if (closed || !dir || !client || client.isClosed?.() || !isDir(dir)) return false;
     if (!client.watchedDirs) client.watchedDirs = new Set();
@@ -787,12 +796,7 @@ function createSseWatcherHub({
           if (!pendingSpec || subClient.isClosed?.()) continue;
           const { sysGenDir, logsDir } = pendingSpec;
           if (logsDir && isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) {
-            subClient.pendingConvDirs.delete(dir);
-            subClient.pinnedDirs?.delete(dir);
-            unsubscribe(dir, subClient);
-            subClient.pinnedDirs?.add(logsDir);
-            subscribe(logsDir, subClient, false);
-            try { subClient.notify?.('transcript.jsonl'); } catch {}
+            promotePendingToLogs(dir, subClient, logsDir);
           } else if (sysGenDir && dir !== sysGenDir && isDir(sysGenDir) && isInsideDir(BRAIN_DIR, sysGenDir)) {
             subClient.pendingConvDirs.delete(dir);
             subClient.pinnedDirs?.delete(dir);
@@ -800,6 +804,9 @@ function createSseWatcherHub({
             subClient.pendingConvDirs.set(sysGenDir, pendingSpec);
             subClient.pinnedDirs?.add(sysGenDir);
             subscribe(sysGenDir, subClient, false);
+            if (!closed && !subClient.isClosed?.() && logsDir && isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) {
+              promotePendingToLogs(sysGenDir, subClient, logsDir);
+            }
           }
         }
         if (closed || dirs.get(dir) !== entry) return;

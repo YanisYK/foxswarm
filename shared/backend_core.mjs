@@ -2920,6 +2920,12 @@ function textContainsExactTaskId(txt, tid) {
   return new RegExp(`${leadGuard}${escapeRegExp(tid)}(?![A-Za-z0-9_/-])`).test(txt);
 }
 
+function matchAllGlobal(text, re) {
+  if (!text || !re) return [];
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  return [...text.matchAll(new RegExp(re.source, flags))];
+}
+
 /**
  * Inspects a parent conversation's transcript.jsonl tail for real cancellation signals
  * (`GOAL_CANCELLED` or `Tool execution was canceled` on the matching `run_workflow` call).
@@ -2989,20 +2995,33 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
     }
 
     const stepTxt = typeof step.content === 'string' ? step.content : '';
-    const singleTaskMatch =
+    const singleTaskRe =
       step.type === 'SYSTEM_MESSAGE'
-        ? stepTxt.match(SINGLE_TASK_CANCEL_SYS_RE)
+        ? SINGLE_TASK_CANCEL_SYS_RE
         : step.type === 'GENERIC'
-          ? stepTxt.match(SINGLE_TASK_CANCEL_GEN_RE)
+          ? SINGLE_TASK_CANCEL_GEN_RE
           : null;
-    if (singleTaskMatch && (step.type === 'SYSTEM_MESSAGE' || isCancelStatus(step.status) || /cancel(?:l)?ed|terminated|killed|stopped/i.test(stepTxt))) {
-      if (!afterRunStart) continue;
-      const canceledTid = String(singleTaskMatch[1] || '').trim();
+    const singleTaskMatches = singleTaskRe ? matchAllGlobal(stepTxt, singleTaskRe) : [];
+    if (
+      singleTaskMatches.length > 0 &&
+      (step.type === 'SYSTEM_MESSAGE' || isCancelStatus(step.status) || /cancel(?:l)?ed|terminated|killed|stopped/i.test(stepTxt))
+    ) {
+      const canceledTids = singleTaskMatches.map((m) => String(m[1] || '').trim()).filter(Boolean);
+      let matchesTask = false;
+      for (const canceledTid of canceledTids) {
+        for (const tid of [...trackedTaskIds]) {
+          if (canceledTid === tid || textContainsExactTaskId(canceledTid, tid)) {
+            matchesTask = true;
+            trackedTaskIds.delete(tid);
+          }
+        }
+      }
+      if (!afterRunStart) {
+        if (step.type === 'GENERIC') lastWorkflowWasRecent = false;
+        continue;
+      }
       const explicitGoalCancel = /\bGOAL_CANCELLED\b/.test(stepTxt);
       const matchesRun = Boolean(runId && stepTxt.includes(runId));
-      const matchesTask = [...trackedTaskIds].some(
-        (tid) => canceledTid === tid || textContainsExactTaskId(canceledTid, tid)
-      );
       if (explicitGoalCancel || matchesRun || matchesTask) {
         cancelled = true;
         cancelTs = step.created_at || '';
@@ -3210,9 +3229,19 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           timerBackgroundTasks.delete(sender);
         }
       }
-      if (SINGLE_TASK_CANCEL_SYS_RE.test(o.content)) {
-        // Single manage_task kill notification must NOT cancel the entire conversation even with status=CANCELLED
-        continue;
+      const singleTaskCancelMatches = matchAllGlobal(o.content, SINGLE_TASK_CANCEL_SYS_RE);
+      if (singleTaskCancelMatches.length > 0) {
+        for (const m of singleTaskCancelMatches) {
+          const canceledTid = String(m[1] || '').trim();
+          if (canceledTid) {
+            activeBackgroundTasks.delete(canceledTid);
+            timerBackgroundTasks.delete(canceledTid);
+          }
+        }
+        // Single or batched manage_task kill notifications must NOT cancel the entire conversation even with status=CANCELLED
+        if (!/\bGOAL_CANCELLED\b/.test(o.content)) {
+          continue;
+        }
       }
     }
 
@@ -3233,7 +3262,7 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           hadSingleTaskEnd = true;
         }
       }
-      if (hadSingleTaskEnd && isCancelStatus(o.status)) {
+      if (hadSingleTaskEnd && isCancelStatus(o.status) && !/\bGOAL_CANCELLED\b/.test(o.content)) {
         continue;
       }
     }

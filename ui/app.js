@@ -5033,6 +5033,8 @@
     applying: { label: 'Applying fix', cls: 'is-applying' },
     resolved: { label: 'Resolved', cls: 'is-resolved' },
   };
+  const JURY_NOTE_PLACEHOLDER = 'Note for the Jury\u2026';
+  const JURY_NOTE_PLACEHOLDER_COMPACT = 'Note for Jury\u2026';
 
   function resolveRenderItemKind(item, fallbackKind) {
     const rawKind = String(item?.kind || '').toLowerCase().trim();
@@ -5399,6 +5401,13 @@
     return snap.jury_chat_open === true && snap.final_render?.ready === true;
   }
 
+  function syncJuryNotePlaceholder(isPlayableVideo = false) {
+    const inp = $('juryNoteInput');
+    if (!inp) return;
+    const next = isPlayableVideo ? JURY_NOTE_PLACEHOLDER_COMPACT : JURY_NOTE_PLACEHOLDER;
+    if (inp.placeholder !== next) inp.placeholder = next;
+  }
+
   function renderJuryChat(snap, isPlayableVideo, opts = {}) {
     const chatBox = $('juryChatBox');
     if (!chatBox) return;
@@ -5418,6 +5427,7 @@
       pinBtn.hidden = !showPin;
       if (showPin) syncPinTimeButtonLabel();
     }
+    syncJuryNotePlaceholder(Boolean(isPlayableVideo));
 
     renderJuryNotesList(snap, isPlayableVideo);
     renderPendingJuryAttachments();
@@ -6691,6 +6701,8 @@
     juryVideoEl.addEventListener('seeked', syncPinTimeButtonLabel);
     juryVideoEl.addEventListener('loadedmetadata', syncPinTimeButtonLabel);
   }
+
+  syncJuryNotePlaceholder(false);
 
   $('juryNoteInput')?.addEventListener('input', () => {
     setJuryChatError('');

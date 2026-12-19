@@ -9894,3 +9894,468 @@ describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Ju
     }
   });
 });
+
+describe('PR #35 Jury micro-finitions regressions', () => {
+  const findFreePortMicro = () =>
+    new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rejectPort);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => resolvePort(port));
+      });
+    });
+
+  const httpGetJsonMicro = (url) =>
+    new Promise((resolveReq, rejectReq) => {
+      const req = httpGet(url, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolveReq({ status: res.statusCode || 0, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', rejectReq);
+      req.setTimeout(5000, () => req.destroy(new Error('HTTP timeout')));
+    });
+
+  const stopChildMicro = async (child) => {
+    if (!child || child.exitCode !== null || child.killed) return;
+    try { child.kill(); } catch {}
+    await Promise.race([
+      once(child, 'exit').catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  };
+
+  function extractFunctionSource(src, fnName) {
+    const start = src.indexOf(`function ${fnName}(`);
+    assert.ok(start >= 0, `Could not locate function ${fnName}`);
+    const openParen = src.indexOf('(', start);
+    assert.ok(openParen > start, `Could not locate params for ${fnName}`);
+    let pDepth = 0;
+    let closeParen = -1;
+    for (let i = openParen; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '(') pDepth++;
+      else if (ch === ')') {
+        pDepth--;
+        if (pDepth === 0) { closeParen = i; break; }
+      }
+    }
+    assert.ok(closeParen > openParen, `Unbalanced params for ${fnName}`);
+    const openBrace = src.indexOf('{', closeParen);
+    assert.ok(openBrace > closeParen, `Could not locate body for ${fnName}`);
+    let depth = 0;
+    let inStr = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    for (let i = openBrace; i < src.length; i++) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+        continue;
+      }
+      if (inStr) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+      if (ch === '\'' || ch === '"' || ch === '`') { inStr = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces while extracting ${fnName}`);
+  }
+
+  it('(a) inspects and clears ALL task IDs in batched SYSTEM_MESSAGE and GENERIC cancel steps', () => {
+    const baseMs = Date.now() - 90000;
+    const isoAt = (offsetSec) => new Date(baseMs + offsetSec * 1000).toISOString();
+
+    // 1. detectParentTranscriptCancellation: unrelated task-10 appears FIRST, tracked task-1 appears SECOND
+    const batchConvId = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee1';
+    const baseSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Batched cancel check</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"batched cancel"' } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(3), status: 'DONE', content: `Background workflow started: ${batchConvId}/task-1` },
+    ];
+
+    // Batched SYSTEM_MESSAGE with two unrelated tasks must NOT cancel tracked task-1
+    writeTranscript(batchConvId, [
+      ...baseSteps,
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(6),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${batchConvId}/task-10" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-11" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+    ]);
+    const noMatch = core.detectParentTranscriptCancellation(batchConvId, '20261219_170001_batch_no', baseMs + 2000);
+    assert.equal(noMatch.cancelled, false, 'batched unrelated task kills (task-10, task-11) must not cancel tracked task-1');
+
+    // Batched SYSTEM_MESSAGE where task-10 is FIRST and tracked task-1 is SECOND MUST detect cancellation
+    writeTranscript(batchConvId, [
+      ...baseSteps,
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(10),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${batchConvId}/task-10" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-1" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-12" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+    ]);
+    const secondMatch = core.detectParentTranscriptCancellation(batchConvId, '20261219_170001_batch_yes', baseMs + 2000);
+    assert.equal(secondMatch.cancelled, true, 'batched SYSTEM_MESSAGE must inspect every match and cancel when tracked task-1 is 2nd match');
+
+    // Batched GENERIC cancel step where task-10 is FIRST and tracked task-1 is SECOND MUST detect cancellation
+    const batchGenConvId = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee2';
+    writeTranscript(batchGenConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Batched generic cancel</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"batched generic"' } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(3), status: 'DONE', content: `Started ${batchGenConvId}/task-1` },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: isoAt(9),
+        status: 'CANCELLED',
+        content: `Task "${batchGenConvId}/task-10" cancelled.\nTask "${batchGenConvId}/task-1" cancelled.`,
+      },
+    ]);
+    const genBatchMatch = core.detectParentTranscriptCancellation(batchGenConvId, '20261219_170002_batch_gen', baseMs + 2000);
+    assert.equal(genBatchMatch.cancelled, true, 'batched GENERIC cancel step must match tracked task-1 even when listed after task-10');
+
+    // 2. extractLiveTranscriptTelemetry: batched SYSTEM_MESSAGE clears ALL background tasks without cancelling whole chat
+    const liveCid = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee3';
+    const liveBatchSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>First live objective</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(1),
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'Step A', status: 'in_progress' }] } }],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: isoAt(2),
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${liveCid}/task-a`,
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: isoAt(3),
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${liveCid}/task-b`,
+      },
+      {
+        step_index: 5,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(5),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${liveCid}/task-a" was cancelled with result:\nStopped.`,
+          `Task id "${liveCid}/task-b" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+      { step_index: 6, type: 'PLANNER_RESPONSE', created_at: isoAt(6), content: 'All done.' },
+    ];
+    const midTel = core.extractLiveTranscriptTelemetry(liveBatchSteps, { convId: liveCid, isRunning: true });
+    assert.equal(midTel.isCancelled, false, 'batched single-task SYSTEM_MESSAGE kill must not cancel whole live conversation');
+
+    // A new USER_INPUT after turn completion must start a fresh turn (both task-a and task-b were cleared)
+    const nextTurnTel = core.extractLiveTranscriptTelemetry(
+      [
+        ...liveBatchSteps,
+        { step_index: 7, type: 'USER_INPUT', created_at: isoAt(12), content: '<USER_REQUEST>Fresh second objective</USER_REQUEST>' },
+      ],
+      { convId: liveCid, isRunning: true }
+    );
+    assert.equal(nextTurnTel.primaryUserTitle, 'Fresh second objective', 'clearing all batched task IDs lets the next turn start fresh');
+    assert.equal(nextTurnTel.queuedRequests.length, 0, 'no stale active background task may force follow-up into queuedRequests');
+
+    // Batched SYSTEM_MESSAGE that ALSO includes GOAL_CANCELLED must still cancel the live conversation
+    const goalCancelTel = core.extractLiveTranscriptTelemetry(
+      [
+        ...liveBatchSteps.slice(0, 4),
+        {
+          step_index: 5,
+          type: 'SYSTEM_MESSAGE',
+          created_at: isoAt(5),
+          status: 'CANCELLED',
+          content: `Task id "${liveCid}/task-a" was cancelled.\nGOAL_CANCELLED`,
+        },
+      ],
+      { convId: liveCid, isRunning: true }
+    );
+    assert.equal(goalCancelTel.isCancelled, true, 'batched SYSTEM_MESSAGE containing GOAL_CANCELLED must cancel live chat');
+  });
+
+  it('(b) promotes immediately to logsDir when logsDir appears right after sysGenDir subscription (mkdir -p TOCTOU)', async () => {
+    const { resolve: pathResolve } = await import('node:path');
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const hubFnSrc = extractFunctionSource(sidecarSrc, 'createSseWatcherHub');
+
+    // 1. Deterministic TOCTOU reproduction against the real createSseWatcherHub body + real filesystem isDir/isInsideDir
+    const fakeRoot = pathResolve(fakeBrainDir);
+    const cid = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee1';
+    const convDir = pathResolve(fakeRoot, cid);
+    const sysGenDir = pathResolve(convDir, '.system_generated');
+    const logsDir = pathResolve(sysGenDir, 'logs');
+    mkdirSync(convDir, { recursive: true });
+
+    const realIsDir = (p) => { try { return existsSync(p) && statSync(p).isDirectory(); } catch { return false; } };
+    const activeWatchers = new Map();
+    const closedWatchDirs = [];
+
+    const stubWatch = (dir, _opts, cb) => {
+      const w = {
+        dir,
+        cb,
+        closed: false,
+        on() {},
+        close() {
+          this.closed = true;
+          closedWatchDirs.push(dir);
+          if (activeWatchers.get(dir) === w) activeWatchers.delete(dir);
+        },
+      };
+      activeWatchers.set(dir, w);
+      // Simulate rapid mkdir -p finishing logsDir right as sysGenDir watcher attaches (exact TOCTOU window)
+      if (dir === sysGenDir && !existsSync(logsDir)) {
+        mkdirSync(logsDir, { recursive: true });
+      }
+      return w;
+    };
+
+    const createHub = runInNewContext(`(${hubFnSrc})`, {
+      BRAIN_DIR: fakeRoot,
+      SSE_DEBOUNCE_MS: 20,
+      MAX_SSE_SHARED_DIRS: 24,
+      MAX_SSE_WATCHERS: 6,
+      isDir: realIsDir,
+      isInsideDir: core.isInsideDir,
+      isValidRunId: core.isValidRunId,
+      resolve: pathResolve,
+      watch: stubWatch,
+      setTimeout,
+      clearTimeout,
+    });
+
+    const hub = createHub();
+    const notifications = [];
+    const client = {
+      isClosed: () => false,
+      watchedDirs: new Set(),
+      pinnedDirs: new Set([convDir]),
+      pendingConvDirs: new Map([[convDir, { sysGenDir, logsDir }]]),
+      notify: (reason) => notifications.push(reason),
+    };
+
+    assert.equal(hub.subscribe(convDir, client, false), true, 'initial subscribe to convDir must succeed');
+    assert.ok(activeWatchers.has(convDir), 'convDir watcher must be armed');
+
+    // Step 1 of mkdir -p: sysGenDir exists on disk when convDir event fires, logsDir is created right during subscribe(sysGenDir)
+    mkdirSync(sysGenDir, { recursive: true });
+    assert.equal(realIsDir(logsDir), false, 'logsDir must not exist before convDir callback begins');
+    activeWatchers.get(convDir).cb('rename', '.system_generated');
+
+    assert.equal(client.watchedDirs.has(logsDir), true, 'TOCTOU recheck must promote immediately to logsDir');
+    assert.equal(client.watchedDirs.has(sysGenDir), false, 'sysGenDir watch must be unsubscribed after direct promotion');
+    assert.equal(client.watchedDirs.has(convDir), false, 'convDir watch must be unsubscribed after promotion');
+    assert.equal(client.pendingConvDirs.size, 0, 'pendingConvDirs must be cleared after promotion to logsDir');
+    assert.equal(client.pinnedDirs.has(logsDir), true, 'logsDir must be pinned');
+    assert.deepEqual(notifications, ['transcript.jsonl'], 'promotion must notify transcript.jsonl exactly once');
+    assert.equal(activeWatchers.has(logsDir), true, 'live watcher must now be attached to logsDir');
+    assert.equal(closedWatchDirs.includes(sysGenDir), true, 'temporary sysGenDir watcher must be disposed');
+
+    // Non-race 2-step promotion still works cleanly when logsDir does not exist yet
+    const cid2 = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee2';
+    const convDir2 = pathResolve(fakeRoot, cid2);
+    const sysGenDir2 = pathResolve(convDir2, '.system_generated');
+    const logsDir2 = pathResolve(sysGenDir2, 'logs');
+    mkdirSync(convDir2, { recursive: true });
+    const notifications2 = [];
+    const hub2 = runInNewContext(`(${hubFnSrc})`, {
+      BRAIN_DIR: fakeRoot,
+      SSE_DEBOUNCE_MS: 20,
+      MAX_SSE_SHARED_DIRS: 24,
+      MAX_SSE_WATCHERS: 6,
+      isDir: realIsDir,
+      isInsideDir: core.isInsideDir,
+      isValidRunId: core.isValidRunId,
+      resolve: pathResolve,
+      watch: (dir, _opts, cb) => {
+        const w = { dir, cb, on() {}, close() { if (activeWatchers.get(dir) === w) activeWatchers.delete(dir); } };
+        activeWatchers.set(dir, w);
+        return w;
+      },
+      setTimeout,
+      clearTimeout,
+    })();
+    const client2 = {
+      isClosed: () => false,
+      watchedDirs: new Set(),
+      pinnedDirs: new Set([convDir2]),
+      pendingConvDirs: new Map([[convDir2, { sysGenDir: sysGenDir2, logsDir: logsDir2 }]]),
+      notify: (reason) => notifications2.push(reason),
+    };
+    hub2.subscribe(convDir2, client2, false);
+    mkdirSync(sysGenDir2, { recursive: true });
+    activeWatchers.get(convDir2).cb('rename', '.system_generated');
+    assert.equal(client2.watchedDirs.has(sysGenDir2), true, 'without logsDir, client stays subscribed on sysGenDir');
+    assert.equal(notifications2.length, 0, 'no premature transcript.jsonl notify before logsDir exists');
+    mkdirSync(logsDir2, { recursive: true });
+    activeWatchers.get(sysGenDir2).cb('rename', 'logs');
+    assert.equal(client2.watchedDirs.has(logsDir2), true, 'second step promotes sysGenDir to logsDir');
+    assert.deepEqual(notifications2, ['transcript.jsonl']);
+
+    hub.closeAll();
+    hub2.closeAll();
+
+    // 2. Live Sidecar E2E brand-new chat mkdir -p promotion proof
+    const e2eCid = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee3';
+    const e2eConvDir = join(fakeBrainDir, e2eCid);
+    const e2eLogsDir = join(e2eConvDir, '.system_generated', 'logs');
+    mkdirSync(e2eConvDir, { recursive: true });
+
+    const port = await findFreePortMicro();
+    const sidecar = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      env: {
+        ...process.env,
+        FOXSWARM_BRAIN_DIR: fakeBrainDir,
+        FOXSWARM_RUNS_DIR: fakeRunsDir,
+        FOXSWARM_PREFS_FILE: fakePrefsFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let sseReq = null;
+    try {
+      const deadline = Date.now() + 8000;
+      let healthy = false;
+      while (Date.now() < deadline) {
+        try {
+          const r = await httpGetJsonMicro(`http://127.0.0.1:${port}/api/health`);
+          if (r.status === 200 && r.json?.ok) { healthy = true; break; }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.equal(healthy, true, 'standalone sidecar must become healthy for mkdir -p SSE test');
+
+      const sseEvents = [];
+      let sseBuf = '';
+      await new Promise((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('SSE ready timeout')), 5000);
+        sseReq = httpGet(`http://127.0.0.1:${port}/api/stream?convId=${encodeURIComponent(e2eCid)}`, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            sseBuf += chunk;
+            const frames = sseBuf.split('\n\n');
+            sseBuf = frames.pop() || '';
+            for (const frame of frames) {
+              const evMatch = frame.match(/^event:\s*(.+)$/m);
+              const dataMatch = frame.match(/^data:\s*(.+)$/m);
+              const evName = evMatch ? evMatch[1].trim() : '';
+              let parsedData = null;
+              if (dataMatch) { try { parsedData = JSON.parse(dataMatch[1]); } catch {} }
+              if (evName) sseEvents.push({ event: evName, data: parsedData });
+              if (evName === 'ping' && parsedData?.ok) {
+                clearTimeout(timer);
+                resolveReady();
+              }
+            }
+          });
+        });
+        sseReq.on('error', (err) => { clearTimeout(timer); rejectReady(err); });
+      });
+
+      const waitForEvent = async (pred, timeoutMs = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          if (sseEvents.some(pred)) return true;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return false;
+      };
+
+      // Rapid recursive mkdir -p creating .system_generated/logs in one shot
+      mkdirSync(e2eLogsDir, { recursive: true });
+      const gotPromote = await waitForEvent((e) => e.event === 'update' && e.data?.reason === 'transcript.jsonl');
+      assert.equal(gotPromote, true, 'rapid mkdir -p on brand-new chat must promote SSE watcher and emit transcript.jsonl');
+
+      const updatesBeforeWrite = sseEvents.filter((e) => e.event === 'update').length;
+      writeFileSync(
+        join(e2eLogsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: new Date().toISOString(), content: 'Hello live chat' })}\n`,
+        'utf8'
+      );
+      const gotFirstLog = await waitForEvent(() => sseEvents.filter((e) => e.event === 'update').length > updatesBeforeWrite);
+      assert.equal(gotFirstLog, true, 'promoted logsDir watcher must deliver first transcript.jsonl write via SSE');
+    } finally {
+      try { sseReq?.destroy(); } catch {}
+      await stopChildMicro(sidecar);
+    }
+  });
+
+  it('(c) verifies Jury composer 300px placeholder shortening, ui/foxswarm.html bundle parity, and dash hygiene', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const selfSrc = readFileSync(join(pluginRoot, 'tests', 'backend_core.test.mjs'), 'utf8');
+
+    for (const tok of ['JURY_NOTE_PLACEHOLDER', 'JURY_NOTE_PLACEHOLDER_COMPACT', 'syncJuryNotePlaceholder', 'Note for the Jury', 'Note for Jury']) {
+      assert.ok(appJs.includes(tok), `ui/app.js must contain ${tok}`);
+      assert.ok(bundleHtml.includes(tok), `compiled ui/foxswarm.html must contain ${tok}`);
+    }
+    assert.ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'ui/foxswarm.html must remain strictly < 4 MiB');
+
+    const longDashRe = /[\u2013\u2014]/;
+    for (const [label, txt] of [
+      ['ui/app.js', appJs],
+      ['ui/foxswarm.html', bundleHtml],
+      ['shared/backend_core.mjs', backendSrc],
+      ['sidecars/foxswarm/main.mjs', sidecarSrc],
+      ['tests/backend_core.test.mjs', selfSrc],
+    ]) {
+      assert.equal(longDashRe.test(txt), false, `${label} must contain zero em-dashes or en-dashes`);
+    }
+  });
+});
