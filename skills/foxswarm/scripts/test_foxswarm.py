@@ -4369,9 +4369,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
 
             def _cnt_scandir(path="."):
                 try:
-                    if os.path.normcase(os.path.realpath(path)) == real_b:
+                    if isinstance(path, (str, bytes, os.PathLike)) and os.path.normcase(os.path.realpath(path)) == real_b:
                         metrics["scandir"] += 1
-                except OSError:
+                except (OSError, TypeError):
                     pass
                 return orig_scandir(path)
 
