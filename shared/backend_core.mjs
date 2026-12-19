@@ -1883,7 +1883,11 @@ export function translateToolCall(toolName, rawArgs = {}) {
       return { category: 'build', icon: 'cpu', text: 'Building production bundle' };
     }
     if (/git\s/.test(cmdLow)) {
-      return { category: 'git', icon: 'git-branch', text: 'Checking Git status and checkpoint' };
+      return {
+        category: 'git',
+        icon: 'git-branch',
+        text: summary ? summary.slice(0, 78) : 'Checking Git status and checkpoint',
+      };
     }
     return {
       category: 'cmd',
@@ -2935,12 +2939,22 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
         if (mTask) trackedTaskIds.add(mTask[1]);
       }
       if (!afterRunStart) continue;
+      const isGenericEcho = step.type === 'GENERIC' && step.status === 'DONE' && GENERIC_TOOL_ECHO_RE.test(txt);
+      if (isGenericEcho) {
+        lastWorkflowWasRecent = false;
+        continue;
+      }
+      const isSingleTaskCancelSys = step.type === 'SYSTEM_MESSAGE' && SINGLE_TASK_CANCEL_SYS_RE.test(txt);
       const hasCancelText = /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(txt);
       if (hasCancelText) {
         const explicitGoalCancel = /\bGOAL_CANCELLED\b/.test(txt);
         const matchesRun = Boolean(runId && txt.includes(runId));
         const matchesTask = [...trackedTaskIds].some((tid) => txt.includes(tid));
-        if (explicitGoalCancel || matchesRun || matchesTask || matchedWorkflowCall || lastWorkflowWasRecent) {
+        if (
+          isSingleTaskCancelSys
+            ? explicitGoalCancel || matchesRun || matchesTask
+            : explicitGoalCancel || matchesRun || matchesTask || matchedWorkflowCall || lastWorkflowWasRecent
+        ) {
           cancelled = true;
           cancelTs = step.created_at || '';
           cancelMs = stepMs || Date.now();
@@ -2991,11 +3005,26 @@ function extractParentQueuedFollowUps(parentConvId, runStartMs = 0, primaryTaskR
   return out;
 }
 
+const BG_TASK_START_RE =
+  /(?:^|\r?\n)Tool is running as a background task with task id:\s*([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)/;
+const BG_TASK_DESC_TIMER_RE = /^Task Description:\s*Timer:/im;
+const BG_TASK_END_SYS_RE =
+  /Task id "([^"]+)"\s+(?:finished|was\s+cancel(?:l)?ed|cancel(?:l)?ed|failed|was\s+terminated|terminated)\b/gi;
+const BG_TASK_END_GEN_RE =
+  /(?:^|\r?\n)Task "([^"]+)"\s+(?:cancel(?:l)?ed\.|is not running\b)/gi;
+const BG_TASK_SENDER_RE =
+  /\[Message\][^\r\n]*?\bsender=([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\b[^\r\n]*?\bcontent=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/gi;
+const SINGLE_TASK_CANCEL_SYS_RE =
+  /Task id "([^"]+)"\s+(?:was\s+)?cancel(?:l)?ed(?:\s+with\s+result:|\b)/i;
+const GENERIC_TOOL_ECHO_RE = /\bCommand exited with code\b|\bShowing lines \d+/i;
+
 /**
  * Pure monotonic single-pass reducer over parsed transcript.jsonl steps.
- * Preserves active incomplete `update_steps` tasks when a mid-turn USER_INPUT follow-up arrives,
+ * Preserves active incomplete `update_steps` tasks when a mid-turn USER_INPUT follow-up arrives
+ * while the prior turn has not ended or a background task is still running,
  * stacking overlaid follow-ups into `queuedRequests` instead of wiping the checklist.
- * Clears stale steps only when ALL prior steps were already done and a brand-new turn begins.
+ * Clears stale steps and workflow goal overrides when the prior turn ended cleanly
+ * with zero active background tasks (or after cancellation) and a new turn begins.
  */
 export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
   const convId = opts.convId || '';
@@ -3016,6 +3045,8 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
   let cancelTs = '';
   const queuedRequests = [];
   const pendingSubRoles = [];
+  const activeBackgroundTasks = new Set();
+  const timerBackgroundTasks = new Set();
   const sendMsgCounts = new Map();
   const sendMsgLastTs = new Map();
   const subagents = [];
@@ -3035,7 +3066,11 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
       const cleanedQueued = cleanQueuedPrompt(c);
       const hasSteps = Array.isArray(rawUpdateSteps) && rawUpdateSteps.length > 0;
       const prevEnded = i === 0 ? true : transcriptTurnEnded(stepsArr, i);
-      const keepActiveTurn = !isCancelled && (hasSteps ? hasIncompleteSteps(rawUpdateSteps) : Boolean(primaryUserTitle) && !prevEnded);
+      const hasActiveBackground = activeBackgroundTasks.size > 0;
+      const keepActiveTurn =
+        !isCancelled &&
+        (!prevEnded || hasActiveBackground) &&
+        (hasSteps ? hasIncompleteSteps(rawUpdateSteps) : Boolean(primaryUserTitle));
 
       isCancelled = false;
       cancelTs = '';
@@ -3053,8 +3088,10 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           if (queuedRequests.length > 5) queuedRequests.shift();
         }
       } else {
-        // All previous steps are terminal (or brand-new turn): start fresh cleanly
+        // Prior turn ended cleanly with zero active background tasks (or cancelled): start fresh cleanly
         pendingSubRoles.length = 0;
+        activeBackgroundTasks.clear();
+        timerBackgroundTasks.clear();
         rawUpdateSteps = null;
         queuedRequests.length = 0;
         workflowGoalTitle = '';
@@ -3078,7 +3115,45 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
       isCancelled = true;
       cancelTs = o.created_at || '';
       pendingSubRoles.length = 0;
+      activeBackgroundTasks.clear();
+      timerBackgroundTasks.clear();
       continue;
+    }
+
+    if (o.type === 'SYSTEM_MESSAGE' && typeof o.content === 'string') {
+      for (const m of o.content.matchAll(BG_TASK_END_SYS_RE)) {
+        activeBackgroundTasks.delete(m[1]);
+        timerBackgroundTasks.delete(m[1]);
+      }
+      for (const m of o.content.matchAll(BG_TASK_SENDER_RE)) {
+        const sender = m[1];
+        const body = m[2] || '';
+        if (timerBackgroundTasks.has(sender) && !/is still running after/i.test(body)) {
+          activeBackgroundTasks.delete(sender);
+          timerBackgroundTasks.delete(sender);
+        }
+      }
+      if (SINGLE_TASK_CANCEL_SYS_RE.test(o.content)) {
+        // Single manage_task kill notification must NOT cancel the entire conversation
+        continue;
+      }
+    }
+
+    if (o.type === 'GENERIC' && typeof o.content === 'string') {
+      const isEcho = o.status === 'DONE' && GENERIC_TOOL_ECHO_RE.test(o.content);
+      if (!isEcho) {
+        if (o.status !== 'ERROR') {
+          const mStart = o.content.match(BG_TASK_START_RE);
+          if (mStart) {
+            activeBackgroundTasks.add(mStart[1]);
+            if (BG_TASK_DESC_TIMER_RE.test(o.content)) timerBackgroundTasks.add(mStart[1]);
+          }
+        }
+        for (const m of o.content.matchAll(BG_TASK_END_GEN_RE)) {
+          activeBackgroundTasks.delete(m[1]);
+          timerBackgroundTasks.delete(m[1]);
+        }
+      }
     }
 
     if (
@@ -3093,11 +3168,14 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
     if (
       (o.type === 'GENERIC' || o.type === 'SYSTEM_MESSAGE' || o.type === 'ERROR') &&
       typeof o.content === 'string' &&
+      !(o.type === 'GENERIC' && o.status === 'DONE' && GENERIC_TOOL_ECHO_RE.test(o.content)) &&
       /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(o.content)
     ) {
       isCancelled = true;
       cancelTs = o.created_at || '';
       pendingSubRoles.length = 0;
+      activeBackgroundTasks.clear();
+      timerBackgroundTasks.clear();
       continue;
     }
 

@@ -1227,6 +1227,168 @@ describe('FoxSwarm v1.0 - rebrand, portability, overlaid requests, cancellation 
     assert.ok(tourSnap.agents.some((a) => a.id === 's2_c1' && a.status === 'running'), 'running tournament agent must remain intact');
   });
 
+  it('(b2) resets stale unclosed update_steps/workflowGoalTitle after clean turn end, tracks active background tasks, ignores single-task cancels, and keeps git toolSummary', () => {
+    const convId = 'bbbb3333-4444-5555-6666-777788889999';
+    const baseMs = Date.now() - 40000;
+    const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
+    const unclosedSteps = JSON.stringify([
+      { title: 'Audit switches', status: 'done' },
+      { title: 'Open PR and sync', status: 'in_progress' },
+      { title: 'Share summary', status: 'pending' },
+    ]);
+
+    // (1) Unclosed update_steps + workflowGoalTitle after turn ended cleanly with zero background tasks MUST reset on next USER_INPUT
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Make auto mode default</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(2),
+        tool_calls: [
+          { name: 'update_steps', args: { steps: unclosedSteps } },
+          { name: 'update_focus', args: { focus: '"Opening PR for auto mode"' } },
+          { name: 'run_workflow', args: { Description: '"FoxSwarm: Stale auto mode audit"' } },
+        ],
+      },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(3), content: `Created At: ${iso(3)}\nTool is running as a background task with task id: ${convId}/task-3\nTask Description: FoxSwarm: Stale auto mode audit` },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(10), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(10)} sender=${convId}/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-3" finished with result:\nOK\n</SYSTEM_MESSAGE>` },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: iso(12), content: 'All merged and done.', tool_calls: [] },
+      { step_index: 6, type: 'USER_INPUT', created_at: iso(18), content: '<USER_REQUEST>Merge the PR and check status</USER_REQUEST>' },
+    ]);
+    const resetSnap = core.buildLiveConversationSnapshot(convId);
+    assert.equal(resetSnap.goal_card.title, 'Merge the PR and check status', 'stale workflowGoalTitle must clear once prior turn ended with zero active tasks');
+    assert.equal(resetSnap.tasks.length, 0, 'unclosed update_steps from completed turn must clear on next USER_INPUT');
+    assert.deepEqual(resetSnap.goal_card.queued_requests, []);
+    assert.equal(resetSnap.status, 'running');
+
+    // (2) Unclosed update_steps WITH an active background task stays preserved even after a zero-tool_calls PLANNER_RESPONSE
+    const bgSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Run full audit</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(2),
+        tool_calls: [
+          { name: 'update_steps', args: { steps: unclosedSteps } },
+          { name: 'run_workflow', args: { Description: '"FoxSwarm: Active background audit"' } },
+        ],
+      },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(3), content: `Created At: ${iso(3)}\nTool is running as a background task with task id: ${convId}/task-30\nTask Description: FoxSwarm: Active background audit` },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(5), content: 'Working in background.', tool_calls: [] },
+      { step_index: 5, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(8), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(8)} sender=${convId}/task-30 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s: audit\n</SYSTEM_MESSAGE>` },
+      { step_index: 6, type: 'USER_INPUT', created_at: iso(10), content: '<USER_REQUEST>Also check narrow panes</USER_REQUEST>' },
+    ];
+    const bgTel = core.extractLiveTranscriptTelemetry(bgSteps, { convId, isRunning: true });
+    assert.equal(bgTel.workflowGoalTitle, 'Active background audit', 'active background task must preserve workflowGoalTitle');
+    assert.equal(bgTel.rawUpdateSteps.length, 3, 'active background task must preserve unclosed update_steps');
+    assert.deepEqual(bgTel.queuedRequests, ['Also check narrow panes']);
+
+    // Once matching finished / failed / terminated / manage_task cancel arrives and turn ended, next USER_INPUT resets cleanly
+    for (const endStep of [
+      { step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(15), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(15)} sender=${convId}/task-30 content=Task id "${convId}/task-30" finished with result:\nOK\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(15), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(15)} sender=${convId}/task-30 content=Task id "${convId}/task-30" failed with result:\nErr\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(15), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(15)} sender=${convId}/task-30 content=Task id "${convId}/task-30" terminated\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, type: 'GENERIC', status: 'DONE', created_at: iso(15), content: `Created At: ${iso(15)}\nCompleted At: ${iso(15)}\nTask "${convId}/task-30" cancelled.` },
+      { step_index: 7, type: 'GENERIC', status: 'DONE', created_at: iso(15), content: `Created At: ${iso(15)}\nCompleted At: ${iso(15)}\nTask "${convId}/task-30" is not running (status: DONE)` },
+    ]) {
+      const afterEnd = core.extractLiveTranscriptTelemetry(
+        [
+          ...bgSteps,
+          endStep,
+          { step_index: 8, type: 'PLANNER_RESPONSE', created_at: iso(16), content: 'Task ended.', tool_calls: [] },
+          { step_index: 9, type: 'USER_INPUT', created_at: iso(20), content: '<USER_REQUEST>Fresh unrelated follow-up</USER_REQUEST>' },
+        ],
+        { convId, isRunning: false }
+      );
+      assert.equal(afterEnd.workflowGoalTitle, '', `workflowGoalTitle must reset after ${endStep.type}`);
+      assert.equal(afterEnd.rawUpdateSteps, null, `rawUpdateSteps must reset after ${endStep.type}`);
+      assert.deepEqual(afterEnd.queuedRequests, []);
+      assert.equal(afterEnd.primaryUserTitle, 'Fresh unrelated follow-up');
+      assert.equal(afterEnd.isCancelled, false);
+    }
+
+    // One-shot schedule Timer task clears on sender notification instead of pinning stale steps
+    const timerTel = core.extractLiveTranscriptTelemetry([
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Watch CI timer</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'update_steps', args: { steps: unclosedSteps } }] },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Created At: ${iso(2)}\nTool is running as a background task with task id: ${convId}/task-41\nTask Description: Timer: 30s, Prompt: Check CI` },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${convId}/task-41 priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>` },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: iso(6), content: 'CI is green.', tool_calls: [] },
+      { step_index: 6, type: 'USER_INPUT', created_at: iso(9), content: '<USER_REQUEST>Next task after timer</USER_REQUEST>' },
+    ], { convId, isRunning: false });
+    assert.equal(timerTel.rawUpdateSteps, null, 'fired one-shot timer must not pin stale update_steps');
+    assert.equal(timerTel.primaryUserTitle, 'Next task after timer');
+
+    // (3) Single-task cancel SYSTEM_MESSAGE must NOT flip whole-conversation isCancelled, while DONE echo text must NOT add phantom tasks or cancel
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Inspect live freeze</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node inspect.mjs', toolSummary: 'Inspect logs' } }] },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Created At: ${iso(2)}\nTool is running as a background task with task id: ${convId}/task-55\nTask Description: node inspect.mjs` },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', created_at: iso(4), content: `Created At: ${iso(4)}\nCompleted At: ${iso(4)}\nTask "${convId}/task-55" cancelled.` },
+      { step_index: 5, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(4), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(4)} sender=${convId}/task-55 priority=MESSAGE_PRIORITY_LOW content=Task id "${convId}/task-55" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-55.log\n</SYSTEM_MESSAGE>` },
+      { step_index: 6, type: 'GENERIC', status: 'DONE', created_at: iso(5), content: `Created At: ${iso(5)}\nCompleted At: ${iso(5)}\nShowing lines 1-10 of 10\n1: // GOAL_CANCELLED comment\n2: Tool is running as a background task with task id: ${convId}/task-phantom` },
+      { step_index: 7, type: 'PLANNER_RESPONSE', created_at: iso(6), content: 'Diagnostic task stopped cleanly.', tool_calls: [] },
+    ]);
+    const singleCancelSnap = core.buildLiveConversationSnapshot(convId);
+    assert.notEqual(singleCancelSnap.status, 'cancelled', 'killing one background task or reading GOAL_CANCELLED comment must not cancel the conversation');
+    const afterSingleCancel = core.extractLiveTranscriptTelemetry([
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: '<USER_REQUEST>Inspect live freeze</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'update_steps', args: { steps: unclosedSteps } }] },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', created_at: iso(5), content: `Created At: ${iso(5)}\nCompleted At: ${iso(5)}\nCommand exited with code 0.\nCommand output:\nTool is running as a background task with task id: ${convId}/task-echo` },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(6), content: 'Done.', tool_calls: [] },
+      { step_index: 5, type: 'USER_INPUT', created_at: iso(9), content: '<USER_REQUEST>Start fresh after echo</USER_REQUEST>' },
+    ], { convId, isRunning: false });
+    assert.equal(afterSingleCancel.rawUpdateSteps, null, 'DONE command output echo must not register a phantom active background task');
+
+    // detectParentTranscriptCancellation ignores unrelated single-task kill while still cancelling when the tracked workflow task is killed
+    const parConv = 'bbbb4444-5555-6666-7777-888899990000';
+    const parRunId = '20261219_120000_single_task_cancel_guard';
+    writeTranscript(parConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Run FoxSwarm' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'run_workflow', args: { ScriptPath: 'foxswarm/run.py', Description: 'FoxSwarm' } }] },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Tool is running as a background task with task id: ${parConv}/task-10` },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${parConv}/task-99 content=Task id "${parConv}/task-99" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>` },
+    ]);
+    assert.equal(core.detectParentTranscriptCancellation(parConv, parRunId, baseMs).cancelled, false, 'unrelated killed helper task must not cancel running tournament');
+    writeTranscript(parConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Run FoxSwarm' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'run_workflow', args: { ScriptPath: 'foxswarm/run.py', Description: 'FoxSwarm' } }] },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Tool is running as a background task with task id: ${parConv}/task-10` },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${parConv}/task-10 content=Task id "${parConv}/task-10" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>` },
+    ]);
+    assert.equal(core.detectParentTranscriptCancellation(parConv, parRunId, baseMs).cancelled, true, 'killing the tracked workflow task must still cancel the tournament');
+
+    // (4) run_command git toolSummary precedence without breaking fallback or test detection
+    const gitSummary = core.translateToolCall('run_command', {
+      CommandLine: 'gh pr merge 33 --squash && git checkout main && git pull',
+      toolSummary: 'Merge PR #33, delete branch, and pull main',
+    });
+    assert.equal(gitSummary.category, 'git');
+    assert.equal(gitSummary.icon, 'git-branch');
+    assert.equal(gitSummary.text, 'Merge PR #33, delete branch, and pull main');
+
+    const gitFallback = core.translateToolCall('run_command', {
+      CommandLine: 'git status',
+    });
+    assert.equal(gitFallback.category, 'git');
+    assert.equal(gitFallback.text, 'Checking Git status and checkpoint');
+
+    const gitLong = core.translateToolCall('run_command', {
+      CommandLine: 'git diff --stat',
+      toolSummary: `Inspect ${String.fromCharCode(8212)} very long git diff summary that definitely exceeds seventy eight characters in length`,
+    });
+    assert.equal(gitLong.category, 'git');
+    assert.equal(gitLong.text.length, 78);
+    assert.ok(!/[\u2013\u2014]/.test(gitLong.text));
+
+    const testCmd = core.translateToolCall('run_command', {
+      CommandLine: 'node --test tests/backend_core.test.mjs && git status',
+      toolSummary: 'Run suite',
+    });
+    assert.equal(testCmd.category, 'test');
+    assert.equal(testCmd.text, 'Running automated test suite');
+  });
+
   it('(c) detects cancellation from both run artifacts and parent transcript, sleeping running agents while preserving completed chats', () => {
     const baseMs = Date.now() - 30000;
     const iso = (sec) => new Date(baseMs + sec * 1000).toISOString();
