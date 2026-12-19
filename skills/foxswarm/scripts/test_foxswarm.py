@@ -2643,6 +2643,35 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         launch_sec = raw[raw.find("## Standard Launch"):]
         for tok in ("**Objective:**", "- **", "Jury", pill):
             self.assertIn(tok, launch_sec)
+        # Tool-call-first launch regression guard: run_workflow( must precede Objective:
+        # and SKILL.md must explicitly forbid text-only launch plans without calling run_workflow.
+        launch_norm = launch_sec.replace("\r\n", "\n")
+        wf_call_idx = launch_norm.find("run_workflow(")
+        wf_block_idx = launch_norm.find("run_workflow(\n")
+        obj_idx = launch_norm.find("Objective:")
+        self.assertGreaterEqual(wf_call_idx, 0, "Missing run_workflow( in ## Standard Launch")
+        self.assertGreaterEqual(wf_block_idx, 0, "Missing run_workflow( code block in ## Standard Launch")
+        self.assertGreater(obj_idx, 0, "Missing Objective: in ## Standard Launch")
+        self.assertLess(
+            wf_call_idx,
+            obj_idx,
+            "Standard Launch must put run_workflow( BEFORE Objective: (tool-call-first order)",
+        )
+        self.assertLess(
+            wf_block_idx,
+            obj_idx,
+            "Standard Launch run_workflow( call snippet must precede the Objective: markdown plan",
+        )
+        self.assertRegex(
+            top25.lower(),
+            r"\bnever\b.{0,80}\b(?:text[- ]only|prose[- ]only)\b.{0,80}\bwithout\b.{0,40}\brun_workflow\b",
+            "Top 25 lines of SKILL.md must forbid text-only launch plans without calling run_workflow",
+        )
+        self.assertRegex(
+            launch_sec.lower(),
+            r"\bnever\b.{0,80}\b(?:prose[- ]only|only\b.{0,30}\bplan text)\b.{0,60}\brun_workflow\b",
+            "Standard Launch must forbid ending the turn with prose-only plan text and no run_workflow call",
+        )
         arch_low = raw[raw.find("## Core Architecture"):raw.find("## Standard Launch")].lower()
         for tok in ("reframe + sharpen", "fast-start", "disjoint", "owned_scope", "scratch clones", "max_wall_minutes", "2.0 gb", "0.0s"):
             self.assertIn(tok, arch_low)

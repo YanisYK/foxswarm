@@ -17,7 +17,7 @@ metadata:
 
 Turns any raw prompt into **studio-grade output** with live visual tracking in the **FoxSwarm** plugin panel.
 
-> **Mandatory Immediate Launch Plan (t=0s):** On every `run_workflow` call, you MUST emit an uncollapsed Swarm-style visible message in the main chat **in the exact same assistant turn** (`t=0s`) with Objective, bulleted parallel roles (or 1 focused specialist) + ownership + Jury check, and `[Open FoxSwarm](sidecar://foxswarm/foxswarm/)`. Never call `run_workflow` silently or defer/wait for the workflow result.
+> **Mandatory Tool-Call-First Launch (t=0s):** On every FoxSwarm launch, you MUST invoke `run_workflow` **and** emit an uncollapsed Swarm-style launch plan in the main chat **in the exact same assistant turn** (`t=0s`) with Objective, bulleted parallel roles (or 1 focused specialist) + ownership + Jury check, and `[Open FoxSwarm](sidecar://foxswarm/foxswarm/)`. NEVER emit a text-only launch plan or `[Open FoxSwarm]` pill without calling `run_workflow` (prose alone spawns zero agents), and NEVER call `run_workflow` silently or defer/wait for the workflow result.
 
 ## Session Continuity & Systematic Jury Rule
 
@@ -49,19 +49,8 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 
 ## Standard Launch (`run_workflow`)
 
-In the **exact same assistant turn** (`t=0s`, never wait or defer for the workflow result):
-1. Emit an uncollapsed Swarm-style launch plan in the main chat:
-
-```markdown
-**Objective:** <1 concise sentence stating the reformulated goal>
-- **<Role 1>:** <owned scope and deliverable>
-- **<Role 2 (omit in Focused mode)>:** <owned scope and deliverable>
-- **Lead Integrator & Jury (or 2 Independent Judges in Focused mode):** <build, tests, visual QA, and audit>
-
-[Open FoxSwarm](sidecar://foxswarm/foxswarm/)
-```
-
-2. Call `run_workflow` in that same turn, resolving `ScriptPath` to the sibling `scripts/foxswarm_workflow.py` inside this skill's own directory (same folder as this `SKILL.md`), ALWAYS supplying crisp `goal_title` (4-8 words) and `goal_subtitle` (`<= 14` words):
+In the **exact same assistant turn** (`t=0s`, tool-call-first; never wait or defer for the workflow result, and NEVER end the turn with prose-only plan text and zero `run_workflow` tool call):
+1. **Call `run_workflow(...)` FIRST** (mandatory tool call at `t=0s`), resolving `ScriptPath` (`<path-to-this-skill>` = the exact folder containing the `SKILL.md` you just read), ALWAYS supplying crisp `goal_title` (4-8 words) and `goal_subtitle` (`<= 14` words):
 
 ```python
 run_workflow(
@@ -89,4 +78,15 @@ run_workflow(
         # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "..."}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
     },
 )
+```
+
+2. **Emit the uncollapsed Swarm-style launch plan** in the main chat in that exact same turn (or immediately if the tool returns first). **Hard rule:** NEVER end the turn with only this plan text and zero `run_workflow` tool call (prose alone spawns zero agents):
+
+```markdown
+**Objective:** <1 concise sentence stating the reformulated goal>
+- **<Role 1>:** <owned scope and deliverable>
+- **<Role 2 (omit in Focused mode)>:** <owned scope and deliverable>
+- **Lead Integrator & Jury (or 2 Independent Judges in Focused mode):** <build, tests, visual QA, and audit>
+
+[Open FoxSwarm](sidecar://foxswarm/foxswarm/)
 ```
