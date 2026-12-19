@@ -53,7 +53,18 @@ def run_eval_gates() -> list:
                 ok = by_id[r1["id"]]["status"] == "candidate" and by_id[r2["id"]]["status"] == "quarantined"
                 s_replay = la.rebuild_store(tmp, as_of_seq=st["seq"])
                 ok = ok and (json.dumps(st, sort_keys=True) == json.dumps(s_replay, sort_keys=True))
-                results.append(("E2 Attribution Lifecycle", "PASS" if ok else "FAIL", "FIFO 12/12 no quarantine", "confounded=candidate, 2 harm=quarantined, replay exact"))
+                if hasattr(la, "resolve_effective_attribution_mode"):
+                    os.environ["LESSON_ATTRIBUTION_MODE"] = "auto"
+                    with tempfile.TemporaryDirectory(prefix="foxswarm_e2_cold_") as tmp_cold:
+                        ok = ok and (la.resolve_effective_attribution_mode(tmp_cold) == "shadow")
+                    ok = ok and (la.resolve_effective_attribution_mode(tmp) == "enforce")
+                    os.environ["LESSON_ATTRIBUTION_MODE"] = "off"
+                    ok = ok and (la.resolve_effective_attribution_mode(tmp) == "off")
+                    os.environ["LESSON_ATTRIBUTION_MODE"] = "enforce"
+                    e2_after = "confounded=candidate, 2 harm=quarantined, auto cold=shadow/warm=enforce, replay exact"
+                else:
+                    e2_after = "confounded=candidate, 2 harm=quarantined, replay exact"
+                results.append(("E2 Attribution Lifecycle", "PASS" if ok else "FAIL", "FIFO 12/12 no quarantine", e2_after))
         finally:
             if old_mode is None:
                 os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
@@ -115,6 +126,18 @@ def run_eval_gates() -> list:
             txt = fh.read()
         has_tree = "best_git_tree" in txt and "best_git_files" in txt
         results.append(("E6 Resume Checkpoint", "PASS" if has_tree else "SKIP", "missing best_git_tree", "best_git_tree/files persisted" if has_tree else "not wired yet"))
+        has_auto_attr = "resolve_effective_attribution_mode(_mem_dir_path)" in txt
+        has_blind_default = 'os.environ.get("FOXSWARM_BLIND_IDS", "1").strip() != "0"' in txt
+        has_strict_opt_in = 'os.environ.get("FOXSWARM_STRICT_EXPERIENCE", "0").strip() == "1"' in txt
+        e7_ok = has_auto_attr and has_blind_default and has_strict_opt_in
+        results.append((
+            "E7 Auto-Wiring Defaults",
+            "PASS" if e7_ok else "FAIL",
+            "manual BLIND_IDS=0 & static shadow",
+            "auto attribution wired, BLIND_IDS=1 default, STRICT_EXPERIENCE=0 optional"
+            if e7_ok
+            else f"auto_attr={has_auto_attr}, blind_default={has_blind_default}, strict_opt_in={has_strict_opt_in}",
+        ))
 
     return results
 

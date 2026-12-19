@@ -35,6 +35,7 @@ __all__ = [
     "rebuild_store",
     "record_injection",
     "record_outcome",
+    "resolve_effective_attribution_mode",
     "select_top_k",
 ]
 
@@ -43,13 +44,47 @@ STORE_FILENAME = "lessons_store.json"
 LEGACY_MD_FILENAME = "lessons_learned.md"
 LOCK_FILENAME = ".lessons_sidecar.lock"
 HALF_LIFE_SEQ = 15.0
+AUTO_ENFORCE_MIN_OUTCOMES = 5
+AUTO_ENFORCE_MIN_QUARANTINED = 1
+VALID_ATTRIBUTION_MODES = ("off", "shadow", "enforce", "auto")
 TOKEN_RE = re.compile(r"[a-z0-9_./-]{2,}", re.IGNORECASE)
 LEGACY_BULLET_RE = re.compile(r"^\s*[-*]\s+(.+)$")
 
 
-def attribution_mode() -> str:
-    raw = os.environ.get("LESSON_ATTRIBUTION_MODE", "shadow").strip().lower()
-    return raw if raw in ("off", "shadow", "enforce") else "shadow"
+def attribution_mode(memory_dir=None) -> str:
+    """Return configured attribution mode; resolve 'auto' when memory_dir is provided."""
+    raw = os.environ.get("LESSON_ATTRIBUTION_MODE")
+    if raw is None or not raw.strip():
+        mode = "auto"
+    else:
+        norm = raw.strip().lower()
+        mode = norm if norm in VALID_ATTRIBUTION_MODES else "shadow"
+    if mode == "auto" and memory_dir is not None:
+        return resolve_effective_attribution_mode(memory_dir)
+    return mode
+
+
+def resolve_effective_attribution_mode(memory_dir) -> str:
+    """Resolve attribution mode to 'off', 'shadow', or 'enforce' for memory_dir."""
+    mode = attribution_mode()
+    if mode in ("off", "shadow", "enforce"):
+        return mode
+    if not memory_dir:
+        return "shadow"
+    events_path, _, _, _ = _paths(memory_dir)
+    events = [ev for ev in _read_events(events_path) if isinstance(ev, dict)]
+    if not events:
+        return "shadow"
+    outcome_count = sum(1 for ev in events if ev.get("type") == "outcome")
+    if outcome_count >= AUTO_ENFORCE_MIN_OUTCOMES:
+        return "enforce"
+    _, derived = _derive_state(events)
+    quarantined_count = sum(
+        1 for item in derived.values() if item["meta"].get("status") == "quarantined"
+    )
+    if quarantined_count >= AUTO_ENFORCE_MIN_QUARANTINED:
+        return "enforce"
+    return "shadow"
 
 
 def _paths(memory_dir):

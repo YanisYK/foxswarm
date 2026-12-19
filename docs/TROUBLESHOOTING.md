@@ -101,17 +101,23 @@ node --test tests/backend_core.test.mjs
 python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
-## Harness2-Inspired Feature Flags & Instant Rollback (v1.3.0)
+## Feature Flags, Auto Defaults & Instant Rollback
 
-Every `v1.3.0` reliability guard can be toggled or rolled back with one environment variable (no file edits or schema migrations required):
+Every reliability guard and adaptive default can be toggled or rolled back with one environment variable (no file edits or schema migrations required):
 
-| Environment Variable | Default | Effect / Rollback |
-| --- | --- | --- |
-| `FOXSWARM_HARNESS_GUARDS` | `1` | Set to `0` to bypass durable-lesson verdict-leakage and experience validation guards. |
-| `FOXSWARM_STRICT_EXPERIENCE` | `0` | Set to `1` to require structured `cue`, `lesson`, and `evidence` fields on durable lessons. |
-| `FOXSWARM_BLIND_IDS` | `0` | Set to `1` to enable deterministic anonymized `A..Z` candidate labels in evaluation calls. |
-| `LESSON_ATTRIBUTION_MODE` | `shadow` | `off` ignores `lessons_events.jsonl` and `lessons_store.json` completely; `enforce` enables Beta-LCB ranked compact bullet injection. |
-| `FOXSWARM_GROUP_SYNTH_THRESHOLD` | `6` (`10` disjoint) | Override with `10` (or `18`) to restore pre-`v1.3.0` Stage 2 Group Synthesis thresholds. |
+| Environment Variable | Default | Mode | Effect / Rollback |
+| --- | --- | --- | --- |
+| `FOXSWARM_HARNESS_GUARDS` | `1` | Auto | Set to `0` to bypass durable-lesson verdict-leakage, experience validation, and blind-ID guards. |
+| `FOXSWARM_BLIND_IDS` | `1` | Auto | Enabled by default for deterministic anonymized `A..Z` candidate labels in Visual A/B selection; set to `0` to restore raw variant labels. |
+| `LESSON_ATTRIBUTION_MODE` | `auto` | Auto | Resolves `auto` to `shadow` on cold start and promotes to `enforce` once `lessons_events.jsonl` has `>= 5` outcome events or `>= 1` quarantined lesson; set `shadow` to observe only, `enforce` to inject immediately, or `off` to ignore `lessons_events.jsonl` and `lessons_store.json`. |
+| `FOXSWARM_GROUP_SYNTH_THRESHOLD` | `6` (`10` disjoint) | Auto | Override with integer `>= 2` (for example `10` or `18`) to adjust Stage 2 Group Synthesis thresholds. |
+| `FOXSWARM_STRICT_EXPERIENCE` | `0` | Optional | Keep `0` because Jury `durable_lessons` entries are plain strings; set to `1` only when structured `cue`, `lesson`, and `evidence` fields are provided. |
+
+Optional path and test overrides (leave unset for zero-config auto-discovery):
+
+- Core and discovery paths: `FOXSWARM_CORE_PATH`, `FOXSWARM_ROOT`, `FOXSWARM_SKILLS_ROOT`, `FOXSWARM_SKILLS_INDEX`, `FOXSWARM_MCP_REGISTRY`, `FOXSWARM_PLUGINS_DIR`.
+- Runtime data and monitor paths: `FOXSWARM_DATA_DIR`, `FOXSWARM_MEMORY_FILE`, `FOXSWARM_RUNS_DIR`, `FOXSWARM_BRAIN_DIR`, `FOXSWARM_PREFS_FILE`, `FOXSWARM_HOME`, `GEMINI_HOME` (legacy `ARENA_*` fallbacks are still read for compatibility).
+- CI / test gate: `FOXSWARM_MCP_TEST_REQUIRE_LIVE=1` forces live MCP assertions instead of skipping when no host session is available.
 
 To rebuild `lessons_store.json` deterministically from the append-only event log (including time-travel inspection):
 

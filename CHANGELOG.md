@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Auto-Graduation Lesson Attribution Tests (`test_lesson_attribution.py`): Added 4 focused unit test methods covering default `auto` cold-start `shadow`, graduation at `>= 5` outcome events without `lessons_store.json`, graduation on `>= 1` quarantined lesson (isolated harm and idle `>= 40` sequences) plus reset override, explicit `off`/`shadow`/`enforce` overrides, and typo fail-safe to `shadow`.
+- Auto-Wiring Unit & Eval Coverage (`test_harness_guards.py`, `foxswarm_eval_fixtures.py`): Added AST-backed unit tests verifying `FOXSWARM_BLIND_IDS` default-on/rollback, `FOXSWARM_STRICT_EXPERIENCE` staying optional (`0`), and `resolve_effective_attribution_mode(_mem_dir_path)` wiring plus legacy/error fallbacks; added `E7 Auto-Wiring Defaults` and extended `E2` to check `auto` cold-start/warm transitions when `resolve_effective_attribution_mode` is available.
+
+### Changed
+
+- Zero-Config Lesson Attribution Auto-Mode (`foxswarm_lesson_attribution.py`, `foxswarm_workflow.py`): Defaulted `attribution_mode(memory_dir=None)` to `'auto'`, added read-only `resolve_effective_attribution_mode(memory_dir)` (short-circuiting at `>= 5` outcome events and reusing `_derive_state(events)` for `>= 1` quarantined lesson), and wired it ahead of Stage 2 memory selection and Stage 3 outcome recording and `admit_lesson` (`_attr_mode != 'off'`), while keeping explicit `off`, `shadow`, and `enforce` overrides exact, failing typos safe to `'shadow'`, and failing unexpected resolver errors safe to `'off'`.
+- Blind Visual A/B IDs Enabled by Default (`foxswarm_workflow.py`): Changed `FOXSWARM_BLIND_IDS` default from `'0'` to `'1'` (enabled unless explicitly `'0'`), using `assign_blind_ids` and `neutral_fallback_label` with `blind_ids_used=True` to eliminate name and order bias at 0 token cost.
+- Feature Flag Reference (`docs/TROUBLESHOOTING.md`, `docs/ARCHITECTURE.md`): Updated defaults (`FOXSWARM_BLIND_IDS=1`, `LESSON_ATTRIBUTION_MODE=auto`, eval gates `E1` to `E7`), added `Auto` vs `Optional` mode column, documented why `FOXSWARM_STRICT_EXPERIENCE` stays `0`, and summarized optional path/test overrides.
+
+### Fixed
+
+- Blind Winner Label Prefix Normalization (`foxswarm_workflow.py`): Prompted the Visual A/B Art Director to return only the anonymized variant ID (such as `A` or `B`) and stripped an optional leading `Variant ` prefix before ID lookup so selections map reliably instead of falling back unnecessarily.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

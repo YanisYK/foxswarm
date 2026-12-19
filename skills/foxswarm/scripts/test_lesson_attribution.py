@@ -2,6 +2,7 @@
 
 import json
 import os
+import pathlib
 import sys
 import tempfile
 import unittest
@@ -94,6 +95,148 @@ class TestLessonAttribution(unittest.TestCase):
             txt = la.format_compact_bullets([{"cue": "long cue", "lesson": "word " * 40, "status": "probation"}], max_chars=80)
             self.assertIn("[CONTESTED]", txt)
             self.assertLessEqual(len(txt), 80)
+
+
+class TestAutoAttributionMode(unittest.TestCase):
+    def setUp(self):
+        self._prev_mode = os.environ.get("LESSON_ATTRIBUTION_MODE")
+        os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+
+    def tearDown(self):
+        if self._prev_mode is None:
+            os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+        else:
+            os.environ["LESSON_ATTRIBUTION_MODE"] = self._prev_mode
+
+    def test_default_auto_cold_start_shadow(self):
+        self.assertEqual(la.attribution_mode(), "auto")
+        self.assertEqual(la.resolve_effective_attribution_mode(None), "shadow")
+        self.assertEqual(la.resolve_effective_attribution_mode(""), "shadow")
+        self.assertEqual(la.attribution_mode(""), "shadow")
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "does_not_exist")
+            self.assertEqual(la.resolve_effective_attribution_mode(missing), "shadow")
+            self.assertEqual(la.attribution_mode(missing), "shadow")
+            self.assertFalse(os.path.exists(missing))
+
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+            self.assertEqual(la.resolve_effective_attribution_mode(pathlib.Path(tmp)), "shadow")
+            self.assertEqual(la.attribution_mode(tmp), "shadow")
+
+            with open(os.path.join(tmp, la.LEGACY_MD_FILENAME), "w", encoding="utf-8") as fh:
+                fh.write("- legacy bullet\n")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+
+            ev_path = os.path.join(tmp, la.EVENTS_FILENAME)
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                fh.write("{broken json\nnull\n123\n\n")
+                fh.write(json.dumps({"seq": 1, "type": "admit", "lesson": {
+                    "id": "L-1", "cue": "c", "lesson": "l", "error_signature": "s", "approved": True
+                }}) + "\n")
+                for seq in range(2, 8):
+                    fh.write(json.dumps({"seq": seq, "type": "inject", "task_id": f"t{seq}",
+                                         "run_id": f"r{seq}", "lesson_ids": ["L-1"]}) + "\n")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+            self.assertEqual(la.attribution_mode(tmp), "shadow")
+
+    def test_auto_graduates_at_five_outcomes_without_store_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = la.admit_lesson(tmp, {
+                "domain": "code_strategy", "cue": "tests", "lesson": "run targeted check",
+                "error_signature": "sig_auto_5",
+            }, final_approved=True, run_id="r1")
+            lid = r["id"]
+            for _ in range(4):
+                la.record_outcome(tmp, lid, cohort="applied", error_recurred=False,
+                                  regression=False, isolated=True, outcome_class="prevented")
+            self.assertEqual(la.rebuild_store(tmp)["lessons"][0]["status"], "active")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+            self.assertEqual(la.attribution_mode(tmp), "shadow")
+
+            la.record_outcome(tmp, lid, cohort="applied", error_recurred=False,
+                              regression=False, isolated=True, outcome_class="prevented")
+            self.assertEqual(la.rebuild_store(tmp)["lessons"][0]["status"], "active")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "enforce")
+            self.assertEqual(la.attribution_mode(tmp), "enforce")
+
+            store_path = os.path.join(tmp, la.STORE_FILENAME)
+            if os.path.exists(store_path):
+                os.remove(store_path)
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "enforce")
+
+    def test_auto_graduates_on_quarantined_lesson_under_five_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = la.admit_lesson(tmp, {
+                "domain": "code_strategy", "cue": "risk", "lesson": "bad shortcut",
+                "error_signature": "sig_auto_q",
+            }, final_approved=True, run_id="r1")
+            lid = r["id"]
+            la.record_outcome(tmp, lid, cohort="applied", error_recurred=True,
+                              regression=True, isolated=True, outcome_class="harmed")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+
+            la.record_outcome(tmp, lid, cohort="applied", error_recurred=True,
+                              regression=True, isolated=True, outcome_class="harmed")
+            st = la.rebuild_store(tmp)
+            self.assertEqual(st["lessons"][0]["status"], "quarantined")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "enforce")
+            self.assertEqual(la.attribution_mode(tmp), "enforce")
+            self.assertEqual(la.resolve_effective_attribution_mode(pathlib.Path(tmp)), "enforce")
+
+            ev_path = os.path.join(tmp, la.EVENTS_FILENAME)
+            with open(ev_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"seq": st["seq"] + 1, "type": "override",
+                                     "lesson_id": lid, "action": "reset_candidate"}) + "\n")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+
+        with tempfile.TemporaryDirectory() as idle_tmp:
+            ev_path = os.path.join(idle_tmp, la.EVENTS_FILENAME)
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"seq": 1, "type": "admit", "lesson": {
+                    "id": "L-idle", "cue": "c", "lesson": "l", "error_signature": "sig_i", "approved": True
+                }}) + "\n")
+                fh.write(json.dumps({"seq": 41, "type": "inject", "task_id": "t41",
+                                     "run_id": "r41", "lesson_ids": ["L-other"]}) + "\n")
+            self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "enforce")
+
+    def test_explicit_env_overrides_and_typo_fallback(self):
+        with tempfile.TemporaryDirectory() as mature, tempfile.TemporaryDirectory() as empty:
+            ev_path = os.path.join(mature, la.EVENTS_FILENAME)
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                for seq in range(1, 6):
+                    fh.write(json.dumps({"seq": seq, "type": "outcome", "lesson_id": "L-x",
+                                         "cohort": "applied", "error_recurred": False,
+                                         "regression": False, "isolated": False,
+                                         "outcome_class": "neutral", "n_coapplied": 1}) + "\n")
+
+            for env_val, expected in (
+                ("off", "off"),
+                (" OFF ", "off"),
+                ("shadow", "shadow"),
+                ("  SHADOW  ", "shadow"),
+                ("enforce", "enforce"),
+                ("Enforce", "enforce"),
+            ):
+                os.environ["LESSON_ATTRIBUTION_MODE"] = env_val
+                self.assertEqual(la.attribution_mode(), expected)
+                self.assertEqual(la.attribution_mode(mature), expected)
+                self.assertEqual(la.attribution_mode(empty), expected)
+                self.assertEqual(la.resolve_effective_attribution_mode(mature), expected)
+                self.assertEqual(la.resolve_effective_attribution_mode(empty), expected)
+
+            for env_val in ("auto", " AUTO ", "", "   "):
+                os.environ["LESSON_ATTRIBUTION_MODE"] = env_val
+                self.assertEqual(la.attribution_mode(), "auto")
+                self.assertEqual(la.attribution_mode(mature), "enforce")
+                self.assertEqual(la.resolve_effective_attribution_mode(mature), "enforce")
+                self.assertEqual(la.attribution_mode(empty), "shadow")
+                self.assertEqual(la.resolve_effective_attribution_mode(empty), "shadow")
+
+            for env_val in ("enforc", "invalid"):
+                os.environ["LESSON_ATTRIBUTION_MODE"] = env_val
+                self.assertEqual(la.attribution_mode(), "shadow")
+                self.assertEqual(la.attribution_mode(mature), "shadow")
+                self.assertEqual(la.resolve_effective_attribution_mode(mature), "shadow")
 
 
 if __name__ == "__main__":
