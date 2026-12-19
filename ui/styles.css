@@ -1677,6 +1677,8 @@ button { cursor: pointer; }
 .tasks-collapse-inner {
   min-height: 0;
   overflow: hidden;
+  margin-inline: -4px;
+  padding-inline: 4px;
 }
 
 .tasks-list {
@@ -1685,6 +1687,58 @@ button { cursor: pointer; }
   padding: 0;
   display: flex;
   flex-direction: column;
+}
+
+.task-phase-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 0 0;
+  padding: 9px 0 2px;
+  border-top: 1px solid var(--ar-line);
+  min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.task-phase-head:first-child {
+  margin-top: 0;
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.task-phase-title {
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  color: var(--ar-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variation-settings: "ROND" 0, "slnt" 0, "wdth" 92;
+}
+
+.task-phase-count {
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ar-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: color 180ms ease;
+}
+
+.task-phase-head.is-done .task-phase-title {
+  color: var(--ar-faint);
+}
+
+.task-phase-head.is-done .task-phase-count {
+  color: var(--ok-text);
 }
 
 .task-item {
@@ -1696,6 +1750,10 @@ button { cursor: pointer; }
   border-top: 1px solid var(--ar-line);
 }
 .task-item:first-child { border-top: 0; }
+.task-phase-head + .task-item {
+  border-top: 0;
+  padding-top: 5px;
+}
 .task-item.is-done .task-title { color: var(--ar-fg-2); }
 
 .task-status-ico {
@@ -1766,6 +1824,60 @@ button { cursor: pointer; }
   height: 18px;
   object-fit: contain;
   display: block;
+}
+
+.task-mascot-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: var(--ar-fill);
+  color: var(--ar-fg-2);
+  font: inherit;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 140ms var(--ease-out),
+    box-shadow 140ms ease,
+    color 140ms ease;
+}
+
+.task-mascot-btn img {
+  flex: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.task-mascot-btn:active {
+  transform: scale(0.95);
+}
+
+.task-mascot-btn:focus {
+  outline: none;
+}
+
+.task-mascot-btn:focus-visible {
+  outline: 2px solid var(--ar-fg);
+  outline-offset: 2px;
+}
+
+.task-agent-tag {
+  display: none;
+  min-width: 0;
+  max-width: 120px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.005em;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* =========================================================================
@@ -4755,6 +4867,18 @@ html.is-kbd-nav .jury-composer:focus-within {
   .graph-empty-reset:hover { background: var(--ar-hover); }
   .msg-open-btn:hover,
   .tasks-toggle:hover { color: var(--ar-fg); }
+  .task-mascot-btn:hover:not(:active) {
+    color: var(--ar-fg);
+    transform: scale(1.06);
+    box-shadow:
+      inset 0 0 0 1px var(--ar-border-strong),
+      0 2px 6px rgba(0, 0, 0, 0.28);
+  }
+  :root[data-theme="light"] .task-mascot-btn:hover:not(:active) {
+    box-shadow:
+      inset 0 0 0 1px var(--ar-border-strong),
+      0 1px 4px rgba(17, 19, 24, 0.12);
+  }
   .tl-row:not(.is-static):hover { background: var(--ar-hover); }
   .seg-btn:hover:not([aria-pressed="true"]) { color: var(--ar-fg); }
   .graph-toggle-btn:hover:not([aria-pressed="true"]) { background: var(--ar-fill); border-color: var(--ar-border-strong); color: var(--ar-fg); }
@@ -4808,6 +4932,35 @@ html.is-kbd-nav .jury-composer:focus-within {
   .cluster-member-row:hover { background: var(--ar-hover); }
   .jury-history-toggle:hover { background: var(--ar-hover); color: var(--ar-fg); }
   .jury-history-run-head:hover { background: var(--ar-hover); }
+  @media (min-width: 700px) {
+    .task-mascot-btn:hover:not(:active) {
+      transform: scale(1.02);
+    }
+  }
+}
+
+@media (min-width: 700px) {
+  .task-item {
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+  }
+  .task-mascot-btn {
+    width: auto;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 8px 0 4px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 5px;
+  }
+  .task-mascot-btn img {
+    width: 16px;
+    height: 16px;
+  }
+  .task-agent-tag {
+    display: inline-block;
+  }
 }
 
 @media (max-width: 480px) {
@@ -4948,7 +5101,8 @@ html.is-kbd-nav .jury-composer:focus-within {
   .live-dot::before, .live-dot::after { animation: none !important; opacity: 0 !important; }
   .is-shimmer, .hero-headline.is-shimmer, .graph-svg.is-swapping, .graph-svg.is-morphing, .goal-collapse .goal-card, .hero-collapse .hero-card, .hero-collapse.is-open .hero-card, .hero-collapse.is-open .hero-card:active, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .final-render-card, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .jury-chat, .jury-history-body, .jury-history-run-body, .render-lightbox-dialog, .graph-empty-note, .msg-card, .graph-legend, .cluster-member-peek, #graphMsgPeek, .timeline-list.is-revealing, .curve-card.is-settling .jq-evo, .jq-timings, #appShell.is-entering, #appShell.is-entering .main, #emptyShell.is-entering, #emptyShell.is-entering .empty-card { animation: none !important; transform: none !important; will-change: auto; }
   .is-shimmer, .hero-headline.is-shimmer, .graph-svg.is-swapping, .graph-svg.is-morphing, .graph-empty-note:not(.hidden), .msg-card:not(.hidden), .graph-legend:not(.hidden), .timeline-list.is-revealing, .jq-timings, #appShell.is-entering, #appShell.is-entering .main, #emptyShell.is-entering, #emptyShell.is-entering .empty-card { opacity: 1 !important; }
-  .goal-collapse, .hero-collapse, .reveal-collapse, .score-badge-val, .fr-img { transition: none !important; }
+  .goal-collapse, .hero-collapse, .reveal-collapse, .score-badge-val, .fr-img, .task-phase-count, .task-mascot-btn { transition: none !important; }
+  .task-mascot-btn { transform: none !important; }
   .g-cluster-dot.is-live, .g-cluster-dot-halo { animation: none !important; }
   .task-spinner-svg { animation: none !important; transform: none !important; will-change: auto; }
   .task-spinner-arc { stroke-dasharray: 18 19; }

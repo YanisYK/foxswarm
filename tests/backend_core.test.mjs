@@ -5064,7 +5064,7 @@ describe('FoxSwarm P0 - security, mascot allowlist, MCP payload/cap, SEP-1865 br
       hasSidecar: false,
     });
     ok(httpsBundle.mode !== 'http' && httpsBundle.appCount >= 1, `HTTPS MCP App bundle must use MCP transport, got: ${JSON.stringify(httpsBundle)}`);
-    eq(httpsBundle.app?.info?.version, '1.2.0', 'SEP-1865 App client version must be aligned to 1.2.0');
+    eq(httpsBundle.app?.info?.version, '1.3.0', 'SEP-1865 App client version must be aligned to 1.3.0');
 
     // HTTP non-sidecar iframe (even without ARENA_MASCOTS) -> MUST use MCP App transport
     const httpIframe = await probeBridgeEnv({
@@ -8083,7 +8083,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     ok(child.exitCode !== null || child.killed);
   });
 
-  it('(e) enforces unified 1.2.0 version parity across manifests, SKILL.md, MCP, bridge, bundle & public docs', () => {
+  it('(e) enforces unified 1.3.0 version parity across manifests, SKILL.md, MCP, bridge, bundle & public docs', () => {
     const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
     const plugin = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
     const skillMd = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'), 'utf8');
@@ -8091,15 +8091,15 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
     const bun = readFileSync(bundleHtmlPath, 'utf8');
     const skillVer = (skillMd.match(/^\s*version:\s*["']?([^"'\r\n]+)["']?/m) || [])[1] || '';
-    deq([plugin.version, pkg.version, skillVer], ['1.2.0', '1.2.0', '1.2.0']);
+    deq([plugin.version, pkg.version, skillVer], ['1.3.0', '1.3.0', '1.3.0']);
     ok(skillMd.trimEnd().split(/\r?\n/).length < 95);
-    ok(mcpSrc.includes('1.2.0') && bridgeSrc.includes('1.2.0') && bun.includes('1.2.0'));
+    ok(mcpSrc.includes('1.3.0') && bridgeSrc.includes('1.3.0') && bun.includes('1.3.0'));
     ok(bun.includes('focusActionLabelText') && bun.includes('patchJuryQualityCardInPlace'));
     if (sidecarName === 'foxswarm') {
       const readme = readFileSync(join(pluginRoot, 'README.md'), 'utf8');
       const arch = readFileSync(join(pluginRoot, 'docs', 'ARCHITECTURE.md'), 'utf8');
       const chg = readFileSync(join(pluginRoot, 'CHANGELOG.md'), 'utf8');
-      ok(readme.includes('v1.2.0') && arch.includes('v1.2.0') && chg.includes('## [1.2.0]'));
+      ok(readme.includes('v1.3.0') && arch.includes('v1.3.0') && chg.includes('## [1.3.0]'));
       for (const txt of [readme, arch, chg]) {
         eq(/[\u2013\u2014]/.test(txt), false);
         eq(personalPathRe.test(txt), false);
@@ -8112,7 +8112,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
     const readmeRaw = readFileSync(join(pluginRoot, 'README.md'));
     const readme = readmeRaw.toString('utf8');
-    eq(plugin.version, '1.2.0');
+    eq(plugin.version, '1.3.0');
     eq(pkg.version, plugin.version);
     ok(readme.includes(`v${plugin.version}`), `README.md must reference v${plugin.version} matching plugin.json`);
 
@@ -8655,5 +8655,434 @@ describe('FoxSwarm v1.2.1: Immediate live Jury readiness signal & smooth collaps
     for (const tok of ["'1': 'overview'", "'2': 'members'", "'3': 'graph'", "'4': 'jury'", '[contenteditable="true"]', 'state.lightboxOpen']) {
       ok(appJs.includes(tok) && bun.includes(tok), `ui/app.js & bundle missing tab shortcut token "${tok}"`);
     }
+  });
+});
+
+// =========================================================================
+// GOAL card phase groups & clickable task mascot jump
+// =========================================================================
+describe('GOAL card phase groups & clickable mascot jump', () => {
+  const { equal: eq, notEqual: neq, deepEqual: deq, ok } = assert;
+  const bundleHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
+
+  function scanCssBalanced(cssText, openIdx) {
+    let depth = 0;
+    let inComment = false;
+    let quote = '';
+    for (let i = openIdx; i < cssText.length; i++) {
+      const ch = cssText[i];
+      const next = cssText[i + 1];
+      if (inComment) {
+        if (ch === '*' && next === '/') { inComment = false; i++; }
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '/' && next === '*') { inComment = true; i++; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+
+  function hasCssRule(cssText, selectorRe, propRegexes) {
+    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+    const re = /([^{}]+)\{([^{}]*)\}/g;
+    for (let m; (m = re.exec(clean)); ) {
+      if (!selectorRe.test(m[1])) continue;
+      if (propRegexes.every((pr) => pr.test(m[2]))) return true;
+    }
+    return false;
+  }
+
+  function loadGoalCardHarness() {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const nodes = new Map();
+    const listeners = new Map();
+
+    const makeClassList = (initial = []) => {
+      const set = new Set(initial);
+      return {
+        add: (...cls) => cls.forEach((c) => c && set.add(c)),
+        remove: (...cls) => cls.forEach((c) => set.delete(c)),
+        toggle: (c, force) => {
+          if (force === true) { set.add(c); return true; }
+          if (force === false) { set.delete(c); return false; }
+          if (set.has(c)) { set.delete(c); return false; }
+          set.add(c); return true;
+        },
+        contains: (c) => set.has(c),
+        toString: () => Array.from(set).join(' '),
+      };
+    };
+
+    const makeEl = (id, initCls = []) => ({
+      id,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      attrs: new Map(),
+      classList: makeClassList(initCls),
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild() {},
+      removeChild() {},
+      remove() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      matches() { return false; },
+      focus() {},
+      blur() {},
+    });
+
+    for (const id of [
+      'goalCard', 'goalCardShell', 'tasksToggleBtn', 'tasksCollapse',
+      'agentGroups', 'membersList', 'juryList', 'juryTimeline', 'juryCurveCard',
+      'juryHistoryBubble', 'juryChatList', 'heroCard', 'heroCardShell',
+      'juryFinalRender', 'juryFinalRenderShell', 'juryChatBox', 'juryChatShell',
+    ]) {
+      nodes.set(id, makeEl(id, id === 'goalCardShell' ? ['is-open'] : []));
+    }
+
+    const doc = {
+      documentElement: makeEl('html'),
+      body: makeEl('body'),
+      hidden: false,
+      title: 'FoxSwarm',
+      activeElement: null,
+      getElementById: (id) => nodes.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeEl(tag),
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+    };
+
+    const win = {
+      location: { search: '', href: 'http://127.0.0.1/' },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      cancelAnimationFrame() {},
+      setTimeout: () => 0,
+      clearTimeout() {},
+      setInterval: () => 0,
+      clearInterval() {},
+      getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '', color: '' }),
+      scrollTo() {},
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    };
+
+    const patched = appJs
+      .replace(
+        /\r?\n  boot\(\);\r?\n\}\)\(\);\s*$/,
+        '\n  window.__testHooks = { state, renderGoalCard, setTab };\n})();\n'
+      );
+    ok(patched.includes('window.__testHooks'), 'must locate boot() hook inside ui/app.js');
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      console,
+      navigator: { userAgent: 'node-test' },
+      location: win.location,
+      matchMedia: win.matchMedia,
+      localStorage: win.localStorage,
+      requestAnimationFrame: win.requestAnimationFrame,
+      cancelAnimationFrame: win.cancelAnimationFrame,
+      setTimeout: win.setTimeout,
+      clearTimeout: win.clearTimeout,
+      setInterval: win.setInterval,
+      clearInterval: win.clearInterval,
+      getComputedStyle: win.getComputedStyle,
+      CSS: { escape: (s) => String(s) },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      IntersectionObserver: class { observe() {} disconnect() {} },
+      fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+      URLSearchParams,
+      URL,
+      Intl,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      RegExp,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      Error,
+      Promise,
+    };
+    win.window = win;
+    win.document = doc;
+    runInNewContext(patched, sandbox, { filename: 'ui/app.js#goal-phase-groups' });
+
+    const fireClick = (attrs) => {
+      const target = {
+        closest(sel) {
+          const m = sel.match(/^\[([a-z0-9-]+)\]$/i);
+          if (m && Object.prototype.hasOwnProperty.call(attrs, m[1])) return target;
+          return null;
+        },
+        getAttribute(k) {
+          return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+        },
+        matches() { return false; },
+      };
+      for (const fn of listeners.get('click') || []) {
+        fn({ target, detail: 1, preventDefault() {}, stopPropagation() {} });
+      }
+    };
+
+    return {
+      ui: win.FoxSwarmUi,
+      hooks: win.__testHooks,
+      nodes,
+      fireClick,
+    };
+  }
+
+  it('(a) groups multi-phase runs in canonical order with done/total counters and improver-before-jury precedence', () => {
+    const { ui, hooks, nodes } = loadGoalCardHarness();
+    const snap = {
+      status: 'running',
+      goal_card: { title: 'Goal Phase Groups', subtitle: 'Multi-phase integration', is_pending: false },
+      agents: [
+        { id: 'live_lead', role: 'Orchestrator', raw_stage: 'coordinator', status: 'running' },
+        { id: 's2_w1', role: 'W1 \u00b7 Phase Logic', stage_id: 'stage_2_compete_1', raw_stage: 'stage_2_compete', status: 'done' },
+        { id: 's2_w2', role: 'W2 \u00b7 Phase Styles', stage_id: 'stage_2_compete_2', raw_stage: 'stage_2_compete', status: 'done' },
+        { id: 's2_g1', role: 'G1 \u00b7 Group Synth', stage_id: 'stage_2_semi_1', raw_stage: 'stage_2_semi', status: 'done' },
+        { id: 's2_imp', role: 'Champion Improver', stage_id: 'stage_3_improve', raw_stage: 'stage_3_improve', status: 'in_progress' },
+        { id: 's3_j1', role: 'Technical & Proof Judge', stage_id: 'stage_3_r1_judge', raw_stage: 'stage_3', status: 'pending' },
+      ],
+      jury: {
+        judges: [
+          { id: 'judge_design_ext', role: 'Design & Skills Judge' },
+        ],
+      },
+      tasks: [
+        { title: 'Review visual proof', status: 'pending', agent_role: 'Technical & Proof Judge' },
+        { title: 'Polish goal spacing', status: 'in_progress', agent_role: 'Champion Improver', stage_id: 'stage_3_improve' },
+        { title: 'Brief parallel tracks', status: 'done', agent_role: 'Orchestrator' },
+        { title: 'Group synth review', status: 'done', agent_role: 'G1 \u00b7 Group Synth', stage_id: 'stage_2_semi_1' },
+        { title: 'W2 \u00b7 Styles patch', status: 'done', agent_role: 'W2 \u00b7 Phase Styles' },
+        { title: 'W1 \u00b7 Logic patch', status: 'done', agent_role: 'W1 \u00b7 Phase Logic' },
+        { title: 'Explicit jury audit', status: 'pending', phase_key: 'stage_3', judge_id: 'judge_design_ext' },
+      ],
+    };
+
+    const grouped = ui.groupGoalTasksByPhase(snap.tasks, snap, true);
+    eq(grouped.grouped, true, '5 distinct phases must enable grouping');
+    deq(Array.from(grouped.phases.map((p) => p.key)), ['prep', 'builders', 'groups', 'champion', 'jury'], 'must keep canonical order');
+    deq(Array.from(grouped.phases.map((p) => p.label)), ['Prep', 'Builders', 'Groups', 'Champion', 'Jury'], 'must use canonical labels');
+    deq(Array.from(grouped.phases.map((p) => `${p.done}/${p.total}`)), ['1/1', '2/2', '1/1', '0/1', '0/2'], 'must compute tabular counts');
+    deq(Array.from(grouped.phases.map((p) => p.isDone)), [true, true, true, false, false], 'must set isDone only when complete');
+
+    // Improver must classify under champion, never jury (v37 rule)
+    eq(ui.classifyTaskPhase({ title: 'Polish', stage_id: 'stage_3_improve', agent_role: 'Champion Improver' }), 'champion');
+
+    hooks.state.tasksOpen = true;
+    hooks.state.snap = snap;
+    hooks.renderGoalCard(snap);
+    const html = nodes.get('goalCard').innerHTML;
+    ok(html.includes('<ul class="tasks-list">'), 'must preserve ul.tasks-list');
+    eq((html.match(/class="task-phase-head/g) || []).length, 5, 'must render 5 phase mini-headers');
+    ok(html.includes('<li class="task-phase-head is-done" role="presentation" data-phase="builders"><span class="task-phase-title">Builders</span><span class="task-phase-count tnum">2/2</span></li>'));
+    ok(html.includes('<li class="task-phase-head" role="presentation" data-phase="champion"><span class="task-phase-title">Champion</span><span class="task-phase-count tnum">0/1</span></li>'));
+    // Every direct child of <ul class="tasks-list"> must be an <li>
+    const ulMatch = html.match(/<ul class="tasks-list">([\s\S]*?)<\/ul>/);
+    ok(ulMatch, 'must render closing ul.tasks-list');
+    const strippedLis = ulMatch[1].replace(/<li\b[\s\S]*?<\/li>/g, '').trim();
+    eq(strippedLis, '', 'ul.tasks-list must contain only <li> direct children');
+  });
+
+  it('(b) falls back to a flat list with zero phase headers on single-phase and 1-task runs', () => {
+    const { ui, hooks, nodes } = loadGoalCardHarness();
+    const oneTaskSnap = {
+      status: 'running',
+      goal_card: { title: 'Quick fix', subtitle: 'Single step', is_pending: false },
+      agents: [],
+      tasks: [{ title: 'Update copy', status: 'in_progress', agent_role: 'Lead' }],
+    };
+    const oneRes = ui.groupGoalTasksByPhase(oneTaskSnap.tasks, oneTaskSnap, true);
+    eq(oneRes.grouped, false, '1-task run must stay ungrouped');
+    hooks.state.tasksOpen = true;
+    hooks.renderGoalCard(oneTaskSnap);
+    eq(nodes.get('goalCard').innerHTML.includes('task-phase-head'), false, '1-task run must render zero phase headers');
+
+    const singlePhaseSnap = {
+      status: 'done',
+      goal_card: { title: 'Prep-only run', subtitle: 'Two prep tasks', is_pending: false },
+      agents: [],
+      tasks: [
+        { title: 'Inspect brief', status: 'done', agent_role: 'Director' },
+        { title: 'Plan edits', status: 'done', agent_role: 'Architect' },
+      ],
+    };
+    const singleRes = ui.groupGoalTasksByPhase(singlePhaseSnap.tasks, singlePhaseSnap, false);
+    eq(singleRes.grouped, false, 'single-phase run must stay ungrouped');
+    eq(singleRes.phases.length, 1);
+    hooks.renderGoalCard(singlePhaseSnap);
+    const html = nodes.get('goalCard').innerHTML;
+    eq(html.includes('task-phase-head'), false, 'single-phase run must render zero phase headers');
+    eq((html.match(/class="task-item task-row/g) || []).length, 2, 'single-phase run must render both task rows');
+  });
+
+  it('(c) resolves real agent/judge targets accurately, excludes planned/ambiguous entries, and guards non-numeric data-click-judge IDs', () => {
+    const { ui, hooks, nodes, fireClick } = loadGoalCardHarness();
+    const baseSnap = {
+      status: 'running',
+      goal_card: { title: 'Mascot targets', subtitle: 'Jump verification', is_pending: false },
+      agents: [
+        { id: 'w1_real', role: 'W1 \u00b7 UI Designer', raw_stage: 'stage_2_compete', status: 'running' },
+        { id: 'w2_plan', role: 'W2 \u00b7 Planned Builder', raw_stage: 'stage_2_compete', is_planned: true, status: 'pending' },
+      ],
+      jury: {
+        judges: [
+          { id: 'judge_design_1', role: 'Design & Skills Judge' },
+          { id: 'judge_planned_1', role: 'Devil\'s Advocate', is_planned: true },
+        ],
+      },
+      verdicts: [
+        { id: 'judge_design_1', judge: 'Design & Skills Judge', score: 94 },
+      ],
+      tasks: [
+        { title: 'Polish layout', status: 'in_progress', agent_role: 'UI Design' },
+        { title: 'W1 \u00b7 Card check', status: 'done', agent_role: 'Builder' },
+        { title: 'Waiting track', status: 'pending', agent_role: 'W2 \u00b7 Planned Builder' },
+        { title: 'Design audit', status: 'pending', agent_role: 'Design Judge' },
+        { title: 'Devil check', status: 'pending', agent_role: 'Devil\'s Advocate' },
+        { title: 'Solo step', status: 'done', agent_role: 'Agent' },
+      ],
+    };
+
+    // UI Design must NOT falsely match Design & Skills Judge
+    const uiTarget = ui.resolveTaskAgentTarget(baseSnap.tasks[0], baseSnap);
+    ok(uiTarget && uiTarget.attr === 'data-click-agent' && uiTarget.id === 'w1_real', 'UI Design must match W1 UI Designer, never Design Judge');
+
+    // Track prefix V/W matching
+    const w1Target = ui.resolveTaskAgentTarget(baseSnap.tasks[1], baseSnap);
+    ok(w1Target && w1Target.attr === 'data-click-agent' && w1Target.id === 'w1_real', 'W1 title prefix must match w1_real');
+
+    // Planned agent and planned judge excluded
+    eq(ui.resolveTaskAgentTarget(baseSnap.tasks[2], baseSnap), null, 'planned agent must resolve to null');
+    eq(ui.resolveTaskAgentTarget(baseSnap.tasks[4], baseSnap), null, 'planned judge must resolve to null');
+    eq(ui.resolveTaskAgentTarget(baseSnap.tasks[5], baseSnap), null, 'generic solo role must resolve to null');
+
+    // Real judge from snap.jury.judges resolves to data-click-judge
+    const jTarget = ui.resolveTaskAgentTarget(baseSnap.tasks[3], baseSnap);
+    ok(jTarget && jTarget.attr === 'data-click-judge' && jTarget.id === 'judge_design_1', 'Design Judge must resolve to snap.jury.judges string ID');
+
+    hooks.state.tasksOpen = true;
+    hooks.state.snap = baseSnap;
+    hooks.renderGoalCard(baseSnap);
+    const html = nodes.get('goalCard').innerHTML;
+    ok(
+      html.includes('<button type="button" class="task-mascot task-mascot-btn" data-click-agent="w1_real" aria-label="Open W1 \u00b7 UI Designer chat" title="W1 \u00b7 UI Designer - Open chat"'),
+      'real agent must render accessible task-mascot-btn button with open chat title'
+    );
+    ok(html.includes('<span class="task-agent-tag">UI Designer</span>'), 'button must include .task-agent-tag');
+    ok(html.includes('data-click-judge="judge_design_1"'), 'real judge must render data-click-judge button');
+    ok(html.includes('aria-label="Open Design &amp; Skills Judge in Jury"'), 'judge-only mascot button must announce Jury destination');
+    ok(html.includes('<span class="task-mascot" style="background:'), 'unmapped/planned task must fall back to static span');
+
+    // Promoting planned agent to real refreshes lastGoalSig and swaps span to button
+    const prevSig = hooks.state.lastGoalSig;
+    const promotedSnap = {
+      ...baseSnap,
+      agents: baseSnap.agents.map((a) => (a.id === 'w2_plan' ? { ...a, is_planned: false } : a)),
+    };
+    hooks.state.snap = promotedSnap;
+    hooks.renderGoalCard(promotedSnap);
+    neq(hooks.state.lastGoalSig, prevSig, 'promoting planned agent must invalidate state.lastGoalSig');
+    ok(nodes.get('goalCard').innerHTML.includes('data-click-agent="w2_plan"'), 'promoted agent must become clickable button');
+
+    // Non-numeric data-click-judge click must NOT write NaN into openJudgeIdx
+    hooks.state.openJudgeIdx = null;
+    fireClick({ 'data-click-judge': 'judge_design_1' });
+    eq(Number.isNaN(hooks.state.openJudgeIdx), false, 'string judge ID must never set openJudgeIdx to NaN');
+    eq(hooks.state.openJudgeIdx, 0, 'matching verdict id must select verdict index 0');
+    eq(hooks.state.tab, 'jury', 'non-agent judge ID must navigate to jury tab');
+  });
+
+  it('(d) enforces responsive .task-agent-tag visibility, hover/focus/reduced-motion CSS invariants, and compiled bundle parity', () => {
+    const css = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bun = readFileSync(bundleHtmlPath, 'utf8');
+    const bunCss = (bun.match(/<style>([\s\S]*?)<\/style>/i) || ['', ''])[1];
+
+    for (const [label, sheet] of [['ui/styles.css', css], ['ui/foxswarm.html', bunCss]]) {
+      // Base .task-agent-tag strictly hidden below 700px
+      ok(hasCssRule(sheet, /\.task-agent-tag\b/, [/display\s*:\s*none\b/]), `${label} .task-agent-tag must default to display: none`);
+      ok(/\.task-phase-head\.is-done\s+\.task-phase-count\s*\{[^}]*color\s*:\s*var\(--ok-text\)/s.test(sheet), `${label} done phase count must use --ok-text`);
+      ok(/\.task-mascot-btn:focus-visible\s*\{[^}]*outline\s*:/s.test(sheet), `${label} .task-mascot-btn must declare :focus-visible outline`);
+      ok(/\.tasks-collapse-inner\s*\{[^}]*margin-inline\s*:\s*-4px;[^}]*padding-inline\s*:\s*4px;/s.test(sheet), `${label} .tasks-collapse-inner must provide 4px focus gutter`);
+      eq(/transition\s*:\s*all\b/i.test(sheet), false, `${label} must have 0 transition: all`);
+
+      // @media (min-width: 700px) reveals .task-agent-tag and switches .task-item grid to auto
+      const wideRe = /@media\s*\(\s*min-width\s*:\s*700px\s*\)\s*\{/gi;
+      const wideBodies = [];
+      for (let m; (m = wideRe.exec(sheet)); ) {
+        const ob = m.index + m[0].length - 1;
+        const end = scanCssBalanced(sheet, ob);
+        if (end > ob) wideBodies.push(sheet.slice(ob + 1, end - 1));
+      }
+      const wideJoined = wideBodies.join('\n');
+      ok(wideJoined.includes('display: inline-block'), `${label} @media (min-width: 700px) must show .task-agent-tag as inline-block`);
+      ok(wideJoined.includes('grid-template-columns: 18px minmax(0, 1fr) auto'), `${label} @media (min-width: 700px) must widen .task-item mascot track`);
+
+      // Hover rules for .task-mascot-btn must live strictly inside @media (hover: hover)
+      const hoverRe = /@media\s*\(\s*hover\s*:\s*hover\s*\)\s*\{/gi;
+      const hoverBodies = [];
+      let strippedHover = sheet;
+      for (let m; (m = hoverRe.exec(sheet)); ) {
+        const ob = m.index + m[0].length - 1;
+        const end = scanCssBalanced(sheet, ob);
+        if (end > ob) {
+          hoverBodies.push(sheet.slice(ob + 1, end - 1));
+          strippedHover = strippedHover.slice(0, m.index) + ' '.repeat(end - m.index) + strippedHover.slice(end);
+        }
+      }
+      ok(hoverBodies.join('\n').includes('.task-mascot-btn:hover'), `${label} must wrap .task-mascot-btn:hover inside @media (hover: hover)`);
+      eq(strippedHover.includes('.task-mascot-btn:hover'), false, `${label} must not leak .task-mascot-btn:hover outside @media (hover: hover)`);
+
+      // Reduced motion disables transitions and hover/active transforms
+      const rmRe = /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/gi;
+      const rmBodies = [];
+      for (let m; (m = rmRe.exec(sheet)); ) {
+        const ob = m.index + m[0].length - 1;
+        const end = scanCssBalanced(sheet, ob);
+        if (end > ob) rmBodies.push(sheet.slice(ob + 1, end - 1));
+      }
+      const rmJoined = rmBodies.join('\n');
+      ok(rmJoined.includes('.task-phase-count') && rmJoined.includes('.task-mascot-btn'), `${label} prefers-reduced-motion must include .task-phase-count and .task-mascot-btn`);
+    }
+
+    for (const tok of ['classifyTaskPhase', 'resolveTaskAgentTarget', 'groupGoalTasksByPhase', 'task-phase-head', 'task-mascot-btn', 'task-agent-tag']) {
+      ok(appJs.includes(tok) && bun.includes(tok), `ui/app.js & bundle missing "${tok}"`);
+    }
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'bundle must stay < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'bundle must embed 23 WebP sprites');
+    eq((bun.match(/data:video\/webm/g) || []).length, 0, 'bundle must embed 0 WebM payloads');
   });
 });

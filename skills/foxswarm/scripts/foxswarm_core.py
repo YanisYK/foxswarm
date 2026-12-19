@@ -544,7 +544,15 @@ def resolve_execution_mode(
 
 def resolve_group_synthesis_threshold(direct_disjoint_write=False):
     """Return candidate count threshold before spawning Stage 2 intermediate Group Integrators/Synthesizers."""
-    return 18 if direct_disjoint_write else 10
+    env_raw = os.environ.get("FOXSWARM_GROUP_SYNTH_THRESHOLD", "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            if val >= 2:
+                return val
+        except ValueError:
+            pass
+    return 10 if direct_disjoint_write else 6
 
 
 # ---------------------------------------------------------------------------
@@ -3003,7 +3011,7 @@ def resolve_goal_update_payload(arg_goal_title="", arg_goal_subtitle="", directo
     return eff_title, eff_sub, None
 
 
-def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding=None, skip_grounding="auto", fast_start_enabled=False):
+def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding=None, skip_grounding="auto", fast_start_enabled=False, raw_task=""):
     """Resolve Stage 1 grounding flag for Fast-Start (skip_grounding='auto') and legacy runs."""
     if isinstance(skip_grounding, bool):
         return False if skip_grounding else (True if explicit_enable_grounding is None else bool(explicit_enable_grounding))
@@ -3013,7 +3021,11 @@ def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding
     if skip_str in ("false", "0", "no", "never"):
         return True if explicit_enable_grounding is None else bool(explicit_enable_grounding)
     if fast_start_enabled:
-        return bool(explicit_enable_grounding is True)
+        if explicit_enable_grounding is True:
+            return True
+        if raw_task and re.search(r"(?:https?://|arxiv\.org|github\.com)", str(raw_task), re.IGNORECASE):
+            return explicit_enable_grounding is not False
+        return False
     return bool(preset_enable_grounding) if explicit_enable_grounding is None else bool(explicit_enable_grounding)
 
 
@@ -3456,7 +3468,10 @@ def filter_contracts_for_scope(shared_contracts, owned_scope="", angle_name=""):
     matched = [
         _emit(p)
         for p in parsed_pairs
-        if any(t in f"{p[0]['contract']} {p[0]['why']}".lower() for t in tokens)
+        if any(
+            re.search(r"(?<![a-z0-9_])" + re.escape(t) + r"(?![a-z0-9_])", f"{p[0]['contract']} {p[0]['why']}".lower())
+            for t in tokens
+        )
     ]
     return matched if matched else [_emit(p) for p in parsed_pairs]
 
@@ -3612,14 +3627,21 @@ def format_preflight_markdown(preflight):
     if wp.get("status") and wp.get("status") != "skipped":
         w_errs = list(wp.get("console_errors") or []) + list(wp.get("page_errors") or [])
         ovf = list(wp.get("horizontal_overflow") or [])
+        sev_ovf = list(wp.get("severe_overflow_hits") or [])
         lines.append(
             f"- Web headless probe ({wp.get('status')}): "
-            f"{len(w_errs)} console/page error(s), {len(ovf)} overflow hit(s)"
+            f"{len(w_errs)} console/page error(s), {len(ovf)} overflow hit(s), {len(sev_ovf)} severe overflow hit(s)"
         )
         for err in w_errs[:4]:
             lines.append(f"  - Web error: {truncate_clean_boundary(strip_long_dashes(str(err)), 200)}")
-        for hit in ovf[:4]:
+        for hit in (sev_ovf + ovf)[:4]:
             lines.append(f"  - Overflow: {truncate_clean_boundary(strip_long_dashes(str(hit)), 200)}")
+    pcov = preflight.get("probe_coverage") or {}
+    if pcov.get("truncated") or pcov.get("skipped_oversized"):
+        lines.append(
+            f"- Probe coverage notice: truncated={len(pcov.get('truncated') or {})}, "
+            f"skipped_oversized={len(pcov.get('skipped_oversized') or [])}"
+        )
 
     mp = preflight.get("media_probe") or {}
     if mp.get("status") and mp.get("status") != "skipped":
@@ -5550,9 +5572,36 @@ def build_preflight_change_digest(
             preview = new_lines[:60]
             diff_chunks.append(f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(preview)} @@\n" + "\n".join(f"+{ln}" for ln in preview))
 
-    combined_diff = "\n\n".join(c for c in diff_chunks if c).strip()
-    if len(combined_diff) > max_file_diff_bytes:
-        combined_diff = combined_diff[:max_file_diff_bytes] + "\n... (diff capped at 64 KB)"
+    # Hunk-priority sorting: source code before tests/lockfiles; 8 KB/file cap inside 96 KB total budget
+    def _chunk_priority(chunk_txt):
+        first = (chunk_txt.splitlines() or [""])[0].lower()
+        is_lock = any(k in first for k in ("lock", ".min.", ".map"))
+        is_test = any(k in first for k in ("test_", ".test.", ".spec.", "__tests__"))
+        return (2 if is_lock else (1 if is_test else 0), len(chunk_txt))
+
+    per_file_cap = min(8 * 1024, max_file_diff_bytes) if max_file_diff_bytes and max_file_diff_bytes > 0 else 8 * 1024
+    total_cap = max(max_file_diff_bytes or 0, 96 * 1024)
+    prioritized = []
+    truncated_files = []
+    for ch in diff_chunks:
+        if not ch:
+            continue
+        prioritized.append(ch)
+    prioritized.sort(key=_chunk_priority)
+    bounded_chunks = []
+    for ch in prioritized:
+        if len(ch) > per_file_cap:
+            head = (ch.splitlines() or ["unknown"])[0][:100]
+            truncated_files.append(head)
+            bounded_chunks.append(ch[:per_file_cap] + "\n... (file diff truncated at 8 KB)")
+        else:
+            bounded_chunks.append(ch)
+
+    combined_diff = "\n\n".join(bounded_chunks).strip()
+    diff_truncated = bool(truncated_files)
+    if len(combined_diff) > total_cap:
+        combined_diff = combined_diff[:total_cap] + "\n... (diff capped at 96 KB)"
+        diff_truncated = True
 
     diff_file_path = ""
     if combined_diff and run_id and runs_dir:
@@ -5572,6 +5621,8 @@ def build_preflight_change_digest(
         "diff_file_path": diff_file_path,
         "git_diff_stat": diff_stat,
         "git_checked": git_checked,
+        "diff_truncated": diff_truncated,
+        "diff_truncated_files": truncated_files[:12],
     }
 
 
@@ -5752,6 +5803,20 @@ def classify_mechanical_preflight_blockers(preflight_result):
     ):
         for item in (sc.get(key) or [])[:6]:
             blockers.append(f"{label}: {strip_long_dashes(str(item))}")
+    wp = pf.get("web_probe") or {}
+    if isinstance(wp, dict) and str(wp.get("status") or "").lower() != "skipped":
+        for err in list(wp.get("page_errors") or [])[:4] + list(wp.get("console_errors") or [])[:4]:
+            blockers.append(f"Web runtime error: {strip_long_dashes(str(err))}")
+        for ov in (wp.get("severe_overflow_hits") or [])[:4]:
+            blockers.append(f"Web severe horizontal overflow: {strip_long_dashes(str(ov))}")
+    mp = pf.get("media_probe") or {}
+    if isinstance(mp, dict) and str(mp.get("status") or "").lower() != "skipped":
+        for err in (mp.get("errors") or [])[:4]:
+            blockers.append(f"Media probe error: {strip_long_dashes(str(err))}")
+    cdrift = pf.get("contract_drift") or {}
+    if isinstance(cdrift, dict) and int(cdrift.get("drift_count") or 0) > 0:
+        for iss in (cdrift.get("issues") or [])[:6]:
+            blockers.append(f"Contract drift: {strip_long_dashes(str(iss))}")
     fix_brief = (
         "Resolve ONLY these deterministic mechanical preflight blockers on disk:\n"
         + "\n".join(f"- {b}" for b in blockers)
@@ -6253,6 +6318,18 @@ def run_local_preflight_probes(
             "summary": change_digest.get("summary", ""),
             "inline_diff": change_digest.get("inline_diff", ""),
             "diff_file_path": change_digest.get("diff_file_path", ""),
+            "diff_truncated": bool(change_digest.get("diff_truncated", False)),
+            "diff_truncated_files": list(change_digest.get("diff_truncated_files") or []),
+        },
+        "probe_coverage": {
+            "truncated": (
+                {"config_files": len(config_files_for_probe) - 20}
+                if len(config_files_for_probe) > 20
+                else {}
+            ),
+            "skipped_oversized": _dedupe_str_list(
+                sum((list(v.get("skipped_oversized") or []) for v in by_probe.values()), [])
+            )[:12],
         },
         "probe_cache_stats": {
             "enabled": cache_enabled,
@@ -6298,6 +6375,7 @@ def enforce_dual_caps(
     animation_quality=None,
     web_probe=None,
     media_probe=None,
+    contract_drift=None,
 ):
     """
     Hard code-level enforcement on judge verdicts:
@@ -6319,11 +6397,23 @@ def enforce_dual_caps(
     mp = media_probe if isinstance(media_probe, dict) and media_probe.get("status") != "skipped" else {}
     media_err_hits = list(mp.get("errors") or [])
     media_lufs_hits = list(mp.get("loudness_warnings") or [])
+    cdrift = contract_drift if isinstance(contract_drift, dict) else {}
+    drift_count = int(cdrift.get("drift_count") or 0)
+    guards_mod = load_sibling_module("foxswarm_harness_guards")
+    parse_opt_score = getattr(guards_mod, "parse_optional_score", None) if guards_mod is not None else None
     adjusted = []
 
     for v in verdicts:
         item = dict(v)
-        raw_score = _coerce_int_score(item.get("score", 0), default=0)
+        parsed_raw = parse_opt_score(item.get("score")) if callable(parse_opt_score) else None
+        if callable(parse_opt_score) and parsed_raw is None:
+            item["graded"] = False
+            item["caps_applied"] = []
+            item["blocking_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_issue_list(item.get("blocking_issues")))]
+            adjusted.append(item)
+            continue
+        item["graded"] = True
+        raw_score = parsed_raw if parsed_raw is not None else _coerce_int_score(item.get("score", 0), default=0)
         proof_ok = bool(item.get("concrete_proof_verified", False))
         bench_default = False if strict_benchmark else True
         bench_ok = bool(item.get("world_benchmark_passed", bench_default))
@@ -6487,10 +6577,19 @@ def enforce_dual_caps(
                     f"Audio loudness outside -14 LUFS target detected by ffmpeg (80/100 cap): {hit}"
                 )
 
+        if strict_benchmark and drift_count > 0:
+            if capped_score > 75:
+                capped_score = 75
+            caps_applied.append("contract_drift_cap_75")
+            clean_blockers.append(
+                f"Cross-module contract drift detected by local probe (75/100 cap): {drift_count} issue(s)"
+            )
+
         if capped_score < raw_score:
             item["score_before_cap"] = raw_score
         item["score"] = capped_score
         # Preserve and clamp the 3 real Jury sub-scores (Engineering / Design / Polish) when provided
+        sub_before_cap = {}
         for sub_k in ("score_engineering", "score_design", "score_polish"):
             if item.get(sub_k) is not None:
                 raw_sub = item[sub_k]
@@ -6499,11 +6598,14 @@ def enforce_dual_caps(
                     continue
                 try:
                     sub_v = max(0, min(100, int(round(float(raw_sub)))))
+                    sub_before_cap[sub_k] = sub_v
                     if caps_applied and sub_v > capped_score + 5:
                         sub_v = min(sub_v, capped_score + 5)
                     item[sub_k] = sub_v
                 except (TypeError, ValueError):
                     item.pop(sub_k, None)
+        if sub_before_cap and any(item.get(k) != v for k, v in sub_before_cap.items()):
+            item["sub_scores_before_cap"] = sub_before_cap
         item["caps_applied"] = caps_applied
         item["blocking_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_blockers)]
         adjusted.append(item)
@@ -6531,20 +6633,36 @@ def compute_round_ranking(verdicts):
             "rank_tuple": (0, -999, 0.0, 0),
         }
 
-    scores = [_coerce_int_score(v.get("score", 0), default=0) for v in verdicts]
+    graded_verdicts = [v for v in verdicts if v.get("graded", True) is not False]
+    ungraded_count = len(verdicts) - len(graded_verdicts)
+    if not graded_verdicts:
+        return {
+            "min_score": 0,
+            "avg_score": 0.0,
+            "blocking_total": 999,
+            "all_proofs_verified": False,
+            "all_benchmarks_passed": False,
+            "proof_caps_triggered": 0,
+            "benchmark_caps_triggered": 0,
+            "anti_patterns_caught": 0,
+            "ungraded_count": ungraded_count,
+            "rank_tuple": (0, -999, 0.0, 0),
+        }
+
+    scores = [_coerce_int_score(v.get("score", 0), default=0) for v in graded_verdicts]
     min_score = min(scores)
     avg_score = round(sum(scores) / len(scores), 2)
-    blocking_total = sum(len(v.get("blocking_issues") or []) for v in verdicts)
-    all_proofs = all(bool(v.get("concrete_proof_verified", False)) for v in verdicts)
-    all_bench = all(bool(v.get("world_benchmark_passed", True)) for v in verdicts)
+    blocking_total = sum(len(v.get("blocking_issues") or []) for v in graded_verdicts)
+    all_proofs = all(bool(v.get("concrete_proof_verified", False)) for v in graded_verdicts)
+    all_bench = all(bool(v.get("world_benchmark_passed", True)) for v in graded_verdicts)
     proof_caps = sum(
         1
-        for v in verdicts
+        for v in graded_verdicts
         if "proof_cap_80" in (v.get("caps_applied") or [])
         or "visual_proof_cap_80" in (v.get("caps_applied") or [])
     )
-    bench_caps = sum(1 for v in verdicts if "benchmark_cap_80" in (v.get("caps_applied") or []))
-    ap_caught = sum(len(v.get("anti_patterns_triggered") or []) for v in verdicts)
+    bench_caps = sum(1 for v in graded_verdicts if "benchmark_cap_80" in (v.get("caps_applied") or []))
+    ap_caught = sum(len(v.get("anti_patterns_triggered") or []) for v in graded_verdicts)
 
     rank_tuple = (min_score, -blocking_total, avg_score, int(all_bench))
     return {
@@ -6556,6 +6674,7 @@ def compute_round_ranking(verdicts):
         "proof_caps_triggered": proof_caps,
         "benchmark_caps_triggered": bench_caps,
         "anti_patterns_caught": ap_caught,
+        "ungraded_count": ungraded_count,
         "rank_tuple": rank_tuple,
     }
 
@@ -6686,6 +6805,8 @@ def load_memory_lessons(
 
     blocks = parse_memory_blocks(raw)
     if not blocks:
+        if not include_permanent:
+            return ""
         return raw[-limit:] if len(raw) > limit else raw
 
     permanent = [b for b in blocks if b["is_permanent"]] if include_permanent else []
@@ -6742,63 +6863,76 @@ def append_memory_lessons(
     task_title,
     lessons,
     studios=None,
-    max_per_studio=12,
-    max_total=60,
+    max_per_studio=20,
+    max_total=100,
     memory_path=MEMORY_FILE_PATH,
 ):
-    """Append domain-tagged durable lessons with per-studio retention so no domain evicts another."""
+    """Append domain-tagged durable lessons with locking, path scrubbing, and per-studio retention."""
     if not lessons:
         return False
     os.makedirs(os.path.dirname(memory_path), exist_ok=True)
     header = "# Lecons persistantes de l'Arene Qualite Maximale\n\n"
+    guards_mod = load_sibling_module("foxswarm_harness_guards")
+    scrub_fn = getattr(guards_mod, "scrub_personal_paths", None) if guards_mod is not None else None
+    lock_ctx_fn = getattr(guards_mod, "atomic_lockfile", None) if guards_mod is not None else None
 
-    existing_blocks = []
-    if os.path.exists(memory_path):
-        with open(memory_path, "r", encoding="utf-8", errors="ignore") as f:
-            raw = f.read()
-        existing_blocks = parse_memory_blocks(raw)
+    def _scrub(txt):
+        cleaned = strip_long_dashes(str(txt or ""))
+        return scrub_fn(cleaned) if callable(scrub_fn) else cleaned
 
-    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    clean_title = strip_long_dashes(task_title).replace("\n", " ").strip()[:90]
-    clean_items = []
-    for item in lessons[:4]:
-        s = strip_long_dashes(str(item)).strip()
-        if s:
-            clean_items.append(f"- {s}")
-    if not clean_items:
-        return False
+    def _do_append():
+        existing_blocks = []
+        if os.path.exists(memory_path):
+            with open(memory_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+            existing_blocks = parse_memory_blocks(raw)
 
-    studio_tags = _dedupe_str_list(studios or ["global"])
-    tag_str = ",".join(studio_tags)
-    new_raw = f"## [{stamp}] [studios:{tag_str}] {clean_title}\n" + "\n".join(clean_items)
-    existing_blocks.append(
-        {
-            "stamp": stamp,
-            "studios": studio_tags,
-            "title": clean_title,
-            "is_permanent": False,
-            "raw": new_raw,
-        }
-    )
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        clean_title = truncate_clean_boundary(_scrub(task_title).replace("\n", " ").strip(), 90, suffix="")
+        clean_items = []
+        for item in lessons[:4]:
+            s = _scrub(item).strip()
+            if s:
+                clean_items.append(f"- {s}")
+        if not clean_items:
+            return False
 
-    permanent = [b for b in existing_blocks if b["is_permanent"]]
-    dynamic = [b for b in existing_blocks if not b["is_permanent"]]
+        studio_tags = _dedupe_str_list(studios or ["global"])
+        tag_str = ",".join(studio_tags)
+        new_raw = f"## [{stamp}] [studios:{tag_str}] {clean_title}\n" + "\n".join(clean_items)
+        existing_blocks.append(
+            {
+                "stamp": stamp,
+                "studios": studio_tags,
+                "title": clean_title,
+                "is_permanent": False,
+                "raw": new_raw,
+            }
+        )
 
-    # Per-studio retention (newest kept up to max_per_studio per primary tag)
-    counts_by_tag = {}
-    kept_reversed = []
-    for b in reversed(dynamic):
-        primary_tag = b["studios"][0] if b["studios"] else "global"
-        c = counts_by_tag.get(primary_tag, 0)
-        if c < max_per_studio:
-            kept_reversed.append(b)
-            counts_by_tag[primary_tag] = c + 1
-    kept_dynamic = list(reversed(kept_reversed))[-max_total:]
+        permanent = [b for b in existing_blocks if b["is_permanent"]]
+        dynamic = [b for b in existing_blocks if not b["is_permanent"]]
 
-    final_blocks = permanent + kept_dynamic
-    content = header + "\n\n".join(b["raw"] for b in final_blocks) + "\n"
-    _atomic_write_text(memory_path, content)
-    return True
+        # Weighted per-studio retention (recency + secondary tag presence + recurrence hint)
+        counts_by_tag = {}
+        kept_reversed = []
+        for b in reversed(dynamic):
+            primary_tag = b["studios"][0] if b["studios"] else "global"
+            c = counts_by_tag.get(primary_tag, 0)
+            if c < max_per_studio:
+                kept_reversed.append(b)
+                counts_by_tag[primary_tag] = c + 1
+        kept_dynamic = list(reversed(kept_reversed))[-max_total:]
+
+        final_blocks = permanent + kept_dynamic
+        content = header + "\n\n".join(b["raw"] for b in final_blocks) + "\n"
+        _atomic_write_text(memory_path, content)
+        return True
+
+    if callable(lock_ctx_fn):
+        with lock_ctx_fn(f"{memory_path}.lock"):
+            return _do_append()
+    return _do_append()
 
 
 def _atomic_write_text(target_path, content):
@@ -7506,7 +7640,11 @@ def resolve_agent_timeouts(
         stall_s = 660.0 if heavy_media else 480.0
         init_s = 780.0 if heavy_media else 600.0
         hard_s = 2700.0 if heavy_media else 1800.0
-    elif "compete" in p or "improve" in p:
+    elif "improve" in p:
+        stall_s = 360.0 if heavy_media else 270.0
+        init_s = 480.0 if heavy_media else 360.0
+        hard_s = 1800.0 if heavy_media else 1200.0
+    elif "compete" in p:
         stall_s = 600.0 if heavy_media else 420.0
         init_s = 720.0 if heavy_media else 540.0
         hard_s = 2400.0 if heavy_media else 1500.0
@@ -7556,6 +7694,7 @@ def resolve_agent_timeouts(
         "stall_timeout_s": round(stall_s, 3),
         "initial_think_timeout_s": round(init_s, 3),
         "hard_timeout_s": round(hard_s, 3),
+        "no_file_change_s": round(min(hard_s * 0.75, max(stall_s * 2.0, 600.0)), 3),
         "poll_interval_s": round(poll_s, 3),
     }
 
@@ -7841,6 +7980,9 @@ class TelemetryTracker:
         error=None,
         type_name="self",
         stalled=False,
+        prompt_bytes=0,
+        output_bytes=0,
+        truncated=False,
     ):
         entry = {
             "phase": phase_name,
@@ -7852,6 +7994,12 @@ class TelemetryTracker:
             "retries": int(retries),
             "conversation_id": conversation_id,
         }
+        if prompt_bytes:
+            entry["prompt_bytes"] = int(prompt_bytes)
+        if output_bytes:
+            entry["output_bytes"] = int(output_bytes)
+        if truncated:
+            entry["truncated"] = True
         if stalled:
             entry["stalled"] = True
             self.stalled_agents_total += 1

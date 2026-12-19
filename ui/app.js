@@ -3019,6 +3019,294 @@
     return snap?.status !== 'running' && st === 'in_progress' ? 'pending' : st;
   }
 
+  const GOAL_PHASE_DEFS = [
+    { key: 'prep', label: 'Prep' },
+    { key: 'builders', label: 'Builders' },
+    { key: 'groups', label: 'Groups' },
+    { key: 'champion', label: 'Champion' },
+    { key: 'jury', label: 'Jury' },
+  ];
+
+  const GOAL_PHASE_KEY_MAP = {
+    prep: 'prep',
+    init: 'prep',
+    stage_0: 'prep',
+    stage_1: 'prep',
+    builders: 'builders',
+    tracks: 'builders',
+    compete: 'builders',
+    stage_2_compete: 'builders',
+    groups: 'groups',
+    semi: 'groups',
+    group_synth: 'groups',
+    wave_synth: 'groups',
+    stage_2_semi: 'groups',
+    champion: 'champion',
+    synth: 'champion',
+    fusion: 'champion',
+    finale: 'champion',
+    improve: 'champion',
+    improver: 'champion',
+    revision: 'champion',
+    visual_ab: 'champion',
+    stage_2_synth: 'champion',
+    jury: 'jury',
+    audit: 'jury',
+    verdict: 'jury',
+    stage_3: 'jury',
+  };
+
+  function resolveTaskAgentTarget(task, snap) {
+    if (!task || typeof task !== 'object' || !snap || typeof snap !== 'object') return null;
+    const rawAgents = Array.isArray(snap.agents) ? snap.agents : [];
+    const realAgents = rawAgents.filter((a) => a && typeof a === 'object' && !a.is_planned && String(a.id || '').trim());
+    const orderedAgents = [
+      ...realAgents.filter((a) => !a.is_historical),
+      ...realAgents.filter((a) => a.is_historical),
+    ];
+    const rawJudges = Array.isArray(snap.jury?.judges) ? snap.jury.judges : [];
+    const realJudges = rawJudges.filter((j) => j && typeof j === 'object' && !j.is_planned && String(j.id || '').trim());
+    if (orderedAgents.length === 0 && realJudges.length === 0) return null;
+
+    const norm = (v) => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const makeTarget = (kind, rec) => {
+      const isJudge = kind === 'judge';
+      const rawRole = String(rec.role || rec.judge || rec.name || task.agent_role || (isJudge ? 'Judge' : 'Agent')).trim();
+      const cleanRole = stripLongDashes(isJudge ? cleanJudgeTitle(rawRole) : rawRole).trim() || (isJudge ? 'Judge' : 'Agent');
+      const shortRole = stripLongDashes(shortAgentName(cleanRole)).trim() || (isJudge ? 'Judge' : 'Agent');
+      return {
+        kind,
+        attr: isJudge ? 'data-click-judge' : 'data-click-agent',
+        id: String(rec.id).trim(),
+        role: cleanRole,
+        shortRole,
+        agent: rec,
+      };
+    };
+
+    const explicitAgentId = String(task.agent_id || '').trim();
+    const explicitJudgeId = String(task.judge_id || '').trim();
+    if (explicitAgentId) {
+      const agById = orderedAgents.find((a) => String(a.id).trim() === explicitAgentId);
+      if (agById) return makeTarget('agent', agById);
+      const jById = realJudges.find((j) => String(j.id).trim() === explicitAgentId);
+      if (jById) return makeTarget('judge', jById);
+      return null;
+    }
+    if (explicitJudgeId) {
+      const jById = realJudges.find((j) => String(j.id).trim() === explicitJudgeId);
+      if (jById) return makeTarget('judge', jById);
+      const agById = orderedAgents.find((a) => String(a.id).trim() === explicitJudgeId);
+      if (agById) return makeTarget('agent', agById);
+      return null;
+    }
+
+    const tRole = norm(task.agent_role);
+    const tTitle = norm(task.title);
+    const genericRoles = new Set(['', 'agent', 'step', 'task', 'user', 'solo', 'assistant']);
+
+    if (tRole && !genericRoles.has(tRole)) {
+      const exactAg = orderedAgents.find((a) => norm(a.role) === tRole);
+      if (exactAg) return makeTarget('agent', exactAg);
+      const exactJudge = realJudges.find((j) => norm(j.role || j.judge || j.name) === tRole);
+      if (exactJudge) return makeTarget('judge', exactJudge);
+    }
+
+    const trackMatch = tRole.match(/^([wv]\d+)\s*\u00b7/i) || tTitle.match(/^([wv]\d+)\s*\u00b7/i);
+    if (trackMatch) {
+      const prefix = trackMatch[1].toLowerCase();
+      const trackRe = new RegExp('^' + prefix + '\\s*\\u00b7', 'i');
+      const trackAg = orderedAgents.find((a) => trackRe.test(String(a.role || '').trim()));
+      if (trackAg) return makeTarget('agent', trackAg);
+    }
+
+    if (tRole && !genericRoles.has(tRole)) {
+      const looksLikeJudgeRole =
+        /juge|judge|jury|avocat|diable|devil|advocate|benchmark|mondial/.test(tRole) &&
+        !tRole.includes('improver');
+      if (looksLikeJudgeRole) {
+        const fam = judgeFamily(tRole);
+        if (fam) {
+          const jAg = orderedAgents.find((a) => isJudgeAgent(a) && judgeFamily(a.role) === fam);
+          if (jAg) return makeTarget('agent', jAg);
+          const jRec = realJudges.find((j) => judgeFamily(j.role || j.judge || j.name) === fam);
+          if (jRec) return makeTarget('judge', jRec);
+        }
+      }
+      if (tRole.length >= 4) {
+        const matchSub = (list, roleFn) => {
+          const hits = list.filter((x) => {
+            const xr = norm(roleFn(x));
+            return xr.length >= 4 && !genericRoles.has(xr) && (xr.includes(tRole) || tRole.includes(xr));
+          });
+          if (hits.length === 1) return hits[0];
+          const curHits = hits.filter((x) => !x.is_historical);
+          return curHits.length === 1 ? curHits[0] : null;
+        };
+        const subAg = matchSub(orderedAgents, (a) => a.role);
+        if (subAg) return makeTarget('agent', subAg);
+        const subJ = matchSub(realJudges, (j) => j.role || j.judge || j.name);
+        if (subJ) return makeTarget('judge', subJ);
+      }
+    }
+
+    return null;
+  }
+
+  function classifyTaskPhase(task, matchedAgent) {
+    const t = task && typeof task === 'object' ? task : {};
+    const rawAgent =
+      matchedAgent && typeof matchedAgent === 'object' && matchedAgent.agent && typeof matchedAgent.agent === 'object'
+        ? matchedAgent.agent
+        : matchedAgent && typeof matchedAgent === 'object'
+          ? matchedAgent
+          : null;
+
+    const explicitPhaseRaw = String(t.phase || t.phase_key || '').toLowerCase().trim();
+    if (explicitPhaseRaw && Object.prototype.hasOwnProperty.call(GOAL_PHASE_KEY_MAP, explicitPhaseRaw)) {
+      return GOAL_PHASE_KEY_MAP[explicitPhaseRaw];
+    }
+
+    const tStageLow = [t.phase, t.stage_id, t.raw_stage, t.stage].map((v) => String(v || '')).join(' ').toLowerCase();
+    const tRole = String(t.agent_role || '').toLowerCase();
+    const tTitle = String(t.title || '').toLowerCase();
+    const tId = [t.id, t.task_id, t.agent_id].map((v) => String(v || '')).join(' ').toLowerCase();
+    const tText = tRole + ' ' + tTitle;
+
+    const aStage = rawAgent
+      ? [rawAgent.stage_id, rawAgent.raw_stage, rawAgent.id].map((v) => String(v || '')).join(' ').toLowerCase()
+      : '';
+    const aRole = rawAgent ? String(rawAgent.role || rawAgent.judge || rawAgent.name || '').toLowerCase() : '';
+    const aText = aStage + ' ' + aRole;
+
+    const rawAgentId = String(rawAgent?.id || '').toLowerCase();
+    const isCoordinatorAgent = Boolean(
+      rawAgent &&
+        (rawAgentId === 'live_lead' ||
+          String(rawAgent.raw_stage || '').toLowerCase() === 'coordinator' ||
+          rawAgentId === 'stage_0_core' ||
+          rawAgentId === 'user_steering')
+    );
+    const hasSpecialistAgent = Boolean(rawAgent && !isCoordinatorAgent);
+    const agentIsJudge = Boolean(
+      matchedAgent?.kind === 'judge' ||
+        matchedAgent?.isJudge ||
+        (rawAgent && isJudgeAgent(rawAgent))
+    );
+
+    if (
+      /(?:^|[_\-\s])improv(?:er|e|ing)(?:$|[_\-\s\d])/.test(tStageLow + ' ' + tText + ' ' + aText) ||
+      /stage_2_synth|stage_3_synth|visual_ab|s3_fusion_ab|v4_3_finale/.test(tStageLow + ' ' + aStage)
+    ) {
+      return 'champion';
+    }
+
+    if (
+      /stage_2_semi|group_synth|wave_synth/.test(tStageLow + ' ' + tId + ' ' + aStage) ||
+      /(?:^|[_\-\s])semi(?:$|[_\-\s\d])/.test(tStageLow + ' ' + aStage) ||
+      /group synth|wave synth|group synthesis|semifinal|demi-finaliste/.test(tText + ' ' + aRole)
+    ) {
+      return 'groups';
+    }
+
+    if (
+      /stage_2_compete|s2_tournoi|v4_2_tournoi|planned_track_/.test(tStageLow + ' ' + tId + ' ' + aStage) ||
+      /^[wv]\d+\s*\u00b7/.test(tRole.trim()) ||
+      /^[wv]\d+\s*\u00b7/.test(tTitle.trim()) ||
+      /^[wv]\d+\s*\u00b7/.test(aRole.trim())
+    ) {
+      return 'builders';
+    }
+
+    if (
+      agentIsJudge ||
+      /stage_3|s4_jury|v4_4_jury|v4_5_audit/.test(tStageLow + ' ' + aStage) ||
+      /judge/.test(String(rawAgent?.raw_stage || t.raw_stage || '').toLowerCase())
+    ) {
+      return 'jury';
+    }
+
+    if (hasSpecialistAgent) {
+      const bucket = classifyOverviewBucket(rawAgent);
+      if (bucket === 'tracks') return 'builders';
+      if (bucket === 'groups' || bucket === 'champion' || bucket === 'jury' || bucket === 'prep') {
+        return bucket;
+      }
+    }
+
+    if (/champion|synthesiz|fusion|grand(?:e)? finale|integrator|visual a\/b|s\u00e9lecteur|selecteur|selector/.test(tText)) {
+      return 'champion';
+    }
+    if (/\bjuge\b|\bjudge\b|\bjury\b|avocat|diable|\bdevil\b|\badvocate\b|world benchmark|benchmark mondial|\bverdict\b|\baudit\b/.test(tText)) {
+      return 'jury';
+    }
+    if (/\bbuilder\b|\btrack\b|\bpiste\b|sub-?agent|parallel module/.test(tText) || /compete|tournoi|subagent/.test(tStageLow)) {
+      return 'builders';
+    }
+    if (/directeur|director|orchestr|routeur|\brouter\b|d\u00e9tecteur|detecteur|studios|\bground(?:ing)?\b|ancrage|research|r\u00e9f\u00e9rence|reference|sharpen|aff\u00fbt|affut|\bbrief\b|\bplan\b|preflight|architect/.test(tText)) {
+      return 'prep';
+    }
+
+    const mKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
+    if (VALID_MASCOT_KEYS.has(mKey)) {
+      if (mKey === 'juge_tech' || mKey === 'juge_mondial' || mKey === 'juge_design' || mKey === 'avocat_diable') return 'jury';
+      if (mKey === 'fusionneur' || mKey === 'visuel_ab') return 'champion';
+    }
+
+    return 'prep';
+  }
+
+  function groupGoalTasksByPhase(tasks, snap, isRunning) {
+    const list = Array.isArray(tasks) ? tasks : [];
+    if (list.length === 0) {
+      return { grouped: false, phases: [], items: [], sig: '' };
+    }
+    const baseSnap = snap && typeof snap === 'object' ? snap : {};
+    const effSnap =
+      typeof isRunning === 'boolean'
+        ? { ...baseSnap, status: isRunning ? 'running' : baseSnap.status === 'running' ? 'done' : (baseSnap.status || '') }
+        : baseSnap;
+    const buckets = new Map(GOAL_PHASE_DEFS.map((d) => [d.key, []]));
+    const items = [];
+    for (let index = 0; index < list.length; index++) {
+      const task = list[index] && typeof list[index] === 'object' ? list[index] : {};
+      const target = resolveTaskAgentTarget(task, baseSnap);
+      const phase = classifyTaskPhase(task, target || null);
+      const status = effectiveTaskStatus(task.status, effSnap);
+      const entry = { task, index, status, target, phase };
+      items.push(entry);
+      if (!buckets.has(phase)) buckets.set(phase, []);
+      buckets.get(phase).push(entry);
+    }
+    const phases = [];
+    for (const def of GOAL_PHASE_DEFS) {
+      const pItems = buckets.get(def.key) || [];
+      if (pItems.length === 0) continue;
+      const done = pItems.filter((it) => it.status === 'done').length;
+      const total = pItems.length;
+      phases.push({
+        key: def.key,
+        label: def.label,
+        done,
+        total,
+        isDone: done === total && total > 0,
+        items: pItems,
+      });
+    }
+    const grouped = phases.length >= 2;
+    const sig = JSON.stringify([
+      grouped,
+      phases.map((p) => [p.key, p.done, p.total]),
+      items.map((it) => [
+        it.index,
+        it.phase,
+        it.status,
+        it.target ? it.target.attr + ':' + it.target.id + ':' + it.target.role + ':' + it.target.shortRole : '',
+      ]),
+    ]);
+    return { grouped, phases, items, sig };
+  }
+
   function renderGoalCard(snap, opts = {}) {
     const el = $('goalCard');
     const shell = $('goalCardShell');
@@ -3046,7 +3334,14 @@
     const wasOpen = shell ? shell.classList.contains('is-open') : !el.classList.contains('hidden');
     const isTasksOpen = state.tasksOpen === null ? tasks.length <= 5 : Boolean(state.tasksOpen);
     const isRunning = snap.status === 'running';
-    const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, tasks]);
+    const goalGroups =
+      tasks.length > 0
+        ? groupGoalTasksByPhase(tasks, snap, isRunning)
+        : { grouped: false, phases: [], items: [], sig: '' };
+    const hasSubAgents = (snap.agents || []).some(
+      (a) => a && !a.is_planned && a.id !== 'live_lead' && a.raw_stage !== 'coordinator'
+    );
+    const goalSig = JSON.stringify([titleTxt, subTxt, snap.status || '', isRunning, hasSubAgents, tasks, goalGroups.sig]);
     if (goalSig === state.lastGoalSig) {
       if (!wasOpen) {
         setGoalCardOpen(true, opts);
@@ -3061,8 +3356,8 @@
 
     let tasksBlockHtml = '';
     if (tasks.length > 0) {
-      const doneCount = tasks.filter((t) => effectiveTaskStatus(t.status, snap) === 'done').length;
-      const inProgCount = isRunning ? tasks.filter((t) => effectiveTaskStatus(t.status, snap) === 'in_progress').length : 0;
+      const doneCount = goalGroups.items.filter((it) => it.status === 'done').length;
+      const inProgCount = isRunning ? goalGroups.items.filter((it) => it.status === 'in_progress').length : 0;
       const progPct = Math.min(100, Math.round(((doneCount + inProgCount * 0.35) / tasks.length) * 100));
       const taskWord = tasks.length === 1 ? 'task' : 'tasks';
       const allDone = doneCount === tasks.length;
@@ -3074,44 +3369,63 @@
           : '<span class="tasks-idle-ico" aria-hidden="true"><svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.75" opacity="0.55"/></svg></span>';
       const toggleLabelHtml = `${doneCount} of ${tasks.length} ${esc(taskWord)}<span class="tasks-done-word"> done</span>`;
 
-      const hasSubAgents = (snap.agents || []).some(
-        (a) => a && !a.is_planned && a.id !== 'live_lead' && a.raw_stage !== 'coordinator'
-      );
-      const listItemsHtml = tasks
-        .map((t) => {
-          const st = effectiveTaskStatus(t.status, snap);
-          const rawMKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
-          const roleForFallback = String(t.agent_role || '').trim();
-          const mKey = VALID_MASCOT_KEYS.has(rawMKey)
-            ? rawMKey
+      const renderTaskItemHtml = (entry) => {
+        const t = entry.task;
+        const st = entry.status;
+        const target = entry.target;
+        const rawMKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
+        const roleForFallback = String(t.agent_role || '').trim();
+        const mKey = VALID_MASCOT_KEYS.has(rawMKey)
+          ? rawMKey
+          : target
+            ? target.kind === 'judge'
+              ? mascotForJudge(target.role, false).key
+              : mascotForAgent(target.agent, false).key
             : roleForFallback
               ? mascotForAgent({ role: roleForFallback }, false).key
               : hasSubAgents
                 ? mascotForAgent({ role: t.title }, false).key
                 : 'directeur';
-          const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
-            ? TILE_BY_MASCOT_KEY[mKey]
-            : 'var(--ar-fill)';
-          const isRec = Boolean(t.recovered_by_integrator && st === 'done');
-          const rawSub = isRec
-            ? String(t.detail || t.summary || 'Recovered by Integrator').trim() || 'Recovered by Integrator'
-            : String(t.summary || t.detail || '').trim();
-          const subTxt = isRec && /stalled/i.test(rawSub) ? 'Recovered by Integrator' : rawSub;
-          const showSummary = Boolean(subTxt) && subTxt.toLowerCase() !== String(t.title || '').toLowerCase();
-          return `
+        const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
+          ? TILE_BY_MASCOT_KEY[mKey]
+          : 'var(--ar-fill)';
+        const isRec = Boolean(t.recovered_by_integrator && st === 'done');
+        const rawSub = isRec
+          ? String(t.detail || t.summary || 'Recovered by Integrator').trim() || 'Recovered by Integrator'
+          : String(t.summary || t.detail || '').trim();
+        const subTxt = isRec && /stalled/i.test(rawSub) ? 'Recovered by Integrator' : rawSub;
+        const showSummary = Boolean(subTxt) && subTxt.toLowerCase() !== String(t.title || '').toLowerCase();
+        const fallbackRole = roleForFallback || 'Agent';
+        const opensChat = Boolean(
+          target && (
+            target.kind === 'agent' ||
+            (snap.agents || []).some((a) => a && !a.is_planned && String(a.id) === String(target.id))
+          )
+        );
+        const actLabel = target ? (opensChat ? `Open ${target.role} chat` : `Open ${target.role} in Jury`) : '';
+        const actTitle = target ? (opensChat ? `${target.role} - Open chat` : `${target.role} - Open Jury`) : '';
+        const mascotHtml = target
+          ? `<button type="button" class="task-mascot task-mascot-btn" ${target.attr}="${esc(target.id)}" aria-label="${esc(actLabel)}" title="${esc(actTitle)}" style="background:${esc(tileBg)}"><img src="${esc(mascotSrc(mKey, false))}" alt=""><span class="task-agent-tag">${esc(target.shortRole)}</span></button>`
+          : `<span class="task-mascot" style="background:${esc(tileBg)}" title="${esc(fallbackRole)}"><img src="${esc(mascotSrc(mKey, false))}" alt="${esc(fallbackRole)}"></span>`;
+        return `
             <li class="task-item task-row${st === 'done' ? ' is-done' : ''}${isRec ? ' is-recovered' : ''}">
               <span class="task-status-ico ${esc(st)}${isRec ? ' is-recovered' : ''}"${isRec ? ' title="Recovered by Integrator"' : ''}>${taskStatusSvg(st)}</span>
               <div class="task-body">
                 <div class="task-title">${esc(t.title || 'Step')}</div>
                 ${showSummary ? `<div class="task-summary${isRec ? ' task-recovered-sub' : ''}">${esc(subTxt)}</div>` : ''}
               </div>
-              <span class="task-mascot" style="background:${esc(tileBg)}" title="${esc(t.agent_role || 'Agent')}">
-                <img src="${esc(mascotSrc(mKey, false))}" alt="${esc(t.agent_role || 'Agent')}">
-              </span>
+              ${mascotHtml}
             </li>
           `;
-        })
-        .join('');
+      };
+      const listItemsHtml = goalGroups.grouped
+        ? goalGroups.phases
+            .map((ph) => {
+              const headHtml = `<li class="task-phase-head${ph.isDone ? ' is-done' : ''}" role="presentation" data-phase="${esc(ph.key)}"><span class="task-phase-title">${esc(ph.label)}</span><span class="task-phase-count tnum">${ph.done}/${ph.total}</span></li>`;
+              return headHtml + ph.items.map(renderTaskItemHtml).join('');
+            })
+            .join('')
+        : goalGroups.items.map(renderTaskItemHtml).join('');
 
       tasksBlockHtml = `
         <div class="goal-tasks-sep"></div>
@@ -6229,9 +6543,23 @@
 
     const jRow = e.target.closest('[data-click-judge]');
     if (jRow && state.snap) {
-      const idx = Number(jRow.getAttribute('data-click-judge'));
-      state.openJudgeIdx = state.openJudgeIdx === idx ? null : idx;
-      renderJury(state.snap);
+      const raw = jRow.getAttribute('data-click-judge');
+      const idx = Number(raw);
+      if (raw !== null && raw !== '' && Number.isInteger(idx) && idx >= 0) {
+        state.openJudgeIdx = state.openJudgeIdx === idx ? null : idx;
+        renderJury(state.snap);
+      } else if (raw) {
+        const jAg = (state.snap.agents || []).find((a) => a && !a.is_planned && String(a.id) === raw);
+        if (jAg) {
+          openAgentOrFallback(jAg, null);
+        } else {
+          const vIdx = (state.snap.verdicts || []).findIndex(
+            (v) => v && (String(v.id || '') === raw || String(v.conversation_id || '') === raw)
+          );
+          if (vIdx >= 0) state.openJudgeIdx = vIdx;
+          setTab('jury');
+        }
+      }
       return;
     }
 
@@ -6567,6 +6895,9 @@
   window.FoxSwarmUi = {
     BOARD_KIND_LABEL,
     classifyMemberStatus,
+    classifyTaskPhase,
+    resolveTaskAgentTarget,
+    groupGoalTasksByPhase,
     resolveOverviewHeroScore,
     canShowOverviewHero,
     buildFocusIslandPayload,

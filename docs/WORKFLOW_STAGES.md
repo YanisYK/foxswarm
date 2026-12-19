@@ -180,8 +180,8 @@ When `execution_mode == "parallel_builders"`, `apply_to_workspace=True`, and `wo
 Every completed worker output is written losslessly to `runs/<run_id>/tracks/track_<idx>_<slug>.md` (`write_all_track_files`).
 
 To prevent context truncation during synthesis on large swarms, FoxSwarm checks `resolve_group_synthesis_threshold(direct_disjoint_write)`:
-- Standard threshold: **`> 10` candidates**
-- Direct Disjoint Disk Write threshold: **`> 18` candidates** (because code is already written to disk and worker reports are compact)
+- Standard threshold: **`> 6` candidates** (v1.3.0 default; override via `FOXSWARM_GROUP_SYNTH_THRESHOLD`)
+- Direct Disjoint Disk Write threshold: **`> 10` candidates** (because code is already written to disk and worker reports are compact; override via `FOXSWARM_GROUP_SYNTH_THRESHOLD`)
 
 Whenever candidates exceed the threshold, `foxswarm_pipeline.run_wave_with_pipelined_groups()` can pipeline Stage 2 by writing completed worker tracks to disk and starting 8-10 Group Synthesis batches (`stage_2_semi`, running in the read-only `research` agent sandbox) as soon as `group_min` (8) fast workers finish while slower peers are still executing, preserving exact deterministic outcome ordering matching `wave_angles` and safe exception/cancellation isolation. Remaining unbatched tracks and subsequent multi-pass reductions use `partition_synthesis_groups(min_group=8, max_group=10)` so every group reads assigned track files via `read_file` and writes lossless outputs to `tracks/group_p<pass>_g<idx>.md` until the candidate count falls within threshold.
 

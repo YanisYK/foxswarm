@@ -25,7 +25,7 @@
     <img src="https://img.shields.io/github/stars/YanisYK/foxswarm?style=flat-square&color=F5A623&label=Stars" alt="GitHub Stars" />
   </a>
   <a href="CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Release-v1.2.0-181A1F?style=flat-square" alt="Release v1.2.0" />
+    <img src="https://img.shields.io/badge/Release-v1.3.0-181A1F?style=flat-square" alt="Release v1.3.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-5FB878?style=flat-square" alt="MIT License" />
@@ -247,6 +247,7 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md
 
 - **Reframe & Sharpen Workflow (`/reframe`, `/sharpen`)**: Inspired by Lauren Tan ([@poteto](https://github.com/poteto)) and her open-source work on [poteto/noodle](https://github.com/poteto/noodle) and the `pstack` skills collection. FoxSwarm embeds the Reframe & Sharpen discipline directly into Stage 1 and automatically discovers compatible local skills installed in your Antigravity environment.
 - **Open-Source Ecosystem**: Designed to interoperate cleanly with community skills and MCP servers (`playwright`, `context7`, `mobbin`, `60fps`, `remotion`, `blender`, `sonarqube`, and more) while keeping core execution zero-dependency.
+- **Harness2-Inspired Reliability (v1.3.0)**: Selective reliability concepts adapted from Google Research's [Harness2](https://github.com/google-research/harness2) ([arXiv:2610.14224](https://arxiv.org/abs/2610.14224)): gated durable lessons with verdict-leakage checks and shadow holdout attribution (`foxswarm_lesson_attribution.py`), zero-dependency runtime guards and content-addressed run identities (`foxswarm_harness_guards.py`), and 0-token evaluation fixtures (`foxswarm_eval_fixtures.py`). Heavyweight outer 4k recursion, self-mutating prompt trees, Docker benchmarks, and POSIX-only substrates were deliberately omitted.
 
 ---
 
