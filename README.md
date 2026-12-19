@@ -30,6 +30,9 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-5FB878?style=flat-square" alt="MIT License" />
   </a>
+  <a href="https://glama.ai/mcp/servers/YanisYK/foxswarm">
+    <img src="https://img.shields.io/badge/Glama-MCP%20Server-181A1F?style=flat-square" alt="FoxSwarm on Glama MCP Directory" />
+  </a>
 </p>
 
 [Launch Film](#launch-film) · [Pipeline](#the-3-stage-pipeline) · [Comparison](#single-pass-vs-foxswarm) · [Live Monitor](#live-monitor) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
@@ -174,6 +177,17 @@ FoxSwarm runs out of the box with **zero external dependencies** and automatical
 | **Engineering & Codebases** | `context7`, `codegraph`, `graphify`, `sonarqube`, `coderabbit` | Up-to-date framework docs, fast large-repo knowledge mapping, and automated security/quality audits |
 | **Video, Motion & Audio** | `remotion`, `hyperframes`, `motion-canvas`, `ffmpeg-skill`, `elevenlabs`, `gemini-api`, `cinetic` | Programmatic 60fps videos, animated vector diagrams, frame-by-frame visual QA, `-14 LUFS` loudness probes, studio voice/SFX, and AI media |
 | **3D & Interactive WebGL** | `threejs`, `blender` | Interactive 3D web scenes and headless multi-angle 3D studio renders |
+
+### Glama MCP Directory
+
+FoxSwarm's MCP App server is listed and inspected on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/YanisYK/foxswarm), where you can:
+
+- browse the server's tools and check its live quality score
+- test the server online before installing using [MCP Inspector](https://glama.ai/mcp/inspector)
+
+<a href="https://glama.ai/mcp/servers/YanisYK/foxswarm">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/YanisYK/foxswarm/badges/card.svg" alt="FoxSwarm MCP server on Glama" />
+</a>
 
 ---
 
