@@ -1,8 +1,11 @@
 """Unit tests for zero-dependency foxswarm_harness_guards."""
 
+import ast
 import os
 import sys
 import tempfile
+import textwrap
+import types
 import unittest
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -129,6 +132,88 @@ class TestHarnessGuards(unittest.TestCase):
             with hg.atomic_lockfile(lk, timeout_s=1.0, stale_s=1.0):
                 self.assertTrue(os.path.isfile(lk))
             self.assertFalse(os.path.exists(lk))
+
+    def test_workflow_blind_ids_default_on_and_rollback(self):
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(wf_path, encoding="utf-8") as fh:
+            src = fh.read()
+        wrapped = "async def _wf():\n" + textwrap.indent(src, "    ")
+        tree = ast.parse(wrapped, filename=wf_path)
+
+        blind_expr = None
+        strict_expr = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "_use_blind_ab":
+                        blind_expr = ast.Expression(node.value)
+            elif isinstance(node, ast.keyword) and node.arg == "strict":
+                if "FOXSWARM_STRICT_EXPERIENCE" in ast.unparse(node.value):
+                    strict_expr = ast.Expression(node.value)
+        self.assertIsNotNone(blind_expr, "_use_blind_ab assignment missing")
+        self.assertIsNotNone(strict_expr, "FOXSWARM_STRICT_EXPERIENCE keyword missing")
+        blind_code = compile(blind_expr, wf_path, "eval")
+        strict_code = compile(strict_expr, wf_path, "eval")
+
+        prev_b = os.environ.get("FOXSWARM_BLIND_IDS")
+        prev_g = os.environ.get("FOXSWARM_HARNESS_GUARDS")
+        prev_s = os.environ.get("FOXSWARM_STRICT_EXPERIENCE")
+        try:
+            os.environ.pop("FOXSWARM_BLIND_IDS", None)
+            os.environ.pop("FOXSWARM_HARNESS_GUARDS", None)
+            os.environ.pop("FOXSWARM_STRICT_EXPERIENCE", None)
+            ns = {"os": os, "_harness_guards_mod": hg}
+            self.assertTrue(eval(blind_code, ns))
+            self.assertFalse(eval(strict_code, ns))
+            for val, expected in (("1", True), ("", True), ("0", False), (" 0 ", False)):
+                os.environ["FOXSWARM_BLIND_IDS"] = val
+                self.assertEqual(eval(blind_code, ns), expected, f"FOXSWARM_BLIND_IDS={val!r}")
+            os.environ["FOXSWARM_BLIND_IDS"] = "1"
+            os.environ["FOXSWARM_HARNESS_GUARDS"] = "0"
+            self.assertFalse(eval(blind_code, ns))
+            os.environ["FOXSWARM_STRICT_EXPERIENCE"] = "1"
+            self.assertTrue(eval(strict_code, ns))
+        finally:
+            for k, prev in (
+                ("FOXSWARM_BLIND_IDS", prev_b),
+                ("FOXSWARM_HARNESS_GUARDS", prev_g),
+                ("FOXSWARM_STRICT_EXPERIENCE", prev_s),
+            ):
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+
+    def test_workflow_attribution_auto_mode_wiring(self):
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(wf_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        start = next(i for i, ln in enumerate(lines) if ln.strip() == "_mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)")
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == '_smart_mem_lead_raw = ""')
+        block = textwrap.dedent("\n".join(lines[start:end]))
+        self.assertIn("resolve_effective_attribution_mode(_mem_dir_path)", block)
+        code = compile(block, wf_path, "exec")
+
+        seen = []
+        fake_core = types.SimpleNamespace(MEMORY_FILE_PATH=os.path.join("fake_mem", "lessons_learned.md"))
+        def _run_case(mod):
+            ns = {"os": os, "arena_core": fake_core, "_lesson_attr_mod": mod}
+            exec(code, ns)
+            return ns["_attr_mode"]
+
+        for mode in ("shadow", "enforce", "off"):
+            m = types.SimpleNamespace(resolve_effective_attribution_mode=lambda d, _m=mode: (seen.append(d), _m)[1])
+            self.assertEqual(_run_case(m), mode)
+        self.assertEqual(seen, ["fake_mem", "fake_mem", "fake_mem"])
+
+        self.assertEqual(_run_case(types.SimpleNamespace(resolve_effective_attribution_mode=lambda d: "bogus")), "off")
+        def _boom(_d):
+            raise RuntimeError("corrupt sidecar")
+        self.assertEqual(_run_case(types.SimpleNamespace(resolve_effective_attribution_mode=_boom)), "off")
+        self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "auto")), "shadow")
+        self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "enforce")), "enforce")
+        self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "off")), "off")
+        self.assertEqual(_run_case(None), "off")
 
 
 if __name__ == "__main__":

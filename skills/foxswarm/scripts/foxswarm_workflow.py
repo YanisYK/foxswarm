@@ -1829,8 +1829,19 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     _mem_lead_cap = 1200 if len(angles) >= 8 else 1800
     _mem_spec_cap = 1200
-    _attr_mode = _lesson_attr_mod.attribution_mode() if (_lesson_attr_mod is not None and hasattr(_lesson_attr_mod, "attribution_mode")) else "off"
     _mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)
+    _attr_mode = "off"
+    if _lesson_attr_mod is not None:
+        try:
+            if hasattr(_lesson_attr_mod, "resolve_effective_attribution_mode"):
+                _attr_mode = _lesson_attr_mod.resolve_effective_attribution_mode(_mem_dir_path)
+            elif hasattr(_lesson_attr_mod, "attribution_mode"):
+                _raw_attr_mode = _lesson_attr_mod.attribution_mode()
+                _attr_mode = "shadow" if _raw_attr_mode == "auto" else _raw_attr_mode
+        except Exception:
+            _attr_mode = "off"
+    if _attr_mode not in ("off", "shadow", "enforce"):
+        _attr_mode = "off"
     _smart_mem_lead_raw = ""
     _tracked_injected_ids = []
     _tracked_holdout_ids = []
@@ -2892,7 +2903,7 @@ Constraints & Isolation
                     "required": ["winner_label", "winner_artifact_path", "visual_rationale_fr", "borrow_from_other_variant"],
                 }
                 _use_blind_ab = (
-                    os.environ.get("FOXSWARM_BLIND_IDS", "0").strip() == "1"
+                    os.environ.get("FOXSWARM_BLIND_IDS", "1").strip() != "0"
                     and _harness_guards_mod is not None
                     and _harness_guards_mod.guards_enabled()
                     and hasattr(_harness_guards_mod, "assign_blind_ids")
@@ -2930,7 +2941,7 @@ Verified A/B Variants on Disk
 {ab_variants_md}
 
 Decision
-Choose the strongest pixel direction and list up to 3 micro-details worth borrowing from the runner-up. Zero em-dashes or en-dashes.
+Choose the strongest pixel direction (return only its variant ID, such as A or B, in winner_label when variants use anonymized IDs) and list up to 3 micro-details worth borrowing from the runner-up. Zero em-dashes or en-dashes.
 """,
                     ab_schema,
                     role="Visual A/B Selector (Real Pixels)",
@@ -2943,6 +2954,8 @@ Choose the strongest pixel direction and list up to 3 micro-details worth borrow
                     ab_visual_decision = arena_core.sanitize_payload_dashes(ab_res["value"])
                     if _use_blind_ab and _ab_id_to_lbl:
                         _chosen_bid = str(ab_visual_decision.get("winner_label") or "").strip().upper()
+                        if _chosen_bid.startswith("VARIANT "):
+                            _chosen_bid = _chosen_bid[8:].strip()
                         _mapped_lbl = _ab_id_to_lbl.get(_chosen_bid)
                         if not _mapped_lbl:
                             _mapped_lbl = _harness_guards_mod.neutral_fallback_label(_ab_raw_labels)
@@ -3962,11 +3975,11 @@ Constraints & Execution Rule
         _admitted_lessons = [x for x in _admitted_lessons if str(x).strip()]
         if _admitted_lessons:
             memory_saved = arena_core.append_memory_lessons(raw_task, _admitted_lessons, studios=active_studios)
-            if _lesson_attr_mod is not None and hasattr(_lesson_attr_mod, "admit_lesson"):
+            if _lesson_attr_mod is not None and _attr_mode != "off" and hasattr(_lesson_attr_mod, "admit_lesson"):
                 for _ls_txt in _admitted_lessons:
                     try:
                         _lesson_attr_mod.admit_lesson(
-                            os.path.dirname(arena_core.MEMORY_FILE_PATH),
+                            _mem_dir_path,
                             {
                                 "domain": active_studios[0] if active_studios else "global",
                                 "studio_tags": active_studios or ["global"],
@@ -4070,6 +4083,7 @@ Constraints & Execution Rule
             ((best_preflight or last_preflight or {}).get("visual_artifacts") or {}).get("verified") or []
         ),
         "memory_updated": memory_saved,
+        "attribution_mode": _attr_mode,
         "best_min_score": best_min_score,
         "best_avg_score": best_avg_score,
         "rounds_run": len(experiment_log),
