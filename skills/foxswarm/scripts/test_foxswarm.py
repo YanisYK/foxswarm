@@ -4929,8 +4929,21 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 self.assertEqual(len(bad_yaml_errs), 1)
                 self.assertIn("sub/bad.yml", bad_yaml_errs[0])
                 self.assertNotIn(tmp, bad_yaml_errs[0])
+                # Custom YAML tags (e.g. CloudFormation !Ref) and alias graphs stay safe without false positives
+                with open(os.path.join(tmp, "tagged.yaml"), "w", encoding="utf-8") as f:
+                    f.write("Resources:\n  BucketName: !Ref MyBucket\n  Anchor: &a [1, 2]\n  Ref: *a\n")
+                self.assertEqual(
+                    pe.probe_config_syntax_files(["tagged.yaml"], tmp, probe_cache={}, failed_fps=set()),
+                    [],
+                )
 
             from unittest import mock
+
+            with mock.patch("builtins.open", side_effect=PermissionError(13, "Permission denied", "/Users/secretuser/private/pyproject.toml")):
+                os_errs = pe.probe_config_syntax_files(["pyproject.toml"], tmp, probe_cache={}, failed_fps=set())
+                self.assertEqual(len(os_errs), 1)
+                self.assertIn("pyproject.toml: Permission denied", os_errs[0])
+                self.assertNotIn("secretuser", os_errs[0])
 
             with mock.patch.dict(sys.modules, {"yaml": None}):
                 fallback_errs = pe.probe_config_syntax_files(["ok.yaml", "sub/bad.yml"], tmp)

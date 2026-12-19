@@ -666,7 +666,7 @@ def probe_config_syntax_files(
 ):
     """
     Fast, fingerprint-cached syntax probe for .toml (stdlib tomllib on Python 3.11+)
-    and .yml/.yaml (opportunistic PyYAML yaml.safe_load_all when installed).
+    and .yml/.yaml (opportunistic PyYAML yaml.compose_all with SafeLoader when installed).
     Degrades cleanly with a no-op skip when tomllib or PyYAML is unavailable.
     """
     entries = _normalize_file_entries(config_files, work_dir, _CONFIG_SYNTAX_EXTS)
@@ -706,7 +706,8 @@ def probe_config_syntax_files(
                 content = f.read()
         except (OSError, UnicodeDecodeError) as exc:
             disp = _format_config_rel_path(raw_p, abs_p, work_dir)
-            errors.append(_strip_long_dashes(f"{disp}: {str(exc)[:160]}"))
+            err_msg = (exc.strerror or type(exc).__name__) if isinstance(exc, OSError) else str(exc)
+            errors.append(_strip_long_dashes(f"{disp}: {str(err_msg)[:160]}"))
             _mark_probe_fail(config_cache, fp, failed_fps)
             continue
 
@@ -720,7 +721,10 @@ def probe_config_syntax_files(
                 continue
         else:
             try:
-                list(yaml.safe_load_all(content))
+                if hasattr(yaml, "compose_all") and hasattr(yaml, "SafeLoader"):
+                    list(yaml.compose_all(content, Loader=yaml.SafeLoader))
+                else:
+                    list(yaml.safe_load_all(content))
             except Exception as exc:
                 mark = getattr(exc, "problem_mark", None)
                 problem = getattr(exc, "problem", None) or str(exc)
