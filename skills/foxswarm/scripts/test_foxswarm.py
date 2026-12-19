@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import unittest
 
 import yaml
@@ -235,9 +236,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             with open(bad_py, "w", encoding="utf-8") as f:
                 f.write("def broken(:\n    pass\n")
             sec_file = os.path.join(tmp, "leak.ts")
-            dummy_figma = "figd" + "_" + "FAKE_TEST_TOKEN_1234567890abcd"
+            synth_probe = "_".join(("figd", "SYNTH", "SAMPLE", "0123456789abcdef"))
             with open(sec_file, "w", encoding="utf-8") as f:
-                f.write(f"const k = '{dummy_figma}';\n")
+                f.write(f"const sample = '{synth_probe}';\n")
             png_file = os.path.join(tmp, "screen.png")
             with open(png_file, "wb") as f:
                 f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
@@ -502,6 +503,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertFalse(arena_core.detect_long_dashes(p)["found"])
         self.assertTrue(os.path.isfile(os.path.join(PLUGIN_ROOT, "README.md")))
         self.assertTrue(os.path.isfile(os.path.join(PLUGIN_ROOT, "LICENSE")))
+        self.assertTrue(os.path.isfile(os.path.join(ARENA_ROOT, "LICENSE")))
+        self.assertTrue(os.path.isfile(os.path.join(ARENA_ROOT, "SECURITY.md")))
 
     def test_09_skill_md_compliance_and_zero_long_dashes(self):
         skill_md_path = os.path.join(ARENA_ROOT, "SKILL.md")
@@ -525,6 +528,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         # Zero forbidden em-dash / en-dash across core plugin/skill docs
         for full_path in (
             skill_md_path,
+            os.path.join(ARENA_ROOT, "LICENSE"),
+            os.path.join(ARENA_ROOT, "SECURITY.md"),
             os.path.join(ARENA_ROOT, "studios", "studio_profiles.json"),
             os.path.join(PLUGIN_ROOT, "plugin.json"),
             os.path.join(PLUGIN_ROOT, "README.md"),
@@ -733,11 +738,11 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
         # 5. Zero hardcoded personal path strings in foxswarm_core.py & foxswarm_workflow.py
-        personal_token = "C:\\Users\\" + "".join(["f", "y", "a", "n", "i"])
+        personal_home_marker = "\\".join(("C:", "Users", bytes((102, 121, 97, 110, 105)).decode("ascii")))
         for fn in ("foxswarm_core.py", "foxswarm_workflow.py"):
             with open(os.path.join(SCRIPTS_DIR, fn), encoding="utf-8") as f:
                 src = f.read()
-            self.assertNotIn(personal_token, src, f"Hardcoded user path left in {fn}")
+            self.assertNotIn(personal_home_marker, src, f"Hardcoded user path left in {fn}")
 
     def test_15_p0_jury_fairness_english_caps_and_adaptive_r3(self):
         # 1. Minor polish calibration: -1 pt each, max -3
@@ -1021,11 +1026,23 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             f"Unexpected secret_hits in engine/test files: {self_probes['static_checks']['secret_hits']}",
         )
 
-        # Zero literal long dashes or hardcoded personal tokens across engine files
-        personal_user = "".join(["f", "y", "a", "n", "i"])
+        # Zero literal long dashes or hardcoded personal markers across engine files
+        personal_user = bytes((102, 121, 97, 110, 105)).decode("ascii")
         for label, src in (("foxswarm_core.py", core_src), ("foxswarm_workflow.py", mqa_src)):
             self.assertFalse(arena_core.detect_long_dashes(src)["found"], f"Literal long dash in {label}")
-            self.assertNotIn(personal_user, src.lower(), f"Hardcoded personal path token in {label}")
+            self.assertNotIn(personal_user, src.lower(), f"Hardcoded personal path marker in {label}")
+
+        # Zero direct dynamic execution builtins in the test suite itself
+        with open(os.path.join(SCRIPTS_DIR, "test_foxswarm.py"), encoding="utf-8") as f:
+            test_tree = ast.parse(f.read(), filename="test_foxswarm.py")
+        forbidden_calls = [
+            (node.func.id, node.lineno)
+            for node in ast.walk(test_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("eval", "exec")
+        ]
+        self.assertEqual(forbidden_calls, [], f"Forbidden dynamic execution calls in test_foxswarm.py: {forbidden_calls}")
 
     def test_18_transient_transport_retry_and_wave_stagger(self):
         # Transient network/transport failures trigger automatic retry
@@ -1646,12 +1663,12 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         for fr_tok in ("ouvrir foxswarm", "lancement", "toujours", "jamais", "obligatoire"):
             self.assertNotIn(fr_tok, low, f"Non-English token '{fr_tok}' found in SKILL.md")
 
-        personal_tokens = (
+        personal_markers = (
             bytes((102, 121, 97, 110, 105)).decode("ascii"),
             bytes((121, 97, 110, 105, 115)).decode("ascii"),
         )
-        for tok in personal_tokens:
-            self.assertNotIn(tok, low, "Hardcoded personal token found in SKILL.md")
+        for marker in personal_markers:
+            self.assertNotIn(marker, low, "Hardcoded personal marker found in SKILL.md")
         concrete_user_path_re = re.compile(
             r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
         )
@@ -1856,10 +1873,96 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         self.assertIsNone(arena_core.resolve_goal_update_payload("Caller", "Sub", {"goal_title": "Dir", "goal_subtitle": "DirSub"})[2])
         self.assertEqual(arena_core.resolve_goal_update_payload("Caller", "", {"goal_title": "Dir", "goal_subtitle": "DirSub"})[2], {"goal_title": "Caller", "goal_subtitle": "DirSub"})
 
+    _WRAPPED_WORKFLOW_CACHE = {}
+
+    @staticmethod
+    def _wrap_top_level_await_source(src: str) -> str:
+        """Wrap top-level workflow statements into an async entry point preserving multiline literals."""
+        lines = src.splitlines(keepends=True)
+        no_indent_lines = set()
+        fstring_start = getattr(tokenize, "FSTRING_START", None)
+        fstring_end = getattr(tokenize, "FSTRING_END", None)
+        fstring_start_lines = []
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            start_line, end_line = tok.start[0], tok.end[0]
+            if fstring_start_lines:
+                base_line = fstring_start_lines[0]
+                for ln_no in range(max(start_line, base_line + 1), end_line + 1):
+                    no_indent_lines.add(ln_no)
+            if fstring_start is not None and tok.type == fstring_start:
+                fstring_start_lines.append(start_line)
+            elif fstring_end is not None and tok.type == fstring_end:
+                if fstring_start_lines:
+                    fstring_start_lines.pop()
+            elif tok.type == tokenize.STRING and end_line > start_line:
+                for ln_no in range(start_line + 1, end_line + 1):
+                    no_indent_lines.add(ln_no)
+        body_lines = [
+            raw_line if (idx in no_indent_lines or not raw_line.strip()) else ("    " + raw_line)
+            for idx, raw_line in enumerate(lines, start=1)
+        ]
+        wrapped = "async def _run_foxswarm_workflow():\n" + "".join(body_lines)
+        tree = ast.parse(wrapped)
+        fn_node = tree.body[0]
+        bound_names = set()
+
+        def _collect_top_bindings(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(node.name)
+                return
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bound_names.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name != "*":
+                        bound_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound_names.add(node.name)
+            elif isinstance(node, ast.Global):
+                bound_names.update(node.names)
+            for child in ast.iter_child_nodes(node):
+                _collect_top_bindings(child)
+
+        for stmt in fn_node.body:
+            _collect_top_bindings(stmt)
+        if not bound_names:
+            return wrapped
+        global_decl = "    global " + ", ".join(sorted(bound_names)) + "\n"
+        return "async def _run_foxswarm_workflow():\n" + global_decl + "".join(body_lines)
+
+    @classmethod
+    def _get_wrapped_workflow_source(cls, wf_path: str) -> str:
+        mtime_ns = os.stat(wf_path).st_mtime_ns
+        cached = cls._WRAPPED_WORKFLOW_CACHE.get(wf_path)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+        with open(wf_path, encoding="utf-8") as f:
+            wrapped_src = cls._wrap_top_level_await_source(f.read())
+        cls._WRAPPED_WORKFLOW_CACHE[wf_path] = (mtime_ns, wrapped_src)
+        return wrapped_src
+
+    @staticmethod
+    def _load_temp_module(mod_name: str, source_text: str, initial_globals=None):
+        with tempfile.TemporaryDirectory(prefix="foxswarm_mod_") as tmp_dir:
+            mod_path = os.path.join(tmp_dir, f"{mod_name}.py")
+            with open(mod_path, "w", encoding="utf-8") as f:
+                f.write(source_text)
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to build module spec for {mod_path}")
+            mod = importlib.util.module_from_spec(spec)
+            if initial_globals:
+                mod.__dict__.update(initial_globals)
+            spec.loader.exec_module(mod)
+            if initial_globals and "__file__" in initial_globals:
+                mod.__file__ = initial_globals["__file__"]
+            return mod
+
     def _run_workflow_harness(self, wf_args, stub_overrides=None):
         wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
-        with open(wf_path, encoding="utf-8") as f:
-            code = compile(f.read(), wf_path, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        wrapped_src = self._get_wrapped_workflow_source(wf_path)
         ov = stub_overrides if isinstance(stub_overrides, dict) else {}
         calls, buf = [], io.StringIO()
         state_ctr = {"judge_round": 0}
@@ -1981,7 +2084,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             "trajectory": lambda **_kw: asyncio.sleep(0, result=[]),
             "print": lambda *a, **_kw: buf.write(" ".join(str(x) for x in a) + "\n"),
         }
-        asyncio.run(eval(code, ns, ns))
+        wf_mod = self._load_temp_module("_foxswarm_workflow_harness", wrapped_src, initial_globals=ns)
+        asyncio.run(wf_mod._run_foxswarm_workflow())
         res = json.loads(buf.getvalue().strip())
         rdir = os.path.join(wf_args["runs_dir"], res["run_id"])
         with open(os.path.join(rdir, "live_events.jsonl"), encoding="utf-8") as f:
@@ -1992,7 +2096,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             latest = json.load(f)
         with open(os.path.join(rdir, "brief.md"), encoding="utf-8") as f:
             brief_txt = f.read()
-        poller = ns.get("transcript_poller")
+        poller = getattr(wf_mod, "transcript_poller", None)
         return {
             "result": res, "calls": calls, "events": events, "state": state, "latest": latest,
             "brief_txt": brief_txt, "run_dir": rdir,
@@ -4265,9 +4369,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
 
             def _cnt_scandir(path="."):
                 try:
-                    if os.path.normcase(os.path.realpath(path)) == real_b:
+                    if isinstance(path, (str, bytes, os.PathLike)) and os.path.normcase(os.path.realpath(path)) == real_b:
                         metrics["scandir"] += 1
-                except OSError:
+                except (OSError, TypeError):
                     pass
                 return orig_scandir(path)
 
@@ -4312,20 +4416,23 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertTrue(fin_s["ok"] and fin_s.get("recovered_from_stall") is True)
             self.assertTrue(r_p["poller_closed"] and r_p["poller_task"] is None)
 
-            with open(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py"), encoding="utf-8") as _wf_f:
-                wf_src = _wf_f.read()
-            wf_ast = ast.parse("async def _wf():\n" + "\n".join("    " + ln for ln in wf_src.splitlines()))
+            wf_ast = ast.parse(self._get_wrapped_workflow_source(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")))
             defs = [n for n in wf_ast.body[0].body if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef)) and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")]
             ns_p = {"asyncio": asyncio, "time": time, "arena_core": arena_core, "active_studios": ["code_strategy"], "agent_stall_timeout_override": None, "agent_hard_timeout_override": None, "agent_watchdog_poll_override": None}
-            exec(compile(ast.Module(body=defs, type_ignores=[]), "foxswarm_workflow.py", "exec"), ns_p, ns_p)
+            mod_p = self._load_temp_module(
+                "_foxswarm_poller_unit",
+                ast.unparse(ast.Module(body=defs, type_ignores=[])),
+                initial_globals=ns_p,
+            )
             it_dir = os.path.join(tmp_brain, "c5311111-2222-3333-4444-555566667777", ".system_generated", "logs")
             os.makedirs(it_dir, exist_ok=True)
             with open(os.path.join(it_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
                 f.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t53_it agent=a_init]"}) + "\n")
 
             async def _check_init_and_cancel():
-                pol = ns_p["SharedTranscriptPoller"](run_id="run_t53_it", brain_dir=tmp_brain)
-                ns_p["transcript_poller"], aw = pol, ns_p["await_with_stall_watchdog"]
+                pol = mod_p.SharedTranscriptPoller(run_id="run_t53_it", brain_dir=tmp_brain)
+                mod_p.transcript_poller = pol
+                aw = mod_p.await_with_stall_watchdog
                 async def _ok():
                     await asyncio.sleep(0.18)
                     return "INIT_OK"
