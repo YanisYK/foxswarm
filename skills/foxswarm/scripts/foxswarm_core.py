@@ -612,6 +612,18 @@ def keyword_matches_text(keyword, normalized_text):
     return _compile_keyword_pattern(kw).search(normalized_text) is not None
 
 
+_FAKE_NONE_EXACT = frozenset({
+    "0", "none", "aucun", "aucune", "rien", "ras", "n/a", "na", "null", "false",
+})
+_FAKE_NONE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:aucun|aucune|pas de blocage|no blocking|no anti-pattern|no issues)(?:$|[^a-z0-9])"
+    r"|(?:none|n/a|na|ras|rien)(?:\s*[:.,;(-]|$|\s+(?:found|detected|observed|identified|applicable|to\s+report|a\s+signaler|trouve\w*|detecte\w*)\b)"
+    r"|(?:zero|0)\s+(?:blocking|blockers?|issues?|defects?|errors?|anti-patterns?|problems?|problemes?|blocages?|defauts?)\b"
+    r")"
+)
+
+
 def clean_issue_list(items):
     """Strip empty or fake 'Aucun'/'None' strings and deduplicate while preserving order."""
     cleaned = []
@@ -621,9 +633,9 @@ def clean_issue_list(items):
         if not s:
             continue
         low = normalize_text(s)
-        if low in ("0", "none", "aucun", "aucune", "rien", "ras", "n/a", "na", "null", "false"):
+        if low in _FAKE_NONE_EXACT:
             continue
-        if any(low.startswith(pref) for pref in FAKE_NONE_PREFIXES):
+        if _FAKE_NONE_PREFIX_RE.match(low):
             continue
         key = low
         if key not in seen:
@@ -5505,10 +5517,25 @@ def build_preflight_change_digest(
                             text=True,
                         )
                         full_git_diff = p_df.stdout if p_df.returncode == 0 else ""
+                        hunks_by_rel = {}
                         if full_git_diff.strip():
-                            diff_chunks.append(full_git_diff.strip())
+                            git_file_chunks = [
+                                c.strip()
+                                for c in re.split(r"(?m)^(?=diff --git )", full_git_diff.strip())
+                                if c.strip()
+                            ]
+                            for gch in git_file_chunks:
+                                diff_chunks.append(gch)
+                                glines = gch.splitlines()
+                                m_hdr = re.match(r"^diff --git a/(.+?) b/(.+)$", glines[0]) if glines else None
+                                if m_hdr:
+                                    hunks = _extract_hunk_ranges(glines)
+                                    if hunks:
+                                        hunks_by_rel[m_hdr.group(2).strip()] = hunks
                         for rel_p, add_s, del_s in changed_paths[:20]:
-                            summary_lines.append(f"- {rel_p} (+{add_s}/-{del_s} lines)")
+                            h_list = hunks_by_rel.get(rel_p)
+                            h_txt = f" ({', '.join(h_list)})" if h_list else ""
+                            summary_lines.append(f"- {rel_p} (+{add_s}/-{del_s} lines){h_txt}")
         except Exception:
             pass
 
@@ -5930,6 +5957,7 @@ def _evict_failed_fps_from_cache(probe_cache, failed_fps):
                     k[2] in failed_fps
                     or k[3] in failed_fps
                     or (isinstance(k[4], tuple) and any(ffp in k[4] for ffp in failed_fps))
+                    or (len(k) >= 6 and isinstance(k[5], tuple) and any(ffp in k[5] for ffp in failed_fps))
                 )
             ]
             for sk in stale_keys:
@@ -5983,6 +6011,7 @@ def run_local_preflight_probes(
     secret_hits = []
     personal_path_hits = []
     checked_files = []
+    skipped_oversized_text = []
     seen_checked_abs = set()
 
     for raw_p in _dedupe_str_list(files_touched or []):
@@ -5997,7 +6026,10 @@ def run_local_preflight_probes(
         _, ext = os.path.splitext(abs_p)
         ext_low = ext.lower()
         checked_files.append(raw_p)
-        if ext_low not in TEXT_SCAN_EXTS or (fp is not None and fp[2] > 512 * 1024):
+        if ext_low not in TEXT_SCAN_EXTS:
+            continue
+        if fp is not None and fp[2] > 512 * 1024:
+            skipped_oversized_text.append(raw_p)
             continue
         if ext_low == ".py":
             py_files_for_ruff.append((abs_p, fp))
@@ -6049,8 +6081,10 @@ def run_local_preflight_probes(
         elif ext_low == ".py":
             try:
                 ast.parse(content, filename=abs_p)
-            except SyntaxError as exc:
-                py_syntax_errors.append(f"{raw_p}:{exc.lineno}: {exc.msg}")
+            except (SyntaxError, ValueError) as exc:
+                lineno = getattr(exc, "lineno", None) or 1
+                msg = getattr(exc, "msg", None) or str(exc)
+                py_syntax_errors.append(f"{raw_p}:{lineno}: {str(msg)[:140]}")
         if (
             disk_dash_total > d0
             or len(secret_hits) > s0
@@ -6187,6 +6221,22 @@ def run_local_preflight_probes(
             probe_cache=probe_cache, _cache_stats=by_probe["media"], _failed_fps=media_failed_fps,
         )
 
+    def _run_contracts():
+        if not checked_files:
+            return {"checked_files": 0, "drift_count": 0, "issues": [], "summary_md": ""}
+        return check_cross_module_contracts(work_dir, checked_files)
+
+    def _run_config_syntax():
+        if not config_files_for_probe:
+            return []
+        return probe_config_syntax_files(
+            [raw_p for raw_p, _, _ in config_files_for_probe[:20]],
+            work_dir,
+            probe_cache=probe_cache,
+            failed_fps=config_failed_fps,
+            cache_stats=by_probe["config_syntax"],
+        )
+
     all_probe_candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
     has_digest_work = bool((git_root and temp_git_index and base_tree_sha) or backup_entries)
     has_anim_targets = any(os.path.splitext(p)[1].lower() in ANIMATION_MEDIA_EXTS for p in all_probe_candidates)
@@ -6200,54 +6250,40 @@ def run_local_preflight_probes(
         + int(bool(ts_files_for_tsc))
         + int(has_web_targets)
         + int(has_media_targets)
+        + int(bool(checked_files))
+        + int(bool(config_files_for_probe))
     )
 
     if active_subproc_tasks >= 2:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(7, active_subproc_tasks)) as pool:
-            f_digest, f_anim, f_ruff, f_js, f_tsc, f_web, f_media = (
-                pool.submit(_run_digest),
-                pool.submit(_run_anim),
-                pool.submit(_run_ruff_check),
-                pool.submit(_run_node_js_syntax),
-                pool.submit(_run_tsc_check),
-                pool.submit(_run_web),
-                pool.submit(_run_media),
-            )
-            change_digest, anim_probe, ruff_issues, js_syntax_errors, tsc_probe, web_probe, media_probe = (
-                f_digest.result(),
-                f_anim.result(),
-                f_ruff.result(),
-                f_js.result(),
-                f_tsc.result(),
-                f_web.result(),
-                f_media.result(),
-            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, active_subproc_tasks)) as pool:
+            f_digest = pool.submit(_run_digest) if has_digest_work else None
+            f_anim = pool.submit(_run_anim) if has_anim_targets else None
+            f_ruff = pool.submit(_run_ruff_check) if uncached_py else None
+            f_js = pool.submit(_run_node_js_syntax) if js_files_for_node else None
+            f_tsc = pool.submit(_run_tsc_check) if ts_files_for_tsc else None
+            f_web = pool.submit(_run_web) if has_web_targets else None
+            f_media = pool.submit(_run_media) if has_media_targets else None
+            f_contracts = pool.submit(_run_contracts) if checked_files else None
+            f_config = pool.submit(_run_config_syntax) if config_files_for_probe else None
+            change_digest = f_digest.result() if f_digest is not None else _run_digest()
+            anim_probe = f_anim.result() if f_anim is not None else _run_anim()
+            ruff_issues = f_ruff.result() if f_ruff is not None else []
+            js_syntax_errors = f_js.result() if f_js is not None else []
+            tsc_probe = f_tsc.result() if f_tsc is not None else _run_tsc_check()
+            web_probe = f_web.result() if f_web is not None else _run_web()
+            media_probe = f_media.result() if f_media is not None else _run_media()
+            contract_drift = f_contracts.result() if f_contracts is not None else _run_contracts()
+            config_syntax_errors = f_config.result() if f_config is not None else []
     else:
-        change_digest, anim_probe, ruff_issues, js_syntax_errors, tsc_probe, web_probe, media_probe = (
-            _run_digest(),
-            _run_anim(),
-            _run_ruff_check(),
-            _run_node_js_syntax(),
-            _run_tsc_check(),
-            _run_web(),
-            _run_media(),
-        )
-
-    contract_drift = check_cross_module_contracts(work_dir, checked_files) if checked_files else {
-        "checked_files": 0,
-        "drift_count": 0,
-        "issues": [],
-        "summary_md": "",
-    }
-
-    if config_files_for_probe:
-        config_syntax_errors = probe_config_syntax_files(
-            [raw_p for raw_p, _, _ in config_files_for_probe[:20]],
-            work_dir,
-            probe_cache=probe_cache,
-            failed_fps=config_failed_fps,
-            cache_stats=by_probe["config_syntax"],
-        )
+        change_digest = _run_digest()
+        anim_probe = _run_anim()
+        ruff_issues = _run_ruff_check()
+        js_syntax_errors = _run_node_js_syntax()
+        tsc_probe = _run_tsc_check()
+        web_probe = _run_web()
+        media_probe = _run_media()
+        contract_drift = _run_contracts()
+        config_syntax_errors = _run_config_syntax()
 
     if cache_enabled:
         all_failed_fps = (
@@ -6279,6 +6315,16 @@ def run_local_preflight_probes(
             diff_stat = get_git_diff_stat(git_root, temp_git_index, base_tree_sha, timeout=15)
         except Exception:
             diff_stat = ""
+
+    truncated_coverage = {}
+    if len(py_files_for_ruff) > 12:
+        truncated_coverage["py_files"] = len(py_files_for_ruff) - 12
+    if len(js_files_for_node) > 12:
+        truncated_coverage["js_files"] = len(js_files_for_node) - 12
+    if len(ts_files_for_tsc) > 16:
+        truncated_coverage["ts_files"] = len(ts_files_for_tsc) - 16
+    if len(config_files_for_probe) > 20:
+        truncated_coverage["config_files"] = len(config_files_for_probe) - 20
 
     return {
         "files_checked_count": len(checked_files),
@@ -6322,13 +6368,10 @@ def run_local_preflight_probes(
             "diff_truncated_files": list(change_digest.get("diff_truncated_files") or []),
         },
         "probe_coverage": {
-            "truncated": (
-                {"config_files": len(config_files_for_probe) - 20}
-                if len(config_files_for_probe) > 20
-                else {}
-            ),
+            "truncated": truncated_coverage,
             "skipped_oversized": _dedupe_str_list(
-                sum((list(v.get("skipped_oversized") or []) for v in by_probe.values()), [])
+                skipped_oversized_text
+                + sum((list(v.get("skipped_oversized") or []) for v in by_probe.values()), [])
             )[:12],
         },
         "probe_cache_stats": {
@@ -6786,6 +6829,7 @@ def load_memory_lessons(
     files_touched=None,
     top_k=5,
     include_permanent=True,
+    min_relevance=0.0,
 ):
     """
     Load persistent lessons prioritizing permanent/[global] blocks first (when include_permanent=True),
@@ -6811,6 +6855,7 @@ def load_memory_lessons(
 
     permanent = [b for b in blocks if b["is_permanent"]] if include_permanent else []
     non_permanent = [b for b in blocks if not b["is_permanent"]]
+    rel_floor = max(0.0, float(min_relevance or 0.0))
 
     if raw_task is not None or files_touched is not None:
         ranked = rank_memory_lessons(
@@ -6820,8 +6865,23 @@ def load_memory_lessons(
             files_touched=files_touched,
             top_k=top_k,
         )
-        if ranked:
+        if rel_floor > 0.0 and ranked:
+            filtered_ranked = []
+            for b in ranked:
+                if not isinstance(b, dict) or not b.get("raw"):
+                    continue
+                bd = b.get("score_breakdown")
+                if isinstance(bd, dict):
+                    tf_ov = float(bd.get("tf_overlap", 0.0) or 0.0)
+                    st_aff = float(bd.get("studio_affinity", 0.0) or 0.0)
+                    if tf_ov < rel_floor and st_aff <= 0.0:
+                        continue
+                filtered_ranked.append(b)
+            ordered = permanent + filtered_ranked
+        elif ranked:
             ordered = permanent + [b for b in ranked if isinstance(b, dict) and b.get("raw")]
+        elif rel_floor > 0.0:
+            ordered = permanent
         else:
             ordered = permanent + list(reversed(non_permanent))[: max(1, int(top_k or 5))]
     else:
@@ -7640,6 +7700,10 @@ def resolve_agent_timeouts(
         stall_s = 660.0 if heavy_media else 480.0
         init_s = 780.0 if heavy_media else 600.0
         hard_s = 2700.0 if heavy_media else 1800.0
+    elif "pre_jury" in p:
+        stall_s = 300.0 if heavy_media else 240.0
+        init_s = 360.0 if heavy_media else 300.0
+        hard_s = 900.0 if heavy_media else 720.0
     elif "improve" in p:
         stall_s = 360.0 if heavy_media else 270.0
         init_s = 480.0 if heavy_media else 360.0
@@ -8050,3 +8114,15 @@ class TelemetryTracker:
             "by_phase": by_phase,
             "agent_calls": list(self.calls),
         }
+
+
+def estimate_payload_bytes(obj):
+    """Estimate UTF-8 byte size of a prompt or structured agent response for telemetry."""
+    if obj is None:
+        return 0
+    if isinstance(obj, str):
+        return len(obj.encode("utf-8", errors="ignore"))
+    try:
+        return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8", errors="ignore"))
+    except Exception:
+        return len(str(obj).encode("utf-8", errors="ignore"))

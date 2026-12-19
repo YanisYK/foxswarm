@@ -111,8 +111,19 @@ def run_eval_gates() -> list:
         )
         if core is not None and hasattr(core, "enforce_dual_caps"):
             try:
-                capped = core.enforce_dual_caps(92, False, True, {}, contract_drift={"drift_count": 2})
-                ok = ok and ("contract_drift_cap_75" in str(capped) or (isinstance(capped, tuple) and capped[0] <= 75))
+                capped = core.enforce_dual_caps(
+                    [{"judge": "E5", "score": 92, "concrete_proof_verified": True, "world_benchmark_passed": True}],
+                    strict_proof=True,
+                    strict_benchmark=True,
+                    contract_drift={"drift_count": 2},
+                )
+                ok = (
+                    ok
+                    and isinstance(capped, list)
+                    and bool(capped)
+                    and capped[0].get("score", 99) <= 75
+                    and "contract_drift_cap_75" in (capped[0].get("caps_applied") or [])
+                )
             except TypeError:
                 pass
         results.append(("E5 Judge Calibration", "PASS" if ok else "FAIL", "None->0 coercion", "ungraded=None, clamp 0..100"))

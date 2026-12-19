@@ -169,8 +169,8 @@ function handleJuryNoteApi(action, payload, activeSseStreams = null) {
   const data = payload && typeof payload === 'object' ? payload : {};
   const result =
     action === 'delete'
-      ? deleteJuryNote(String(data.runId || ''), String(data.noteId || data.id || ''))
-      : addJuryNote(String(data.runId || ''), {
+      ? deleteJuryNote(String(data.runId || '').trim(), String(data.noteId || data.id || '').trim())
+      : addJuryNote(String(data.runId || '').trim(), {
           text: data.text,
           timecode: data.timecode,
           attachments: data.attachments,
@@ -187,7 +187,7 @@ function handleJuryNoteApi(action, payload, activeSseStreams = null) {
   };
 }
 
-function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null) {
+function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null, activeSseStreams = null) {
   if (pathname === '/api/health') {
     return {
       status: 200,
@@ -212,7 +212,11 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     if (params.graphView === 'steps' || params.graphView === 'network') {
       patch.graphView = params.graphView;
     }
-    const prefs = Object.keys(patch).length > 0 ? setUiPrefs(patch) : getUiPrefs();
+    const isUpdate = Object.keys(patch).length > 0;
+    const prefs = isUpdate ? setUiPrefs(patch) : getUiPrefs();
+    if (isUpdate && activeSseStreams) {
+      broadcastSseUpdate(activeSseStreams, 'ui_prefs.json');
+    }
     return {
       status: 200,
       contentType: 'application/json; charset=utf-8',
@@ -256,7 +260,7 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     };
   }
   if (pathname === '/api/run') {
-    const runId = params.runId || '';
+    const runId = String(params.runId || '').trim();
     const clientEtag = normalizeEtagParam(params.etag);
     const sinceEtag = normalizeEtagParam(params.sinceEtag);
     const rawStep = params.demoStep;
@@ -305,7 +309,11 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     };
   }
   if (pathname === '/api/chat') {
-    const chat = getAgentChat(params.runId || '', params.agentId || '', params.convId || '');
+    const chat = getAgentChat(
+      String(params.runId || '').trim(),
+      String(params.agentId || '').trim(),
+      String(params.convId || '').trim()
+    );
     return {
       status: 200,
       contentType: 'application/json; charset=utf-8',
@@ -313,7 +321,9 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
     };
   }
   if (pathname === '/api/artifact') {
-    const meta = resolveSafeArtifactFile(params.runId || '', params.artifactId || '');
+    const reqRunId = String(params.runId || '').trim();
+    const reqArtifactId = String(params.artifactId || '').trim();
+    const meta = resolveSafeArtifactFile(reqRunId, reqArtifactId);
     if (!meta) {
       return {
         status: 404,
@@ -388,7 +398,7 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null)
         },
       };
     }
-    const art = readSafeArtifact(params.runId || '', params.artifactId || '', { includeDataUri: false, resolvedMeta: meta });
+    const art = readSafeArtifact(reqRunId, reqArtifactId, { includeDataUri: false, resolvedMeta: meta });
     if (!art) {
       return {
         status: 404,
@@ -470,15 +480,28 @@ function resolveChildRunDir(runsDirs, runId) {
   return null;
 }
 
-function resolveSseWatchDirs(params = {}) {
-  const runsDirs = resolveSseRunsDirs();
+function resolveSseWatchPlan(params = {}, runsDirsOverride = null) {
+  const runsDirs = Array.isArray(runsDirsOverride) ? runsDirsOverride : resolveSseRunsDirs();
   const targets = new Set(runsDirs.slice(0, 2));
+  const pinnedDirs = new Set();
+  const pendingConvDirs = new Map();
   const runId = typeof params.runId === 'string' ? params.runId.trim() : '';
-  const rawConv = (typeof params.convId === 'string' ? params.convId.trim() : '') || (runId.startsWith('chat_') || runId.startsWith('live_') ? runId.slice(5) : '');
-  const convId = isValidConvId(rawConv) ? rawConv : '';
+  const rawConv =
+    (typeof params.convId === 'string' ? params.convId.trim() : '') ||
+    (typeof params.conversationId === 'string' ? params.conversationId.trim() : '') ||
+    (runId.startsWith('chat_') || runId.startsWith('live_') ? runId.slice(5) : '');
+  let convId = isValidConvId(rawConv) ? rawConv : '';
   const direct = resolveChildRunDir(runsDirs, runId);
-  if (direct) targets.add(direct);
-  else {
+  if (direct) {
+    targets.add(direct);
+    if (!convId) {
+      try {
+        const matched = listRuns().find((r) => r?.run_id === runId);
+        const pCid = String(matched?.parent_conversation_id || '').trim();
+        if (isValidConvId(pCid)) convId = pCid;
+      } catch {}
+    }
+  } else {
     try {
       for (const r of convId ? resolveRunsForConversation(convId) : listRuns()) {
         const dir = resolveChildRunDir(runsDirs, String(r?.run_id || '').trim());
@@ -487,10 +510,31 @@ function resolveSseWatchDirs(params = {}) {
     } catch {}
   }
   if (convId && isDir(BRAIN_DIR)) {
-    const logsDir = join(BRAIN_DIR, convId, '.system_generated', 'logs');
-    if (isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) targets.add(logsDir);
+    const rootConvId = resolveRootConversationId(convId);
+    const convCandidates = [...new Set([rootConvId, convId].filter((id) => isValidConvId(id)))];
+    for (const cid of convCandidates) {
+      const logsDir = join(BRAIN_DIR, cid, '.system_generated', 'logs');
+      if (isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) {
+        targets.add(logsDir);
+        pinnedDirs.add(logsDir);
+      } else {
+        const sysGenDir = join(BRAIN_DIR, cid, '.system_generated');
+        const convDir = join(BRAIN_DIR, cid);
+        const watchAnc = isDir(sysGenDir) && isInsideDir(BRAIN_DIR, sysGenDir)
+          ? sysGenDir
+          : isDir(convDir) && isInsideDir(BRAIN_DIR, convDir)
+            ? convDir
+            : '';
+        if (watchAnc) {
+          targets.add(watchAnc);
+          pinnedDirs.add(watchAnc);
+          pendingConvDirs.set(watchAnc, { sysGenDir, logsDir });
+        }
+      }
+    }
   }
-  return Array.from(targets).slice(0, MAX_SSE_WATCHERS);
+  const ordered = Array.from(targets).slice(0, MAX_SSE_WATCHERS);
+  return { dirs: ordered, pinnedDirs, pendingConvDirs };
 }
 
 function broadcastSseUpdate(activeStreams, reason = 'change') {
@@ -511,7 +555,7 @@ function handleArtifactStream(req, res, params, method) {
     'Content-Security-Policy': "default-src 'none'; sandbox",
     'Accept-Ranges': 'bytes',
   };
-  const meta = resolveSafeArtifactFile(params.runId || '', params.artifactId || '');
+  const meta = resolveSafeArtifactFile(String(params.runId || '').trim(), String(params.artifactId || '').trim());
   if (!meta) {
     res.writeHead(404, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -683,6 +727,24 @@ function createSseWatcherHub({
     if (entry.refCount <= 0) disposeDir(dir);
   };
 
+  const isPinnedByAnyClient = (dir) => {
+    const entry = dirs.get(dir);
+    if (!entry) return false;
+    for (const c of entry.clients) {
+      if (c?.pinnedDirs?.has(dir)) return true;
+    }
+    return false;
+  };
+
+  const promotePendingToLogs = (fromDir, targetClient, logsDir) => {
+    targetClient.pendingConvDirs.delete(fromDir);
+    targetClient.pinnedDirs?.delete(fromDir);
+    unsubscribe(fromDir, targetClient);
+    targetClient.pinnedDirs?.add(logsDir);
+    subscribe(logsDir, targetClient, false);
+    try { targetClient.notify?.('transcript.jsonl'); } catch {}
+  };
+
   const subscribe = (dir, client, isRootRunDir = false) => {
     if (closed || !dir || !client || client.isClosed?.() || !isDir(dir)) return false;
     if (!client.watchedDirs) client.watchedDirs = new Set();
@@ -691,7 +753,9 @@ function createSseWatcherHub({
       return true;
     }
     if (client.watchedDirs.size >= maxClientDirs) {
-      const evictClientDir = Array.from(client.watchedDirs).find((d) => !rootDirs.has(d));
+      const evictClientDir =
+        Array.from(client.watchedDirs).find((d) => !rootDirs.has(d) && !client.pinnedDirs?.has(d)) ||
+        Array.from(client.watchedDirs).find((d) => !rootDirs.has(d));
       if (!evictClientDir) return false;
       unsubscribe(evictClientDir, client);
     }
@@ -708,7 +772,9 @@ function createSseWatcherHub({
     }
 
     if (dirs.size >= maxDirs) {
-      const evictDir = Array.from(dirs.keys()).find((d) => !rootDirs.has(d));
+      const evictDir =
+        Array.from(dirs.keys()).find((d) => !rootDirs.has(d) && !isPinnedByAnyClient(d)) ||
+        Array.from(dirs.keys()).find((d) => !rootDirs.has(d));
       if (!evictDir) return false;
       disposeDir(evictDir);
     }
@@ -725,6 +791,25 @@ function createSseWatcherHub({
             }
           }
         }
+        for (const subClient of Array.from(entry.clients)) {
+          const pendingSpec = subClient?.pendingConvDirs?.get(dir);
+          if (!pendingSpec || subClient.isClosed?.()) continue;
+          const { sysGenDir, logsDir } = pendingSpec;
+          if (logsDir && isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) {
+            promotePendingToLogs(dir, subClient, logsDir);
+          } else if (sysGenDir && dir !== sysGenDir && isDir(sysGenDir) && isInsideDir(BRAIN_DIR, sysGenDir)) {
+            subClient.pendingConvDirs.delete(dir);
+            subClient.pinnedDirs?.delete(dir);
+            unsubscribe(dir, subClient);
+            subClient.pendingConvDirs.set(sysGenDir, pendingSpec);
+            subClient.pinnedDirs?.add(sysGenDir);
+            subscribe(sysGenDir, subClient, false);
+            if (!closed && !subClient.isClosed?.() && logsDir && isDir(logsDir) && isInsideDir(BRAIN_DIR, logsDir)) {
+              promotePendingToLogs(sysGenDir, subClient, logsDir);
+            }
+          }
+        }
+        if (closed || dirs.get(dir) !== entry) return;
         pendingReasons.set(dir, typeof file === 'string' && file ? file : ev || 'change');
         if (entry.timer) return;
         entry.timer = setTimeout(() => {
@@ -783,7 +868,8 @@ function handleSseStream(req, res, params, method, activeStreams, watcherHub) {
   res.flushHeaders?.();
 
   let closed = false, ping = null;
-  const rootRunsSet = new Set(resolveSseRunsDirs());
+  const runsDirs = resolveSseRunsDirs();
+  const rootRunsSet = new Set(runsDirs);
   let clientHandle = null;
   const cleanup = () => {
     if (closed) return;
@@ -806,21 +892,28 @@ function handleSseStream(req, res, params, method, activeStreams, watcherHub) {
     if (closed) return;
     send('update', { ts: Date.now(), reason });
   };
-  clientHandle = { cleanup, notify, isClosed: () => closed, watchedDirs: new Set() };
+  const watchPlan = resolveSseWatchPlan(params, runsDirs);
+  clientHandle = {
+    cleanup,
+    notify,
+    isClosed: () => closed,
+    watchedDirs: new Set(),
+    pinnedDirs: watchPlan.pinnedDirs,
+    pendingConvDirs: watchPlan.pendingConvDirs,
+  };
 
   activeStreams.add(clientHandle);
   req.once('aborted', cleanup);
   res.once('close', cleanup);
   res.once('error', cleanup);
   if (req.aborted || res.destroyed) { cleanup(); return; }
-  try { res.write('retry: 3000\n'); } catch { cleanup(); return; }
-  if (!send('ping', { ts: Date.now(), ok: true })) return;
-
-  for (const dir of resolveSseWatchDirs(params)) {
+  for (const dir of watchPlan.dirs) {
     if (closed) break;
     watcherHub?.subscribe(dir, clientHandle, rootRunsSet.has(dir));
   }
   if (closed) return;
+  try { res.write('retry: 3000\n'); } catch { cleanup(); return; }
+  if (!send('ping', { ts: Date.now(), ok: true })) return;
   ping = setInterval(() => { send('ping', { ts: Date.now() }); }, SSE_PING_MS);
   ping.unref?.();
 }
@@ -1048,7 +1141,7 @@ async function runStandalone(port) {
         return;
       }
       try {
-        const out = handleApiRoute(url.pathname, params, '', req.headers);
+        const out = handleApiRoute(url.pathname, params, '', req.headers, activeSseStreams);
         if (out) {
           const payload = Buffer.isBuffer(out.body) ? out.body : Buffer.from(String(out.body ?? ''), 'utf8');
           res.writeHead(out.status || 200, {

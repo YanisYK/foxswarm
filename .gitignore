@@ -1,6 +1,7 @@
 node_modules/
 .cache/
 .ruff_cache/
+.pytest_cache/
 __pycache__/
 *.pyc
 *.tmp

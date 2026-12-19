@@ -73,10 +73,10 @@ FoxSwarm stores all run snapshots, event logs, and domain lessons locally under 
 ```text
 ~/.gemini/foxswarm/
 ├── runs/              # Per-run snapshots, live_events.jsonl, and latest_run.json
-└── memory/            # Persisted domain lessons (lessons_learned.md)
+└── memory/            # Persisted domain lessons (lessons_learned.md, lessons_events.jsonl, lessons_store.json)
 ```
 
-To start with a completely clean monitor state without affecting your repository code, remove the `runs/` folder under `~/.gemini/foxswarm/` and reopen the FoxSwarm side panel.
+To start with a completely clean monitor state without affecting your repository code, remove the `runs/` folder under `~/.gemini/foxswarm/` and reopen the FoxSwarm side panel. To reset learned domain lessons and attribution history, remove the `memory/` folder (or delete `lessons_events.jsonl` and `lessons_store.json` to reset attribution state while keeping `lessons_learned.md`).
 
 ---
 
@@ -94,21 +94,23 @@ If an installed skill or MCP server is not picked up, check that its parent plug
 
 ## 6. Verifying Your Local Installation
 
-Run both automated suites from the repository root:
+Run both automated suites from the repository root (the Python suite includes the orchestrator, preflight, harness-guard, attribution, and 0-token `E1` to `E7` evaluation fixture tests):
 
 ```bash
 node --test tests/backend_core.test.mjs
 python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
 ```
 
-## Feature Flags, Auto Defaults & Instant Rollback
+---
+
+## 7. Feature Flags, Auto Defaults & Instant Rollback
 
 Every reliability guard and adaptive default can be toggled or rolled back with one environment variable (no file edits or schema migrations required):
 
 | Environment Variable | Default | Mode | Effect / Rollback |
 | --- | --- | --- | --- |
 | `FOXSWARM_HARNESS_GUARDS` | `1` | Auto | Set to `0` to bypass durable-lesson verdict-leakage, experience validation, and blind-ID guards. |
-| `FOXSWARM_BLIND_IDS` | `1` | Auto | Enabled by default for deterministic anonymized `A..Z` candidate labels in Visual A/B selection; set to `0` to restore raw variant labels. |
+| `FOXSWARM_BLIND_IDS` | `1` | Auto | Enabled by default for deterministic anonymized `A..Z` candidate labels in Visual A/B selection (normalizing optional `Variant ` prefixes before lookup); set to `0` to restore raw variant labels. |
 | `LESSON_ATTRIBUTION_MODE` | `auto` | Auto | Resolves `auto` to `shadow` on cold start and promotes to `enforce` once `lessons_events.jsonl` has `>= 5` outcome events or `>= 1` quarantined lesson; set `shadow` to observe only, `enforce` to inject immediately, or `off` to ignore `lessons_events.jsonl` and `lessons_store.json`. |
 | `FOXSWARM_GROUP_SYNTH_THRESHOLD` | `6` (`10` disjoint) | Auto | Override with integer `>= 2` (for example `10` or `18`) to adjust Stage 2 Group Synthesis thresholds. |
 | `FOXSWARM_STRICT_EXPERIENCE` | `0` | Optional | Keep `0` because Jury `durable_lessons` entries are plain strings; set to `1` only when structured `cue`, `lesson`, and `evidence` fields are provided. |

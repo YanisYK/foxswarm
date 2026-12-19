@@ -32,7 +32,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 1. **Guaranteed Reframe + Sharpen, Focused Mode, Direct Disjoint Builders & RAM-Only Scaling:**
    - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, `must_haves`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
    - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs 0-token preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
-   - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 18` disjoint / `> 10` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` with optional `why` rationales (`{"contract": "...", "why": "..."}` or `"Contract | why: rationale"`) so workers never refactor away intentional boundaries; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
+   - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 10` disjoint / `> 6` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` with optional `why` rationales (`{"contract": "...", "why": "..."}` or `"Contract | why: rationale"`) so workers never refactor away intentional boundaries; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
    - Every sub-agent receives a plain-text Contractor Memo with Must-Haves, Verification Checks, Look-Dev, and Scoped Contracts inlined on Turn 1 (`runs/<run_id>/brief.md` stays optional deep reference; lossless handoffs live in `runs/<run_id>/tracks/track_X.md`, `group_p<pass>_g<idx>.md`, `champion_r<n>.md`).
@@ -40,7 +40,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 
 3. **Anti-Hang Watchdog, 0-Token Probes, Independent Jury & Automatic Rollback:**
    - Active stall watchdog monitors real transcript progress and enforces per-agent/per-command timeouts; if a worker freezes silently, it cancels cleanly, retries once, or lets Lead Integrator take over the missing module without blocking peers.
-   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax, diff digests, secrets, dash hygiene, visual artifacts, headless web health (Playwright if installed), and media loudness (`-14 LUFS` via FFmpeg if installed) at 0 token cost.
+   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax/typecheck (Python/JSON/JS/TS/TOML/YAML), contract drift, diff digests, secrets, personal-path and dash hygiene, visual artifacts, optional headless Playwright web health, and optional FFmpeg `-14 LUFS` loudness at 0 token cost.
    - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers).
    - Git tree checkpoints (and local file backups outside Git repos) guarantee automatic rollback on regressions and clean cancellation (`status: "cancelled"`).
 
@@ -76,17 +76,17 @@ run_workflow(
         "apply_to_workspace": True,      # True on any real file/code workspace
         "requires_concrete_proof": True, # enforces verified proof
         "require_visual_proof": True,    # auto-enabled on visual studios + workspace
-        "visual_ab": "auto",             # greenfield-only silent A/B pixel comparison
+        "visual_ab": "auto",             # greenfield-only silent A/B pixel comparison (blind A..Z IDs on by default)
         "strict_world_benchmark": True,  # hard caps on real blockers only
         "git_safety": True,              # non-destructive Git + non-Git rollback
-        "save_memory": True,             # portable ~/.gemini/foxswarm/memory lessons
+        "save_memory": True,             # approved-only ~/.gemini/foxswarm/memory lessons (auto attribution)
         "use_trajectory": True,          # recent conversation context + live follow-ups
         "model": "inherit",              # flagship model across all stages
         # Focused Fast-Start (1 Specialist + 2 Independent Judges, tiny single-component tweak):
         # "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
         # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}],
         # "must_haves": ["..."], "verification_checks": ["node --test ..."],
-        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "owned_scope": "api/", "do_not_touch": "ui/", ...}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
+        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "..."}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
     },
 )
 ```

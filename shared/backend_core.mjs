@@ -55,6 +55,7 @@ let _prefsCache = { k: '', val: { ...DEFAULT_UI_PREFS } };
 export function getUiPrefs() {
   const k = statKey(PREFS_FILE);
   if (!k) {
+    _prefsCache = { k: '', val: { ...DEFAULT_UI_PREFS } };
     return { ...DEFAULT_UI_PREFS };
   }
   if (_prefsCache.k === k) {
@@ -401,14 +402,17 @@ export const JURY_ATTACHMENT_EXT_MIME = Object.freeze({
 
 const _liveEventsCache = new LruCache(64);
 const _arenaStateCache = new LruCache(64);
+const _juryNotesCache = new LruCache(64);
 const _transcriptCache = new LruCache(512);
 const _transcriptIncrementalCache = new LruCache(128); // filePath -> >256KB byte-offset cache
+const _transcriptSmallCache = new LruCache(128); // filePath -> <=256KB parsed-step cache
+const _transcriptStep0Cache = new LruCache(128); // filePath|headFp -> parsed step0 for truncated transcripts
 const _transcriptFoldCache = new LruCache(256); // convId -> incremental fold cursor
 const _snapshotCache = new LruCache(64);
 const _liveChatCache = new LruCache(64);
 const _continuousChatCache = new LruCache(32);
 const _brainHeadCache = new LruCache(4096); // convId -> { k, meta }
-const _parentRunsCache = new LruCache(256); // convId -> { k, runIds }
+const _parentRunsCache = new LruCache(256); // convId -> { k, launchTimes, launchTasks }
 const _parentCancelCache = new LruCache(256); // key -> { k, result }
 const _parentQueueCache = new LruCache(256); // key -> { k, queued }
 const _foxswarmTriggerCache = new LruCache(512); // convId -> { k, hasTrigger }
@@ -419,6 +423,7 @@ const _rootConvCache = new LruCache(512); // convId -> { dbKey, root }
 let _brainScanAt = 0;
 let _brainDirKey = '';
 let _brainArenaList = [];
+const _brainPendingDirs = new Set();
 let _runsListCache = { key: '', runs: [], runningExpiresAt: 0 };
 
 function statKey(p) {
@@ -506,18 +511,30 @@ function getArenaBrainIndex() {
     brainDirKey === _brainDirKey &&
     now - _brainScanAt < 4000
   ) {
-    return _brainArenaList;
+    let pendingAppeared = false;
+    for (const pendingId of _brainPendingDirs) {
+      const pTr = join(BRAIN_DIR, pendingId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (statKey(pTr)) {
+        pendingAppeared = true;
+        break;
+      }
+    }
+    if (!pendingAppeared) return _brainArenaList;
   }
   const dirs = readdirSync(BRAIN_DIR, { withFileTypes: true });
   _brainScanAt = now;
   _brainDirKey = brainDirKey;
+  _brainPendingDirs.clear();
   const out = [];
 
   for (const d of dirs) {
     if (!d.isDirectory() || !isValidConvId(d.name)) continue;
     const trPath = join(BRAIN_DIR, d.name, '.system_generated', 'logs', 'transcript.jsonl');
     const k = statKey(trPath);
-    if (!k) continue;
+    if (!k) {
+      if (_brainPendingDirs.size < 32) _brainPendingDirs.add(d.name);
+      continue;
+    }
 
     const mtimeMs = statKeyMtime(k);
     const fileSize = statKeySize(k);
@@ -527,7 +544,7 @@ function getArenaBrainIndex() {
       hit.k !== k &&
       hit.headParsed &&
       fileSize > hit.size &&
-      ((hit.meta && hit.size >= 512) || hit.size >= 131072)
+      ((hit.meta && hit.size >= 512) || (hit.hasNewline && hit.size >= 16384) || hit.size >= 131072)
     ) {
       hit.k = k;
       hit.size = fileSize;
@@ -583,6 +600,7 @@ function getArenaBrainIndex() {
       hit = {
         k,
         size: fileSize,
+        hasNewline: nlIdx !== -1,
         headParsed: Boolean(step0) && (nlIdx !== -1 || fileSize > 0),
         meta: isArena
           ? {
@@ -2008,10 +2026,13 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
   if (!filePath || typeof filePath !== 'string') return missing;
 
   let st;
-  try { st = statSync(filePath); } catch { _transcriptIncrementalCache.delete(filePath); return missing; }
+  try { st = statSync(filePath); } catch { _transcriptIncrementalCache.delete(filePath); _transcriptSmallCache.delete(filePath); return missing; }
   const prev = _transcriptIncrementalCache.get(filePath);
   const sameStat = Boolean(prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs && prev.ino === st.ino);
   if (sameStat && Math.abs(Date.now() - st.mtimeMs) >= 2000) return formatIncResult(prev, 'hit', 0, copySteps);
+  const prevSmall = st.size <= threshold ? _transcriptSmallCache.get(filePath) : null;
+  const sameSmallStat = Boolean(prevSmall && prevSmall.size === st.size && prevSmall.mtimeMs === st.mtimeMs && prevSmall.ino === st.ino);
+  if (sameSmallStat && Math.abs(Date.now() - st.mtimeMs) >= 2000) return formatIncResult(prevSmall.entry, 'hit', 0, copySteps);
 
   let fd = -1;
   try {
@@ -2034,6 +2055,7 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
       if (deltaBuf.length !== delta) isInc = false;
     }
     let committedSteps, committedLineCount, parsed, truncated, revision, epochId, bytesRead;
+    let smallContentHash = '';
     if (isInc) {
       const combined = prev.partialBytes.length > 0 ? Buffer.concat([prev.partialBytes, deltaBuf]) : deltaBuf;
       parsed = parseJsonlBuffer(combined, false);
@@ -2049,6 +2071,14 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
       const readLen = truncated ? Math.min(size, tailCap) : size;
       const readPos = truncated ? Math.max(0, size - readLen) : 0;
       const buf = readExactFd(fd, readPos, readLen);
+      if (!isLarge) {
+        smallContentHash = createHash('sha1').update(buf).digest('hex');
+        if (prevSmall && prevSmall.contentHash === smallContentHash && prevSmall.size === size && prevSmall.ino === fst.ino) {
+          prevSmall.mtimeMs = fst.mtimeMs;
+          prevSmall.entry.mtimeMs = fst.mtimeMs;
+          return formatIncResult(prevSmall.entry, 'hit', 0, copySteps);
+        }
+      }
       parsed = parseJsonlBuffer(buf, readPos > 0);
       committedSteps = parsed.steps;
       committedLineCount = parsed.lineCount;
@@ -2068,11 +2098,17 @@ export function readTranscriptStepsIncremental(filePath, opts = {}) {
       parsedSteps: parsed.trailingStep ? [...committedSteps, parsed.trailingStep] : committedSteps,
       truncated, revision, epochId,
     };
-    if (isLarge) _transcriptIncrementalCache.set(filePath, entry);
-    else _transcriptIncrementalCache.delete(filePath);
+    if (isLarge) {
+      _transcriptIncrementalCache.set(filePath, entry);
+      _transcriptSmallCache.delete(filePath);
+    } else {
+      _transcriptIncrementalCache.delete(filePath);
+      _transcriptSmallCache.set(filePath, { size, mtimeMs: fst.mtimeMs, ino: fst.ino, contentHash: smallContentHash, entry });
+    }
     return formatIncResult(entry, isInc ? 'incremental' : 'full', bytesRead, copySteps);
   } catch {
     _transcriptIncrementalCache.delete(filePath);
+    _transcriptSmallCache.delete(filePath);
     return missing;
   } finally {
     if (fd !== -1) { try { closeSync(fd); } catch {} }
@@ -2281,7 +2317,10 @@ const MAX_ARENA_STATE_READ_BYTES = 32 * 1024 * 1024;
 function readLiveEventsFile(runDir) {
   const p = join(runDir, 'live_events.jsonl');
   const k = statKey(p);
-  if (!k) return [];
+  if (!k) {
+    _liveEventsCache.delete(p);
+    return [];
+  }
   const hit = _liveEventsCache.get(p);
   if (hit && hit.k === k) return hit.val;
   try {
@@ -2306,7 +2345,10 @@ function readLiveEventsFile(runDir) {
 function readArenaStateFile(runDir) {
   const p = join(runDir, 'arena_state.json');
   const k = statKey(p);
-  if (!k) return null;
+  if (!k) {
+    _arenaStateCache.delete(p);
+    return null;
+  }
   const hit = _arenaStateCache.get(p);
   if (hit && hit.k === k) return hit.val;
   try {
@@ -2637,6 +2679,7 @@ function inspectChildSubagent(childCid, dbRow = null) {
     const nu = detectAgentNeedsUser([], dbWaitingUser ? dbStatusRaw : (dbRunning ? 'running' : 'done'), '');
     const res = {
       running: dbRunning || nu.needs_user,
+      cancelled: false,
       mtimeMs: 0,
       tk: '',
       stepCount: Number(row?.step_count || 1),
@@ -2670,8 +2713,16 @@ function inspectChildSubagent(childCid, dbRow = null) {
     if (obj) tailParsed.push(obj);
   }
 
-  const ended = tailParsed.length ? transcriptTurnEnded(tailParsed) : true;
-  const rawRunning = dbRunning || (!ended && now - mtimeMs < 10 * 60 * 1000);
+  const lastStep = tailParsed[tailParsed.length - 1];
+  const childCancelled = Boolean(
+    lastStep &&
+      (lastStep.type === 'GOAL_CANCELLED' ||
+        isCancelStatus(lastStep.status) ||
+        ((lastStep.type === 'GENERIC' || lastStep.type === 'SYSTEM_MESSAGE' || lastStep.type === 'ERROR') &&
+          /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(String(lastStep.content || ''))))
+  );
+  const ended = childCancelled || (tailParsed.length ? transcriptTurnEnded(tailParsed) : true);
+  const rawRunning = !childCancelled && (dbRunning || (!ended && now - mtimeMs < 10 * 60 * 1000));
   let latestActivityFr = '';
   let finalSnippetFr = '';
   for (let i = tailParsed.length - 1; i >= 0; i--) {
@@ -2690,18 +2741,20 @@ function inspectChildSubagent(childCid, dbRow = null) {
     }
     if (latestActivityFr && (rawRunning || finalSnippetFr)) break;
   }
-  const childNeeds = detectAgentNeedsUser(
-    tailParsed,
-    dbWaitingUser ? dbStatusRaw : (rawRunning ? 'running' : (ended ? 'done' : 'paused')),
-    latestActivityFr
-  );
-  const running = rawRunning || childNeeds.needs_user;
-  const lastStep = tailParsed[tailParsed.length - 1];
+  const childNeeds = childCancelled
+    ? { needs_user: false, needs_user_reason: '' }
+    : detectAgentNeedsUser(
+        tailParsed,
+        dbWaitingUser ? dbStatusRaw : (rawRunning ? 'running' : (ended ? 'done' : 'paused')),
+        latestActivityFr
+      );
+  const running = !childCancelled && (rawRunning || childNeeds.needs_user);
   const stepCount = Number(lastStep?.step_index || tailParsed.length || row?.step_count || 1);
   const lastStepIso = typeof lastStep?.created_at === 'string' ? lastStep.created_at : '';
-  const expiresAt = !dbRunning && !ended && rawRunning ? mtimeMs + 10 * 60 * 1000 : 0;
+  const expiresAt = !childCancelled && !dbRunning && !ended && rawRunning ? mtimeMs + 10 * 60 * 1000 : 0;
   const res = {
     running,
+    cancelled: childCancelled,
     mtimeMs,
     tk,
     stepCount,
@@ -2857,6 +2910,22 @@ function hasIncompleteSteps(steps) {
   );
 }
 
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function textContainsExactTaskId(txt, tid) {
+  if (!txt || !tid) return false;
+  const leadGuard = tid.includes('/') ? '(?<![A-Za-z0-9_/-])' : '(?<![A-Za-z0-9_-])';
+  return new RegExp(`${leadGuard}${escapeRegExp(tid)}(?![A-Za-z0-9_/-])`).test(txt);
+}
+
+function matchAllGlobal(text, re) {
+  if (!text || !re) return [];
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  return [...text.matchAll(new RegExp(re.source, flags))];
+}
+
 /**
  * Inspects a parent conversation's transcript.jsonl tail for real cancellation signals
  * (`GOAL_CANCELLED` or `Tool execution was canceled` on the matching `run_workflow` call).
@@ -2880,6 +2949,7 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
   let cancelled = false;
   let cancelTs = '';
   let cancelMs = 0;
+  const canClearPriorCancel = () => !runStartMs || (cancelMs > 0 && cancelMs < runStartMs);
 
   for (const step of parsed) {
     if (!step || typeof step !== 'object') continue;
@@ -2887,7 +2957,7 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
     const afterRunStart = !runStartMs || !stepMs || stepMs >= runStartMs - 15000;
 
     if (step.type === 'USER_INPUT') {
-      if (cancelled && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
+      if (cancelled && canClearPriorCancel() && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
         cancelled = false;
         cancelTs = '';
         cancelMs = 0;
@@ -2898,6 +2968,7 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
 
     if (step.type === 'PLANNER_RESPONSE') {
       lastWorkflowWasRecent = false;
+      if (cancelled && !canClearPriorCancel()) continue;
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           if (tc?.name !== 'run_workflow') continue;
@@ -2912,7 +2983,7 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
           if (isMatch && (!runStartMs || !stepMs || stepMs >= runStartMs - 120000)) {
             matchedWorkflowCall = true;
             lastWorkflowWasRecent = true;
-            if (cancelled && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
+            if (cancelled && canClearPriorCancel() && (!stepMs || !cancelMs || stepMs >= cancelMs)) {
               cancelled = false;
               cancelTs = '';
               cancelMs = 0;
@@ -2920,6 +2991,43 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
           }
         }
       }
+      continue;
+    }
+
+    const stepTxt = typeof step.content === 'string' ? step.content : '';
+    const singleTaskRe =
+      step.type === 'SYSTEM_MESSAGE'
+        ? SINGLE_TASK_CANCEL_SYS_RE
+        : step.type === 'GENERIC'
+          ? SINGLE_TASK_CANCEL_GEN_RE
+          : null;
+    const singleTaskMatches = singleTaskRe ? matchAllGlobal(stepTxt, singleTaskRe) : [];
+    if (
+      singleTaskMatches.length > 0 &&
+      (step.type === 'SYSTEM_MESSAGE' || isCancelStatus(step.status) || /cancel(?:l)?ed|terminated|killed|stopped/i.test(stepTxt))
+    ) {
+      const canceledTids = singleTaskMatches.map((m) => String(m[1] || '').trim()).filter(Boolean);
+      let matchesTask = false;
+      for (const canceledTid of canceledTids) {
+        for (const tid of [...trackedTaskIds]) {
+          if (canceledTid === tid || textContainsExactTaskId(canceledTid, tid)) {
+            matchesTask = true;
+            trackedTaskIds.delete(tid);
+          }
+        }
+      }
+      if (!afterRunStart) {
+        if (step.type === 'GENERIC') lastWorkflowWasRecent = false;
+        continue;
+      }
+      const explicitGoalCancel = /\bGOAL_CANCELLED\b/.test(stepTxt);
+      const matchesRun = Boolean(runId && stepTxt.includes(runId));
+      if (explicitGoalCancel || matchesRun || matchesTask) {
+        cancelled = true;
+        cancelTs = step.created_at || '';
+        cancelMs = stepMs || Date.now();
+      }
+      if (step.type === 'GENERIC') lastWorkflowWasRecent = false;
       continue;
     }
 
@@ -2944,17 +3052,12 @@ export function detectParentTranscriptCancellation(parentConvId, runId = '', run
         lastWorkflowWasRecent = false;
         continue;
       }
-      const isSingleTaskCancelSys = step.type === 'SYSTEM_MESSAGE' && SINGLE_TASK_CANCEL_SYS_RE.test(txt);
       const hasCancelText = /Tool execution was cancel(?:l)?ed|\bGOAL_CANCELLED\b/i.test(txt);
       if (hasCancelText) {
         const explicitGoalCancel = /\bGOAL_CANCELLED\b/.test(txt);
         const matchesRun = Boolean(runId && txt.includes(runId));
-        const matchesTask = [...trackedTaskIds].some((tid) => txt.includes(tid));
-        if (
-          isSingleTaskCancelSys
-            ? explicitGoalCancel || matchesRun || matchesTask
-            : explicitGoalCancel || matchesRun || matchesTask || matchedWorkflowCall || lastWorkflowWasRecent
-        ) {
+        const matchesTask = [...trackedTaskIds].some((tid) => textContainsExactTaskId(txt, tid));
+        if (explicitGoalCancel || matchesRun || matchesTask || matchedWorkflowCall || lastWorkflowWasRecent) {
           cancelled = true;
           cancelTs = step.created_at || '';
           cancelMs = stepMs || Date.now();
@@ -3016,6 +3119,8 @@ const BG_TASK_SENDER_RE =
   /\[Message\][^\r\n]*?\bsender=([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\b[^\r\n]*?\bcontent=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/gi;
 const SINGLE_TASK_CANCEL_SYS_RE =
   /Task id "([^"]+)"\s+(?:was\s+)?cancel(?:l)?ed(?:\s+with\s+result:|\b)/i;
+const SINGLE_TASK_CANCEL_GEN_RE =
+  /(?:^|\r?\n)Task "([^"]+)"\s+(?:cancel(?:l)?ed\.|is not running\b)/i;
 const GENERIC_TOOL_ECHO_RE = /\bCommand exited with code\b|\bShowing lines \d+/i;
 
 /**
@@ -3111,15 +3216,6 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
       continue;
     }
 
-    if (o.type === 'GOAL_CANCELLED' || (o.type !== 'PLANNER_RESPONSE' && isCancelStatus(o.status))) {
-      isCancelled = true;
-      cancelTs = o.created_at || '';
-      pendingSubRoles.length = 0;
-      activeBackgroundTasks.clear();
-      timerBackgroundTasks.clear();
-      continue;
-    }
-
     if (o.type === 'SYSTEM_MESSAGE' && typeof o.content === 'string') {
       for (const m of o.content.matchAll(BG_TASK_END_SYS_RE)) {
         activeBackgroundTasks.delete(m[1]);
@@ -3133,14 +3229,25 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           timerBackgroundTasks.delete(sender);
         }
       }
-      if (SINGLE_TASK_CANCEL_SYS_RE.test(o.content)) {
-        // Single manage_task kill notification must NOT cancel the entire conversation
-        continue;
+      const singleTaskCancelMatches = matchAllGlobal(o.content, SINGLE_TASK_CANCEL_SYS_RE);
+      if (singleTaskCancelMatches.length > 0) {
+        for (const m of singleTaskCancelMatches) {
+          const canceledTid = String(m[1] || '').trim();
+          if (canceledTid) {
+            activeBackgroundTasks.delete(canceledTid);
+            timerBackgroundTasks.delete(canceledTid);
+          }
+        }
+        // Single or batched manage_task kill notifications must NOT cancel the entire conversation even with status=CANCELLED
+        if (!/\bGOAL_CANCELLED\b/.test(o.content)) {
+          continue;
+        }
       }
     }
 
     if (o.type === 'GENERIC' && typeof o.content === 'string') {
       const isEcho = o.status === 'DONE' && GENERIC_TOOL_ECHO_RE.test(o.content);
+      let hadSingleTaskEnd = false;
       if (!isEcho) {
         if (o.status !== 'ERROR') {
           const mStart = o.content.match(BG_TASK_START_RE);
@@ -3152,8 +3259,21 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
         for (const m of o.content.matchAll(BG_TASK_END_GEN_RE)) {
           activeBackgroundTasks.delete(m[1]);
           timerBackgroundTasks.delete(m[1]);
+          hadSingleTaskEnd = true;
         }
       }
+      if (hadSingleTaskEnd && isCancelStatus(o.status) && !/\bGOAL_CANCELLED\b/.test(o.content)) {
+        continue;
+      }
+    }
+
+    if (o.type === 'GOAL_CANCELLED' || (o.type !== 'PLANNER_RESPONSE' && isCancelStatus(o.status))) {
+      isCancelled = true;
+      cancelTs = o.created_at || '';
+      pendingSubRoles.length = 0;
+      activeBackgroundTasks.clear();
+      timerBackgroundTasks.clear();
+      continue;
     }
 
     if (
@@ -3292,7 +3412,7 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           raw_stage: 'subagent',
           role: meta.role,
           model: modelName,
-          status: childRunning ? 'running' : 'done',
+          status: childRunning ? 'running' : childInfo.cancelled ? 'paused' : 'done',
           started_at: subStartedAt,
           finished_at: childRunning ? null : subUpdatedAt,
           updated_at: subUpdatedAt,
@@ -4058,9 +4178,20 @@ export function buildLiveConversationSnapshot(convId) {
     const parsed = incTr.parsedSteps;
     let step0 = !incTr.truncated && parsed.length > 0 ? parsed[0] : null;
     if (!step0) {
-      const headTxt = readHeadBytes(trPath, 6144);
-      const firstLine = headTxt.split(/\r?\n/)[0] || '';
-      step0 = safeJsonParse(firstLine, null);
+      const s0Key = `${trPath}|${incTr.headFingerprint || tk}`;
+      if (_transcriptStep0Cache.has(s0Key)) {
+        step0 = _transcriptStep0Cache.get(s0Key);
+      } else {
+        let headTxt = readHeadBytes(trPath, 6144);
+        let nlPos = headTxt.indexOf('\n');
+        if (nlPos === -1 && incTr.size > 6144) {
+          headTxt = readHeadBytes(trPath, 131072);
+          nlPos = headTxt.indexOf('\n');
+        }
+        const firstLine = (nlPos !== -1 ? headTxt.slice(0, nlPos) : headTxt).replace(/\r$/, '');
+        step0 = safeJsonParse(firstLine, null);
+        _transcriptStep0Cache.set(s0Key, step0);
+      }
     }
     if (step0?.created_at) startedAtIso = step0.created_at;
     if (step0?.content) headTitle = cleanUserPromptTitle(step0.content);
@@ -4210,7 +4341,7 @@ export function buildLiveConversationSnapshot(convId) {
       raw_stage: 'subagent',
       role: roleLabel,
       model: modelName,
-      status: childRunning ? 'running' : isCancelled && childInfo.running ? 'paused' : 'done',
+      status: childRunning ? 'running' : childInfo.cancelled || (isCancelled && childInfo.running) ? 'paused' : 'done',
       started_at: startedIso || updatedIso,
       finished_at: childRunning ? null : updatedIso,
       updated_at: updatedIso,
@@ -4281,7 +4412,7 @@ export function buildLiveConversationSnapshot(convId) {
       raw_stage: 'subagent',
       role: roleLabel,
       model: modelName,
-      status: childRunning ? 'running' : isCancelled && childInfo.running ? 'paused' : 'done',
+      status: childRunning ? 'running' : childInfo.cancelled || (isCancelled && childInfo.running) ? 'paused' : 'done',
       started_at: startedIso || updatedIso,
       finished_at: childRunning ? null : updatedIso,
       updated_at: updatedIso,
@@ -4446,7 +4577,14 @@ export function buildLiveConversationSnapshot(convId) {
       id: s.id,
       title: stripLongDashes(s.role),
       summary: stripLongDashes(s.live_action_fr || s.detail_fr || '').slice(0, 140),
-      status: s.status === 'running' ? 'in_progress' : s.status === 'error' ? 'failed' : 'done',
+      status:
+        s.status === 'running'
+          ? 'in_progress'
+          : s.status === 'error' || s.status === 'failed'
+            ? 'failed'
+            : s.status === 'paused' || s.status === 'pending'
+              ? 'pending'
+              : 'done',
       agent_role: stripLongDashes(s.role),
       mascot_key: inferMascotKey(s.role, s.stage_id),
     }));
@@ -4481,7 +4619,7 @@ export function buildLiveConversationSnapshot(convId) {
         chatTitle,
         childSig,
         goal_card,
-        tasks.map((t) => `${t.title}:${t.status}:${t.mascot_key}`),
+        tasks.map((t) => `${t.title}:${t.status}:${t.mascot_key}:${t.agent_role || ''}:${t.summary || ''}`),
         recentSubs.map(
           (s) =>
             `${s.id}:${s.status}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}:${s.needs_user ? 1 : 0}:${s.needs_user_reason || ''}`
@@ -4622,58 +4760,79 @@ function findArenaRunsForConversation(rawConvId) {
     }
   }
 
-  // 3. Legacy v4 exact parent verification: check whether convId actually invoked run_workflow(max_quality_arena.py)
+  // 3. Legacy v4 exact parent verification (strictly for legacy runs without parent_conversation_id)
+  const legacyRuns = allRuns.filter((r) => !r.parent_conversation_id);
+  if (legacyRuns.length === 0) return { rootConvId: convId, runs: [] };
+
   const trPath = join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
   const tk = statKey(trPath);
   if (!tk || !isInsideDir(BRAIN_DIR, trPath)) return { rootConvId: convId, runs: [] };
 
+  const matchLegacyRuns = (launchTimes, launchTasks) => {
+    if (!launchTimes.length && !launchTasks.length) return [];
+    const matched = [];
+    for (const r of legacyRuns) {
+      const rStart = parseRunStartMs(r.run_id);
+      const toks = extractTaskTokens(r.raw_task);
+      const primary = toks[0] || '';
+      const timeHit = launchTimes.some((lt) => Math.abs(lt - rStart) <= 180 * 1000);
+      const taskHit = primary && launchTasks.some((lt) => lt.includes(primary));
+      if (timeHit || taskHit) matched.push(r);
+    }
+    return matched;
+  };
+
   const cached = _parentRunsCache.get(convId);
   if (cached && cached.k === tk) {
-    const idSet = new Set(cached.runIds);
-    return { rootConvId: convId, runs: allRuns.filter((r) => idSet.has(r.run_id)) };
+    return { rootConvId: convId, runs: matchLegacyRuns(cached.launchTimes, cached.launchTasks) };
   }
 
-  const matchedIds = [];
+  const launchTimes = [];
+  const launchTasks = [];
+  let fd = -1;
   try {
     const st = statSync(trPath);
-    if (st.size <= 35 * 1024 * 1024) {
-      const raw = readFileSync(trPath, 'utf8');
-      if (raw.includes('run_workflow') && (raw.includes('max_quality_arena.py') || raw.includes('foxswarm'))) {
-        const launchTimes = [];
-        const launchTasks = [];
-        for (const ln of raw.split(/\r?\n/)) {
-          if (!ln.includes('"run_workflow"') || (!ln.includes('max_quality_arena.py') && !ln.includes('foxswarm'))) continue;
-          const step = safeJsonParse(ln, null);
-          if (!step || step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
-          for (const tc of step.tool_calls) {
-            if (tc?.name !== 'run_workflow') continue;
-            const tcArgs = parseToolArg(tc.args, {}) || {};
-            const sp = String(tcArgs.ScriptPath || '');
-            if (!sp.includes('max_quality_arena.py') && !sp.includes('foxswarm')) continue;
-            const tMs = step.created_at ? Date.parse(step.created_at) : 0;
-            if (Number.isFinite(tMs) && tMs > 0) launchTimes.push(tMs);
-            const wfArgs = parseToolArg(tcArgs.Args, {}) || {};
-            const taskTxt = String(wfArgs.task || tcArgs.Description || '').toLowerCase();
-            if (taskTxt) launchTasks.push(taskTxt);
-          }
+    if (st.size > 0 && st.size <= 35 * 1024 * 1024) {
+      fd = openSync(trPath, 'r');
+      const chunkSize = 262144;
+      const chunkBuf = Buffer.allocUnsafe(chunkSize);
+      let pos = 0;
+      let carry = '';
+      const inspectLine = (ln) => {
+        if (!ln || !ln.includes('"run_workflow"') || (!ln.includes('max_quality_arena.py') && !ln.includes('foxswarm'))) return;
+        const step = safeJsonParse(ln, null);
+        if (!step || step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) return;
+        for (const tc of step.tool_calls) {
+          if (tc?.name !== 'run_workflow') continue;
+          const tcArgs = parseToolArg(tc.args, {}) || {};
+          const sp = String(tcArgs.ScriptPath || '');
+          if (!sp.includes('max_quality_arena.py') && !sp.includes('foxswarm')) continue;
+          const tMs = step.created_at ? Date.parse(step.created_at) : 0;
+          if (Number.isFinite(tMs) && tMs > 0) launchTimes.push(tMs);
+          const wfArgs = parseToolArg(tcArgs.Args, {}) || {};
+          const taskTxt = String(wfArgs.task || tcArgs.Description || '').toLowerCase();
+          if (taskTxt) launchTasks.push(taskTxt);
         }
-        for (const r of allRuns) {
-          const rStart = parseRunStartMs(r.run_id);
-          const toks = extractTaskTokens(r.raw_task);
-          const primary = toks[0] || '';
-          const timeHit = launchTimes.some((lt) => Math.abs(lt - rStart) <= 180 * 1000);
-          const taskHit = primary && launchTasks.some((lt) => lt.includes(primary));
-          if (timeHit || taskHit) matchedIds.push(r.run_id);
-        }
+      };
+      while (pos < st.size) {
+        const n = readSync(fd, chunkBuf, 0, Math.min(chunkSize, st.size - pos), pos);
+        if (n <= 0) break;
+        pos += n;
+        const text = carry + chunkBuf.subarray(0, n).toString('utf8');
+        const lines = text.split(/\r?\n/);
+        carry = lines.pop() || '';
+        for (const ln of lines) inspectLine(ln);
       }
+      if (carry) inspectLine(carry);
     }
   } catch {
     // ignore
+  } finally {
+    if (fd !== -1) { try { closeSync(fd); } catch {} }
   }
 
-  _parentRunsCache.set(convId, { k: tk, runIds: matchedIds });
-  const idSet = new Set(matchedIds);
-  return { rootConvId: convId, runs: allRuns.filter((r) => idSet.has(r.run_id)) };
+  _parentRunsCache.set(convId, { k: tk, launchTimes, launchTasks });
+  return { rootConvId: convId, runs: matchLegacyRuns(launchTimes, launchTasks) };
 }
 
 export function conversationHasFoxSwarmActivity(convId) {
@@ -4841,7 +5000,14 @@ export function listRuns(preferredConvId = '') {
       const startEv = evs.find((e) => e.type === 'run_started')?.data || {};
       const finishEv = findLast(evs, (e) => e.type === 'run_finished')?.data || null;
       const pCid = startEv.parent_conversation_id || st?.parent_conversation_id || '';
-      const isPotentiallyRunning = Boolean(!finishEv && st?.phase_completed !== 'done' && pCid && isValidConvId(pCid));
+      const isArtCancelled =
+        evs.some((e) => e && /^run_cancell?ed$/i.test(String(e.type || ''))) ||
+        isCancelStatus(finishEv?.status) ||
+        isCancelStatus(st?.status) ||
+        isCancelStatus(st?.phase_completed);
+      const isPotentiallyRunning = Boolean(
+        !isArtCancelled && !finishEv && st?.phase_completed !== 'done' && pCid && isValidConvId(pCid)
+      );
       meta = { k: metaK, pCid, isPotentiallyRunning };
       _runMetaCache.set(d.full, meta);
     }
@@ -5362,6 +5528,7 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
     for (const entry of d.items || []) pushItemEntry(entry, 'Final Render');
     for (const entry of d.artifacts || []) pushItemEntry(entry, 'Final Render');
     for (const entry of d.rendered_artifacts || []) pushItemEntry(entry, 'Final Render');
+    for (const entry of d.files || []) pushItemEntry(entry, 'Final Render');
   }
 
   // 2. Final champion & explicit video/render deliverables from state
@@ -5432,7 +5599,42 @@ function collectRunArtifacts(runId, state, events, runDirOverride = null) {
   return candidates;
 }
 
-function scoreFinalRenderArtifact(art, idx = 0) {
+function extractLatestRenderPathSets(latestFinalRenderEv) {
+  const primarySet = new Set();
+  const itemSet = new Set();
+  const primarySuffixes = [];
+  const itemSuffixes = [];
+  const d = latestFinalRenderEv?.data;
+  if (!d || typeof d !== 'object') return { primarySet, itemSet, primarySuffixes, itemSuffixes };
+  const addPath = (targetSet, targetSuffixes, entry) => {
+    const p =
+      typeof entry === 'string'
+        ? entry.trim()
+        : entry && typeof entry === 'object'
+          ? String(entry.path || entry.artifact_path || entry.file || entry.primary_path || '').trim()
+          : '';
+    if (!p) return;
+    targetSet.add(normalizePathForCompare(p));
+    try {
+      if (existsSync(p)) targetSet.add(normalizePathForCompare(realpathSync(p)));
+    } catch {}
+    if (!isAbsolute(p)) {
+      const rel = p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+      if (rel) targetSuffixes.push(`/${process.platform === 'win32' ? rel.toLowerCase() : rel}`);
+    }
+  };
+  if (d.primary) addPath(primarySet, primarySuffixes, d.primary);
+  if (typeof d.primary_path === 'string') addPath(primarySet, primarySuffixes, d.primary_path);
+  if (typeof d.path === 'string') addPath(primarySet, primarySuffixes, d.path);
+  if (typeof d.file === 'string') addPath(primarySet, primarySuffixes, d.file);
+  for (const list of [d.items, d.artifacts, d.rendered_artifacts, d.files]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) addPath(itemSet, itemSuffixes, entry);
+  }
+  return { primarySet, itemSet, primarySuffixes, itemSuffixes };
+}
+
+function scoreFinalRenderArtifact(art, idx = 0, latestRenderCtx = null) {
   let score = 0;
   const ext = String(art?.ext || extname(art?.filename || art?.path || '')).toLowerCase();
   const isVideo = art?.kind === 'video' || SAFE_VIDEO_EXTS.has(ext);
@@ -5451,6 +5653,32 @@ function scoreFinalRenderArtifact(art, idx = 0) {
   } else if (src === 'Visual QA') score += 200;
   else if (src === 'A/B Compare') score += 120;
   else if (src === 'Visual A/B') score += 80;
+
+  if (latestRenderCtx && art?.path) {
+    const normArt = normalizePathForCompare(art.path);
+    const normArtSlash = normArt.replace(/\\/g, '/');
+    let realNormArt = '';
+    try {
+      realNormArt = normalizePathForCompare(realpathSync(art.path));
+    } catch {}
+    const realNormSlash = realNormArt.replace(/\\/g, '/');
+    const matchesSuffix = (suffixes) =>
+      Array.isArray(suffixes) &&
+      suffixes.some((sfx) => normArtSlash.endsWith(sfx) || (realNormSlash && realNormSlash.endsWith(sfx)));
+    if (
+      latestRenderCtx.primarySet.has(normArt) ||
+      (realNormArt && latestRenderCtx.primarySet.has(realNormArt)) ||
+      matchesSuffix(latestRenderCtx.primarySuffixes)
+    ) {
+      score += 220;
+    } else if (
+      latestRenderCtx.itemSet.has(normArt) ||
+      (realNormArt && latestRenderCtx.itemSet.has(realNormArt)) ||
+      matchesSuffix(latestRenderCtx.itemSuffixes)
+    ) {
+      score += 140;
+    }
+  }
 
   const text = `${art?.filename || ''} ${art?.label || ''}`.toLowerCase();
   if (/\b(final|master|export|output|render|hero|preview|showcase|deliverable|champion|overview|demo)\b/.test(text)) {
@@ -5480,8 +5708,11 @@ export function buildFinalRender(runId, artifacts, opts = {}) {
   });
   if (safeList.length === 0) return null;
 
+  const latestFinalRenderEv = opts?.latestFinalRenderEv || null;
+  const latestRenderCtx = latestFinalRenderEv ? extractLatestRenderPathSets(latestFinalRenderEv) : null;
+
   const ranked = safeList
-    .map((art, idx) => ({ art, score: scoreFinalRenderArtifact(art, idx), idx }))
+    .map((art, idx) => ({ art, score: scoreFinalRenderArtifact(art, idx, latestRenderCtx), idx }))
     .sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       const mtDiff = Number(b.art.mtime_ms || 0) - Number(a.art.mtime_ms || 0);
@@ -5508,7 +5739,6 @@ export function buildFinalRender(runId, artifacts, opts = {}) {
   const primary = items[0];
   if (!primary) return null;
 
-  const latestFinalRenderEv = opts?.latestFinalRenderEv || null;
   const isDone = Boolean(opts?.isDone);
   const inJuryReviewPhase = Boolean(opts?.inJuryReviewPhase);
   const roundCount = Number(opts?.roundCount || 0);
@@ -5658,16 +5888,34 @@ function resolveWritableRunDir(runId) {
   }
 }
 
+function cloneJuryNotesList(list) {
+  return list.map((n) => ({
+    ...n,
+    attachments: Array.isArray(n.attachments) ? n.attachments.map((a) => (a && typeof a === 'object' ? { ...a } : a)) : [],
+  }));
+}
+
 function readJuryNotesRaw(runDir) {
   if (!runDir || typeof runDir !== 'string') return [];
   const notesPath = join(runDir, 'jury_notes.jsonl');
-  if (!existsSync(notesPath) || !isInsideDir(runDir, notesPath)) return [];
+  const k = statKey(notesPath);
+  if (!k) {
+    _juryNotesCache.delete(notesPath);
+    return [];
+  }
+  const cached = _juryNotesCache.get(notesPath);
+  const recentWrite = Math.abs(Date.now() - statKeyMtime(k)) < 2000;
+  if (cached && cached.k === k && !recentWrite) {
+    return cloneJuryNotesList(cached.notes);
+  }
+  if (!isInsideDir(runDir, notesPath)) return [];
   let raw = '';
   try {
     const st = statSync(notesPath);
     if (!st.isFile() || st.size > 8 * 1024 * 1024) return [];
     raw = readFileSync(notesPath, 'utf8');
   } catch {
+    _juryNotesCache.delete(notesPath);
     return [];
   }
   const byId = new Map();
@@ -5711,7 +5959,9 @@ function readJuryNotesRaw(runDir) {
           : new Date().toISOString(),
     });
   }
-  return Array.from(byId.values());
+  const notes = Array.from(byId.values());
+  _juryNotesCache.set(notesPath, { k, notes });
+  return cloneJuryNotesList(notes);
 }
 
 function toPublicJuryNote(note) {
@@ -5919,12 +6169,32 @@ export function addJuryNote(runId, payload = {}) {
       status: 'queued',
       created_at: new Date().toISOString(),
     };
-    appendFileSync(join(runDir, 'jury_notes.jsonl'), `${JSON.stringify(noteRecord)}\n`, 'utf8');
+    const notesPath = join(runDir, 'jury_notes.jsonl');
+    let needsLeadingNewline = false;
+    if (existsSync(notesPath)) {
+      let checkFd = -1;
+      try {
+        checkFd = openSync(notesPath, 'r');
+        const nst = fstatSync(checkFd);
+        if (nst.size > 0) {
+          const lastByte = Buffer.allocUnsafe(1);
+          if (readSync(checkFd, lastByte, 0, 1, nst.size - 1) === 1 && lastByte[0] !== 0x0a) {
+            needsLeadingNewline = true;
+          }
+        }
+      } catch {
+        // ignore check errors and fall back to plain append
+      } finally {
+        if (checkFd !== -1) { try { closeSync(checkFd); } catch {} }
+      }
+    }
+    appendFileSync(notesPath, `${needsLeadingNewline ? '\n' : ''}${JSON.stringify(noteRecord)}\n`, 'utf8');
   } catch {
     cleanupSavedAttachments();
     return { ok: false, status: 500, error: 'note_write_failed', message: 'Failed to persist Jury note.' };
   }
 
+  _juryNotesCache.delete(join(runDir, 'jury_notes.jsonl'));
   _snapshotCache.delete(targetRunId);
   _continuousChatCache.clear();
 
@@ -5982,6 +6252,7 @@ export function deleteJuryNote(runId, noteId) {
     }
   }
 
+  _juryNotesCache.delete(join(runDir, 'jury_notes.jsonl'));
   _snapshotCache.delete(targetRunId);
   _continuousChatCache.clear();
 
@@ -6300,6 +6571,11 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   const nextGoalCard = snap.goal_card
     ? {
         ...snap.goal_card,
+        subtitle:
+          typeof snap.goal_card.subtitle === 'string' && /\bIn progress$/i.test(snap.goal_card.subtitle.trim())
+            ? snap.goal_card.subtitle.trim().replace(/\bIn progress$/i, 'Cancelled')
+            : snap.goal_card.subtitle,
+        is_pending: false,
         queued_requests: Array.isArray(snap.goal_card.queued_requests) ? snap.goal_card.queued_requests : [],
       }
     : snap.goal_card;
@@ -6351,7 +6627,9 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   };
 
   nextSnap.etag = createHash('sha256')
-    .update(`${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}|0|${nextJury.current_run_ready ? 1 : 0}`)
+    .update(
+      `${snap.etag || ''}|cancelled|${cancelTs || ''}|${cleanedAgents.length}|0|${nextJury.current_run_ready ? 1 : 0}|${nextGoalCard?.is_pending ? 1 : 0}|${nextGoalCard?.subtitle || ''}`
+    )
     .digest('hex')
     .slice(0, 20);
   return nextSnap;
@@ -6369,6 +6647,9 @@ function buildRawRunSnapshot(runId) {
 
   const cached = _snapshotCache.get(runId);
   if (cached && cached.evStKey === evStKey && cached.snap.status !== 'running' && !cached.snap.needs_user_count) {
+    if (!cached.dependsOnParentTk) {
+      return cached.snap;
+    }
     const cachedParentPath =
       cached.parentConvId && isValidConvId(cached.parentConvId)
         ? join(BRAIN_DIR, cached.parentConvId, '.system_generated', 'logs', 'transcript.jsonl')
@@ -7036,6 +7317,16 @@ function buildRawRunSnapshot(runId) {
   });
   const previousJuryRuns = [];
 
+  const lastEvTs = events.at(-1)?.ts || '';
+  const stateUpdMs = state.updated_at ? Date.parse(state.updated_at) : 0;
+  const lastEvMs = lastEvTs ? Date.parse(lastEvTs) : 0;
+  const latestRunUpdatedAt =
+    parentCancel.ts ||
+    (Number.isFinite(lastEvMs) && lastEvMs > (Number.isFinite(stateUpdMs) ? stateUpdMs : 0)
+      ? lastEvTs
+      : state.updated_at || lastEvTs) ||
+    startedAtIso;
+
   const snapshot = {
     run_id: runId,
     parent_conversation_id: parentConvId,
@@ -7063,7 +7354,7 @@ function buildRawRunSnapshot(runId) {
       active_agents_count: runningAgents.length,
       total_agents_count: agents.length,
       started_at: startedAtIso,
-      updated_at: parentCancel.ts || state.updated_at || events.at(-1)?.ts || startedAtIso,
+      updated_at: latestRunUpdatedAt,
       elapsed_s: wallSeconds,
       wave: latestWaveEv,
     },
@@ -7103,11 +7394,15 @@ function buildRawRunSnapshot(runId) {
         goal_card.is_pending ? 1 : 0,
         agents.map(
           (a) =>
-            `${a.id}:${a.status}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.recovered_by_integrator ? 1 : 0}:${a.stalled ? 1 : 0}:${a.needs_user ? 1 : 0}:${a.needs_user_reason || ''}`
+            `${a.id}:${a.status}:${a.conversation_id || ''}:${a.model || ''}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.recovered_by_integrator ? 1 : 0}:${a.stalled ? 1 : 0}:${a.needs_user ? 1 : 0}:${a.needs_user_reason || ''}`
         ),
+        tasks.map((t) => `${t.id}:${t.status}:${t.recovered_by_integrator ? 1 : 0}:${t.mascot_key || ''}`),
         needsUserCount,
         phase_timings.map((p) => `${p.id}:${p.duration_s}`),
-        latestVerdicts.map((v) => `${v.judge}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}`),
+        latestVerdicts.map(
+          (v) =>
+            `${v.judge}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}:${v.conversation_id || ''}`
+        ),
         livePartialVerdicts.map((v) => `${v.judge}:${v.score}`),
         experimentLog.length,
         events.length,
@@ -7133,7 +7428,14 @@ function buildRawRunSnapshot(runId) {
     .digest('hex')
     .slice(0, 20);
 
-  _snapshotCache.set(runId, { key: snapKey, evStKey, parentConvId, parentTk, snap: snapshot });
+  _snapshotCache.set(runId, {
+    key: snapKey,
+    evStKey,
+    parentConvId,
+    parentTk,
+    dependsOnParentTk: Boolean(!artifactCancelled && !isDone),
+    snap: snapshot,
+  });
   return snapshot;
 }
 
@@ -7902,6 +8204,14 @@ export function getAgentChat(runId, agentId = '', convId = '') {
       return getAgentChat(targetRunId, targetAgentId, '');
     }
     return { exists: false, events: [], finalAnswer: '' };
+  }
+
+  if (typeof runId === 'string' && runId.startsWith('live_')) {
+    const liveConv = runId.slice(5);
+    if (!agentId && isValidConvId(liveConv)) {
+      const tr = readAgentTranscript(liveConv, 80);
+      if (tr.exists) return tr;
+    }
   }
 
   // Fallback for live single-run snapshots when convId was omitted

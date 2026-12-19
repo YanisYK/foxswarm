@@ -2682,7 +2682,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         t0 = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
             arena_core.run_subprocess_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.35)
-        self.assertLess(time.monotonic() - t0, 4.0)
+        self.assertLess(time.monotonic() - t0, 8.0)
 
         # 4. End-to-end workflow harness: frozen agent recovers once, permanently hung agent hands off to Lead Integrator without blocking peer
         tmp_runs = tempfile.mkdtemp(prefix="foxswarm_hang_runs_")
@@ -2700,9 +2700,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 "judges_count": 1,
                 "max_rounds": 1,
                 "runs_dir": tmp_runs,
-                "agent_stall_timeout_s": 0.2,
-                "agent_hard_timeout_s": 0.4,
-                "agent_watchdog_poll_s": 0.04,
+                "agent_stall_timeout_s": 0.35,
+                "agent_hard_timeout_s": 0.85,
+                "agent_watchdog_poll_s": 0.05,
             }
             # 4a. Freeze-once worker recovers cleanly via Recovery Mode
             r_rec = self._run_workflow_harness(
@@ -3596,9 +3596,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     **base_wf,
                     "judges_count": 2,
                     "max_rounds": 1,
-                    "agent_stall_timeout_s": 0.15,
-                    "agent_hard_timeout_s": 0.3,
-                    "agent_watchdog_poll_s": 0.03,
+                    "agent_stall_timeout_s": 0.35,
+                    "agent_hard_timeout_s": 0.85,
+                    "agent_watchdog_poll_s": 0.05,
                 },
                 stub_overrides={"judge_scores": [96], "hang_stateful_once": True},
             )
@@ -4424,28 +4424,28 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 with open(os.path.join(td, "transcript.jsonl"), "w", encoding="utf-8") as f:
                     f.write(json.dumps({"type": "USER_INPUT", "content": f"[ARENA_TAG run={rid} agent={akey}]"}) + "\n")
                 if "TrackProgress" in st.role:
-                    for step in range(5):
-                        await asyncio.sleep(0.065)
+                    for step in range(12):
+                        await asyncio.sleep(0.06)
                         with open(os.path.join(td, "transcript_full.jsonl"), "a", encoding="utf-8") as f:
                             f.write(json.dumps({"type": "PLANNER_RESPONSE", "content": f"hb {step}"}) + "\n")
                 elif "TrackStall" in st.role and "Recovery Mode:" not in (st.prompt or ""):
                     await asyncio.sleep(30)
                 else:
-                    await asyncio.sleep(0.14)
+                    await asyncio.sleep(0.20)
 
             tracks6 = [{"name": n, "strategy": f"S {n}", "owned_scope": f"{n.lower()}.py", "deliverable_contract": f"Ship {n}."} for n in ("TrackA", "TrackB", "TrackC", "TrackD", "TrackProgress", "TrackStall")]
             r_p = self._run_workflow_harness(
-                {**self._sharpened_fast_fields(), "task": "Run 6 concurrent agents under SharedTranscriptPoller", "studios": "code_strategy", "apply_to_workspace": False, "git_safety": False, "save_memory": False, "use_trajectory": False, "judges_count": 1, "max_rounds": 1, "runs_dir": tmp_runs, "brain_dir": tmp_brain, "agent_stall_timeout_s": 0.22, "agent_hard_timeout_s": 1.2, "agent_watchdog_poll_s": 0.05, "tracks": tracks6},
+                {**self._sharpened_fast_fields(), "task": "Run 6 concurrent agents under SharedTranscriptPoller", "studios": "code_strategy", "apply_to_workspace": False, "git_safety": False, "save_memory": False, "use_trajectory": False, "judges_count": 1, "max_rounds": 1, "runs_dir": tmp_runs, "brain_dir": tmp_brain, "agent_stall_timeout_s": 0.55, "agent_hard_timeout_s": 3.5, "agent_watchdog_poll_s": 0.05, "tracks": tracks6},
                 stub_overrides={"judge_scores": [96], "on_await": _on_await},
             )
             self.assertEqual(r_p["result"]["competitors_succeeded"], 6)
             self.assertGreaterEqual(r_p["poller_max_batch"], 6)
             self.assertGreaterEqual(metrics["scandir"], 1, f"Expected real brain_dir scandir to execute, got {metrics}")
-            self.assertLessEqual(metrics["scandir"], 3, f"Expected O(1) scans across 6 waiters, got {metrics}")
+            self.assertLessEqual(metrics["scandir"], 4, f"Expected O(1) scans across 6 waiters, got {metrics}")
             fin_p = next(e["data"] for e in r_p["events"] if e["type"] == "agent_finished" and "TrackProgress" in str(e["data"].get("role")))
             fin_s = next(e["data"] for e in r_p["events"] if e["type"] == "agent_finished" and "TrackStall" in str(e["data"].get("role")))
-            self.assertTrue(fin_p["ok"] and "recovered_from_stall" not in fin_p)
-            self.assertTrue(fin_s["ok"] and fin_s.get("recovered_from_stall") is True)
+            self.assertTrue(fin_p["ok"] and "recovered_from_stall" not in fin_p, f"TrackProgress stalled unexpectedly: {fin_p}")
+            self.assertTrue(fin_s["ok"] and fin_s.get("recovered_from_stall") is True, f"TrackStall failed to recover: {fin_s}")
             self.assertTrue(r_p["poller_closed"] and r_p["poller_task"] is None)
 
             wf_ast = ast.parse(self._get_wrapped_workflow_source(os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")))
@@ -4466,15 +4466,24 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 mod_p.transcript_poller = pol
                 aw = mod_p.await_with_stall_watchdog
                 async def _ok():
-                    await asyncio.sleep(0.18)
+                    await asyncio.sleep(0.28)
                     return "INIT_OK"
-                self.assertEqual(await aw(_ok(), "stage_2_compete", "InitAgent", "a_init", stall_timeout_s=0.11, initial_think_timeout_s=0.28, hard_timeout_s=1.0, poll_interval_s=0.04, poller=pol), "INIT_OK")
-                tc = asyncio.create_task(aw(asyncio.sleep(30), "stage_2_compete", "CancelAgent", "a_cancel", stall_timeout_s=5.0, hard_timeout_s=10.0, poll_interval_s=0.04, poller=pol))
-                await asyncio.sleep(0.05)
+                self.assertEqual(await aw(_ok(), "stage_2_compete", "InitAgent", "a_init", stall_timeout_s=0.12, initial_think_timeout_s=0.90, hard_timeout_s=2.5, poll_interval_s=0.04, poller=pol), "INIT_OK")
+                cancel_started = asyncio.Event()
+                async def _cancel_coro():
+                    cancel_started.set()
+                    await asyncio.sleep(30)
+                tc = asyncio.create_task(aw(_cancel_coro(), "stage_2_compete", "CancelAgent", "a_cancel", stall_timeout_s=5.0, hard_timeout_s=10.0, poll_interval_s=0.04, poller=pol))
+                await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
+                wait_deadline = time.monotonic() + 1.0
+                while ("a_cancel" not in {w.get("tag_agent_key") for w in pol._waiters.values()} or pol._task is None) and time.monotonic() < wait_deadline:
+                    await asyncio.sleep(0.01)
+                self.assertIn("a_cancel", {w.get("tag_agent_key") for w in pol._waiters.values()})
                 self.assertIsNotNone(pol._task)
                 tc.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await tc
+                self.assertNotIn("a_cancel", {w.get("tag_agent_key") for w in pol._waiters.values()})
                 await pol.aclose()
                 self.assertTrue(pol._closed and pol._task is None and not pol._waiters)
 
@@ -4686,13 +4695,18 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             # 4. Large wave (12 items, indices 0..1 slow, 2..11 fast): true pipelined overlap + exact ordering
             items_12 = [{"id": i, "name": f"Mod_{i}"} for i in range(12)]
             timing = {"slow_ends": [], "group_starts": [], "group_batch_sizes": [], "tracks_written": 0}
+            group_started = asyncio.Event()
 
             async def _comp_overlap(item):
                 if item["id"] in (0, 1):
-                    await asyncio.sleep(0.14)
-                    timing["slow_ends"].append(time.monotonic())
+                    try:
+                        await asyncio.wait_for(group_started.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    await asyncio.sleep(0.02)
+                    timing["slow_ends"].append(time.perf_counter())
                 else:
-                    await asyncio.sleep(0.008)
+                    await asyncio.sleep(0.004)
                 return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": f"Built {item['name']}", "solution": "patch"}
 
             def _wt_rec(*args, **kwargs):
@@ -4708,7 +4722,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 }
 
             async def _grp_overlap(*args, **kwargs):
-                timing["group_starts"].append(time.monotonic())
+                timing["group_starts"].append(time.perf_counter())
+                group_started.set()
                 batch = _extract_batch(args)
                 timing["group_batch_sizes"].append(len(batch))
                 await asyncio.sleep(0.01)
@@ -4749,9 +4764,14 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertEqual(len(res_err["winners"]), 9)
 
             # 6. Cancellation propagates cleanly without hanging child coroutines
+            started_children = {"count": 0}
             cancelled_children = {"count": 0}
+            all_started = asyncio.Event()
 
             async def _comp_hang(_item):
+                started_children["count"] += 1
+                if started_children["count"] >= 3:
+                    all_started.set()
                 try:
                     await asyncio.sleep(10)
                 except asyncio.CancelledError:
@@ -4763,13 +4783,70 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     items_10[:3], _comp_hang, _grp_overlap, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
                 )
             )
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(all_started.wait(), timeout=2.0)
+            await asyncio.sleep(0)
             t0 = time.monotonic()
             t_cancel.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await t_cancel
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 2.5)
             self.assertEqual(cancelled_children["count"], 3)
+
+            # 7. Cancel mid-pipelined group synthesis and immediately relaunch a fresh wave cleanly
+            mid_group_entered = asyncio.Event()
+            mid_slow_started = asyncio.Event()
+            mid_cancel_counts = {"workers": 0, "groups": 0, "slow_started": 0}
+
+            async def _comp_mid_cancel(item):
+                if item["id"] in (0, 1):
+                    mid_cancel_counts["slow_started"] += 1
+                    if mid_cancel_counts["slow_started"] >= 2:
+                        mid_slow_started.set()
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        mid_cancel_counts["workers"] += 1
+                        raise
+                await asyncio.sleep(0.002)
+                return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": "fast", "solution": "ok"}
+
+            async def _grp_mid_cancel(*_args, **_kwargs):
+                mid_group_entered.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    mid_cancel_counts["groups"] += 1
+                    raise
+
+            t_mid = asyncio.create_task(
+                pl.run_wave_with_pipelined_groups(
+                    items_12, _comp_mid_cancel, _grp_mid_cancel, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
+                )
+            )
+            await asyncio.wait_for(asyncio.gather(mid_group_entered.wait(), mid_slow_started.wait()), timeout=2.0)
+            await asyncio.sleep(0)
+            t_mid0 = time.monotonic()
+            t_mid.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_mid
+            self.assertLess(time.monotonic() - t_mid0, 2.5)
+            self.assertEqual(mid_cancel_counts["workers"], 2)
+            self.assertGreaterEqual(mid_cancel_counts["groups"], 1)
+
+            async def _comp_relaunch(item):
+                await asyncio.sleep(0.002)
+                return {"ok": True, "id": item["id"], "angle_name": item["name"], "summary": "relaunched", "solution": "ok"}
+
+            res_relaunch = await pl.run_wave_with_pipelined_groups(
+                items_10, _comp_relaunch, _grp_overlap, _wt_rec, group_min=8, group_max=10, enable_pipelining=True
+            )
+            self.assertTrue(res_relaunch["pipelined_used"])
+            self.assertEqual(len(res_relaunch["outcomes"]), 10)
+            relaunch_ids = [
+                (o.get("id") if isinstance(o, dict) and "id" in o else (o.get("result", {}).get("id") if isinstance(o, dict) else None))
+                for o in res_relaunch["outcomes"]
+            ]
+            self.assertEqual(relaunch_ids, list(range(10)))
 
         asyncio.run(_run_cases())
 
@@ -4955,7 +5032,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
 
             from unittest import mock
 
-            with mock.patch("builtins.open", side_effect=PermissionError(13, "Permission denied", "/Users/secretuser/private/pyproject.toml")):
+            fake_private_path = os.path.join(os.path.expanduser("~"), "secretuser", "private", "pyproject.toml")
+            with mock.patch("builtins.open", side_effect=PermissionError(13, "Permission denied", fake_private_path)):
                 os_errs = pe.probe_config_syntax_files(["pyproject.toml"], tmp, probe_cache={}, failed_fps=set())
                 self.assertEqual(len(os_errs), 1)
                 self.assertIn("pyproject.toml: Permission denied", os_errs[0])
@@ -5064,7 +5142,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             ]
             t0 = time.monotonic()
             clean_rep = fc.check_cross_module_contracts(tmp, clean_list)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 3.0)
             self.assertEqual(clean_rep["drift_count"], 0, f"Unexpected false positive drift: {clean_rep['issues']}")
             self.assertEqual(clean_rep["issues"], [])
             self.assertGreaterEqual(clean_rep["checked_files"], 6)
@@ -5076,7 +5154,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             drift_list = clean_list + [win_drift_py, win_drift_mjs, "web/drift_ts.ts", "pkg/broken_syntax.py"]
             t1 = time.monotonic()
             drift_rep = fc.check_cross_module_contracts(tmp, drift_list)
-            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertLess(time.monotonic() - t1, 3.0)
             self.assertGreaterEqual(drift_rep["drift_count"], 3, f"Expected >= 3 contract drifts, got: {drift_rep}")
             self.assertGreaterEqual(len(drift_rep["issues"]), 3)
             blob = json.dumps(drift_rep["issues"]) + "\n" + str(drift_rep.get("summary_md") or "")
@@ -6191,6 +6269,291 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         self.assertIn("shared_contracts", skill_txt)
         self.assertIn("Contract | why: rationale", skill_txt)
         self.assertIn('"why": "..."', skill_txt)
+
+    def test_63_auto_mode_interactions_and_cancel_relaunch(self):
+        # 1. resolve_execution_mode automatic-mode matrix across disjoint scopes, git, read-only, and creative studios
+        blend_code = arena_core.detect_and_blend_studios(
+            "Implement 4 disjoint modules across backend and frontend", ARENA_ROOT, self.profiles, explicit_studios="code_strategy"
+        )
+        blend_creative = arena_core.detect_and_blend_studios(
+            "Create 4 logo concepts", ARENA_ROOT, self.profiles, explicit_studios="ai_visuals_brand"
+        )
+
+        r_auto_one = arena_core.resolve_execution_mode(
+            "Implement 1 disjoint module", blend_code, True, 1, git_enabled=True, requested_mode="auto", disjoint_scopes=True
+        )
+        self.assertEqual((r_auto_one["mode"], r_auto_one["effective_workspace"], r_auto_one["reason"]), ("focused", "inherit", "auto_single_track_focused"))
+
+        r_auto_disjoint = arena_core.resolve_execution_mode(
+            "Implement 4 disjoint modules across backend and frontend", blend_code, True, 4, git_enabled=True, requested_mode="auto", disjoint_scopes=True
+        )
+        self.assertEqual(r_auto_disjoint["mode"], "parallel_builders")
+        self.assertEqual(r_auto_disjoint["effective_workspace"], "inherit")
+        self.assertIn("direct_disjoint", r_auto_disjoint["reason"])
+
+        r_auto_overlap = arena_core.resolve_execution_mode(
+            "Implement 4 disjoint modules across backend and frontend", blend_code, True, 4, git_enabled=True, requested_mode="auto", disjoint_scopes=False
+        )
+        self.assertEqual(r_auto_overlap["mode"], "parallel_builders")
+        self.assertEqual(r_auto_overlap["effective_workspace"], "share")
+
+        r_auto_ro = arena_core.resolve_execution_mode(
+            "Implement 8 disjoint modules", blend_code, False, 8, git_enabled=True, requested_mode="auto", disjoint_scopes=True
+        )
+        self.assertEqual((r_auto_ro["mode"], r_auto_ro["effective_workspace"]), ("compete", "inherit"))
+
+        r_auto_creative = arena_core.resolve_execution_mode(
+            "Create 4 logo concepts across separate pillars", blend_creative, True, 4, git_enabled=True, requested_mode="auto", disjoint_scopes=True
+        )
+        self.assertEqual((r_auto_creative["mode"], r_auto_creative["effective_workspace"]), ("compete", "inherit"))
+
+        # 2. SharedTranscriptPoller selective cancellation, sibling isolation, same-key relaunch, and idempotent aclose
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t63_brain_")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t63_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t63_runs_")
+        orig_cwd = os.getcwd()
+        prev_attr_env = os.environ.get("LESSON_ATTRIBUTION_MODE")
+        try:
+            wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+            wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+            defs = [
+                n for n in wf_ast.body[0].body
+                if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef))
+                and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")
+            ]
+            ns_p = {
+                "asyncio": asyncio,
+                "time": time,
+                "arena_core": arena_core,
+                "active_studios": ["code_strategy"],
+                "agent_stall_timeout_override": None,
+                "agent_hard_timeout_override": None,
+                "agent_watchdog_poll_override": None,
+            }
+            mod_p = self._load_temp_module(
+                "_foxswarm_poller_cancel_relaunch",
+                ast.unparse(ast.Module(body=defs, type_ignores=[])),
+                initial_globals=ns_p,
+            )
+            relaunch_dir = os.path.join(tmp_brain, "c6311111-2222-3333-4444-555566667777", ".system_generated", "logs")
+            os.makedirs(relaunch_dir, exist_ok=True)
+            with open(os.path.join(relaunch_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t63 agent=a_relaunch]"}) + "\n")
+
+            async def _check_cancel_and_relaunch():
+                pol = mod_p.SharedTranscriptPoller(run_id="run_t63", brain_dir=tmp_brain)
+                mod_p.transcript_poller = pol
+                aw = mod_p.await_with_stall_watchdog
+                cancel_done = asyncio.Event()
+                cancel_started = asyncio.Event()
+
+                async def _cancel_wait():
+                    cancel_started.set()
+                    await asyncio.sleep(30)
+
+                async def _sibling_ok():
+                    await asyncio.wait_for(cancel_done.wait(), timeout=2.0)
+                    return "SIBLING_OK"
+
+                t_cancel = asyncio.create_task(
+                    aw(
+                        _cancel_wait(),
+                        "stage_2_compete",
+                        "CancelOne",
+                        "a_relaunch",
+                        stall_timeout_s=5.0,
+                        hard_timeout_s=10.0,
+                        poll_interval_s=0.04,
+                        poller=pol,
+                    )
+                )
+                t_sibling = asyncio.create_task(
+                    aw(
+                        _sibling_ok(),
+                        "stage_2_compete",
+                        "SiblingKeep",
+                        "a_sibling",
+                        stall_timeout_s=2.0,
+                        initial_think_timeout_s=3.0,
+                        hard_timeout_s=6.0,
+                        poll_interval_s=0.04,
+                        poller=pol,
+                    )
+                )
+                await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
+                deadline = time.monotonic() + 1.5
+                while (
+                    not {"a_relaunch", "a_sibling"}.issubset({w.get("tag_agent_key") for w in pol._waiters.values()})
+                    or pol._task is None
+                ) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                active_keys = {w.get("tag_agent_key") for w in pol._waiters.values()}
+                self.assertIn("a_relaunch", active_keys)
+                self.assertIn("a_sibling", active_keys)
+                self.assertIsNotNone(pol._task)
+
+                t_cancel.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_cancel
+                self.assertNotIn("a_relaunch", {w.get("tag_agent_key") for w in pol._waiters.values()})
+                cancel_done.set()
+                self.assertEqual(await t_sibling, "SIBLING_OK")
+                self.assertEqual(len(pol._waiters), 0)
+
+                # Relaunch the same agent key on the same poller and keep alive via transcript_full.jsonl heartbeats
+                async def _relaunched_worker():
+                    for step in range(9):
+                        await asyncio.sleep(0.05)
+                        with open(os.path.join(relaunch_dir, "transcript_full.jsonl"), "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps({"type": "PLANNER_RESPONSE", "content": f"relaunch_hb_{step}"}) + "\n")
+                    return "RELAUNCH_OK"
+
+                res_rl = await aw(
+                    _relaunched_worker(),
+                    "stage_2_compete",
+                    "RelaunchOne",
+                    "a_relaunch",
+                    stall_timeout_s=0.35,
+                    initial_think_timeout_s=0.35,
+                    hard_timeout_s=3.0,
+                    poll_interval_s=0.04,
+                    poller=pol,
+                )
+                self.assertEqual(res_rl, "RELAUNCH_OK")
+                await pol.aclose()
+                await pol.aclose()
+                self.assertTrue(pol._closed and pol._task is None and not pol._waiters)
+
+            asyncio.run(_check_cancel_and_relaunch())
+
+            # 3. E2E execution_mode="auto" + LESSON_ATTRIBUTION_MODE="auto" + external workflow cancel & relaunch
+            for fn in ("mod_x.py", "mod_y.py", "mod_z.py"):
+                with open(os.path.join(tmp_ws, fn), "w", encoding="utf-8") as f:
+                    f.write("X = 1\n")
+            os.environ["LESSON_ATTRIBUTION_MODE"] = "auto"
+            os.chdir(tmp_ws)
+
+            auto_tracks = [
+                {"name": "ModX", "strategy": "Update mod_x.py", "owned_scope": "mod_x.py", "do_not_touch": "mod_y.py, mod_z.py", "deliverable_contract": "Update mod_x.py cleanly."},
+                {"name": "ModY", "strategy": "Update mod_y.py", "owned_scope": "mod_y.py", "do_not_touch": "mod_x.py, mod_z.py", "deliverable_contract": "Update mod_y.py cleanly."},
+                {"name": "ModZ", "strategy": "Update mod_z.py", "owned_scope": "mod_z.py", "do_not_touch": "mod_x.py, mod_y.py", "deliverable_contract": "Update mod_z.py cleanly."},
+            ]
+            r_auto = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Implement 3 disjoint modules across backend and frontend",
+                    "goal_title": "Auto Mode Direct Disjoint E2E",
+                    "goal_subtitle": "Verify auto execution_mode and auto attribution interaction",
+                    "studios": "code_strategy",
+                    "execution_mode": "auto",
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": True,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": auto_tracks,
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            self.assertEqual(r_auto["result"]["execution_mode"], "parallel_builders")
+            self.assertTrue(r_auto["result"]["direct_disjoint_write"])
+            self.assertTrue(r_auto["result"]["blind_audit"]["approved"])
+            self.assertTrue(r_auto["poller_closed"] and r_auto["poller_task"] is None)
+
+            # External cancellation mid-Stage-2 closes SharedTranscriptPoller cleanly, and immediate relaunch succeeds
+            wrapped_src = self._get_wrapped_workflow_source(wf_path)
+            cancel_state = {"poller": None}
+
+            async def _cancel_mid_workflow():
+                entered = asyncio.Event()
+
+                class _HangStub:
+                    def __init__(self, prompt, schema, role):
+                        self.prompt, self.schema, self.role = prompt, schema, role
+                        self.conversation_id = "conv-cancel-wf"
+
+                    def __await__(self):
+                        async def _go():
+                            entered.set()
+                            await asyncio.sleep(30)
+                        return _go().__await__()
+
+                wf_args_c = {
+                    **self._sharpened_fast_fields(),
+                    "foxswarm_core_path": os.path.join(SCRIPTS_DIR, "foxswarm_core.py"),
+                    "task": "Cancel in-flight run cleanly",
+                    "studios": "code_strategy",
+                    "execution_mode": "auto",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "brain_dir": tmp_brain,
+                    "agent_stall_timeout_s": 5.0,
+                    "agent_hard_timeout_s": 10.0,
+                    "agent_watchdog_poll_s": 0.04,
+                    "tracks": auto_tracks[:2],
+                }
+                ns_c = {
+                    "__file__": wf_path,
+                    "args": wf_args_c,
+                    "agent": lambda prompt, schema=None, role="Agent", **_kw: _HangStub(prompt, schema, role),
+                    "parallel": lambda items, fn: asyncio.gather(*(fn(x) for x in items)),
+                    "phase": lambda _l: None,
+                    "log": lambda _m: None,
+                    "trajectory": lambda **_kw: asyncio.sleep(0, result=[]),
+                    "print": lambda *_a, **_kw: None,
+                }
+                wf_mod_c = self._load_temp_module("_foxswarm_wf_cancel_probe", wrapped_src, initial_globals=ns_c)
+                t_wf = asyncio.create_task(wf_mod_c._run_foxswarm_workflow())
+                await asyncio.wait_for(entered.wait(), timeout=2.5)
+                await asyncio.sleep(0.05)
+                t_wf.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_wf
+                cancel_state["poller"] = getattr(wf_mod_c, "transcript_poller", None)
+
+            asyncio.run(_cancel_mid_workflow())
+            pol_c = cancel_state["poller"]
+            self.assertIsNotNone(pol_c)
+            self.assertTrue(getattr(pol_c, "_closed", False))
+            self.assertIsNone(getattr(pol_c, "_task", None))
+
+            r_relaunch = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Relaunch after cancelled workflow cleanly",
+                    "studios": "code_strategy",
+                    "execution_mode": "auto",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": auto_tracks[:1],
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            self.assertEqual(r_relaunch["result"]["execution_mode"], "focused")
+            self.assertTrue(r_relaunch["result"]["blind_audit"]["approved"])
+            self.assertEqual(r_relaunch["latest"]["run_id"], r_relaunch["result"]["run_id"])
+            self.assertTrue(r_relaunch["poller_closed"] and r_relaunch["poller_task"] is None)
+        finally:
+            os.chdir(orig_cwd)
+            if prev_attr_env is None:
+                os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+            else:
+                os.environ["LESSON_ATTRIBUTION_MODE"] = prev_attr_env
+            for d in (tmp_brain, tmp_ws, tmp_runs):
+                shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

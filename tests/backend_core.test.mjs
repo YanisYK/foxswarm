@@ -3421,7 +3421,8 @@ describe('FoxSwarm v29 - 8 lifecycles, cancel->relaunch recovery & 300px viewpor
     ok(/@media\s*\(max-width:\s*360px\)[\s\S]*\.player-row\.sub:has\(#gScopeControl:not\(\.hidden\)\)\s+\.graph-sub-controls\s*\{[^}]*display:\s*grid/s.test(css));
     ok(/@media\s*\(max-width:\s*360px\)[\s\S]*\.tabs[\s\S]*gap:\s*14px/s.test(css));
     ok(/@container\s+jurycard\s*\(max-width:\s*255px\)/s.test(css));
-    ok(/\.hero-card[\s\S]*:focus-visible/s.test(css) && /\.overview-members-link[\s\S]*:focus-visible/s.test(css));
+    ok(/\.hero-card[\s\S]*:focus-visible/s.test(css) && /\.fr-video[\s\S]*:focus-visible/s.test(css));
+    eq(css.includes('.overview-members-link'), false, 'dead .overview-members-link selector removed');
     ok(css.includes('.g-cluster-stat.is-tight') && /@media\s*\(prefers-reduced-motion:\s*reduce\)/.test(css));
     ['isAgentActivelyRunning', 'isNewLaunchTransition', 'effectiveTaskStatus'].forEach((t) => ok(appJs.includes(t) && bun.includes(t), t));
     ['maxSafeRx', 'isUltraNarrow', 'newLaunchInChat', 'reset()'].forEach((t) => ok(graphJs.includes(t) && bun.includes(t), t));
@@ -9246,5 +9247,1115 @@ describe('GOAL card phase groups & clickable mascot jump', () => {
     ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'bundle must stay < 4 MiB');
     eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'bundle must embed 23 WebP sprites');
     eq((bun.match(/data:video\/webm/g) || []).length, 0, 'bundle must embed 0 WebM payloads');
+  });
+});
+
+describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Jury, SSE & MCP hygiene', () => {
+  const mkTinyPng = () =>
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2XcAAAAASUVORK5CYII=',
+      'base64'
+    );
+
+  const findFreePortLocal = () =>
+    new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rejectPort);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => resolvePort(port));
+      });
+    });
+
+  const httpGetJsonLocal = (url) =>
+    new Promise((resolveReq, rejectReq) => {
+      const req = httpGet(url, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {}
+          resolveReq({ status: res.statusCode || 0, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', rejectReq);
+      req.setTimeout(5000, () => req.destroy(new Error('HTTP timeout')));
+    });
+
+  const stopChildLocal = async (child) => {
+    if (!child || child.exitCode !== null || child.killed) return;
+    try {
+      child.kill();
+    } catch {}
+    await Promise.race([
+      once(child, 'exit').catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    if (child.exitCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    }
+  };
+
+  it('(a) prevents cancelled-run resurrection, enforces exact task-ID cancellation, clears pending GOAL state, and supports live chat fallback', () => {
+    const convId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1';
+    const baseMs = Date.now() - 60000;
+    const isoAt = (offsetSec) => new Date(baseMs + offsetSec * 1000).toISOString();
+
+    // 1. Cancelled tournament MUST NOT resurrect on later USER_INPUT or later run_workflow
+    const run1Id = '20261219_150001_cancel_no_resurrect_a1';
+    writeTranscript(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Build widget</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(5),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: `"${run1Id}"` } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(6), status: 'DONE', content: `Background workflow started: ${convId}/task-1` },
+      { step_index: 4, type: 'GOAL_CANCELLED', created_at: isoAt(20), status: 'CANCELLED', content: 'Cancelled by user' },
+      { step_index: 5, type: 'USER_INPUT', created_at: isoAt(35), content: '<USER_REQUEST>Now do something else</USER_REQUEST>' },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(36),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"second run"' } }],
+      },
+    ]);
+
+    const resRun1 = core.detectParentTranscriptCancellation(convId, run1Id, baseMs + 5000);
+    assert.equal(resRun1.cancelled, true, 'cancelled Run 1 must remain cancelled after later USER_INPUT and run_workflow');
+
+    // 2. Rapid cancel -> relaunch of a NEWER Run 2 starting after cancelMs MUST clear pre-run cancellation
+    const run2Id = '20261219_150036_relaunch_clean_a2';
+    const resRun2 = core.detectParentTranscriptCancellation(convId, run2Id, baseMs + 36000);
+    assert.equal(resRun2.cancelled, false, 'newer Run 2 launched after prior cancel must not inherit stale cancel');
+
+    // 3. Exact task-ID matching & single-task kill immunity (task-10 must NOT cancel task-1 or live chat)
+    const taskConvId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa2';
+    const taskSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Run workflow</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"task exact check"' } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(3), status: 'DONE', content: `Started ${taskConvId}/task-1` },
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(8),
+        status: 'CANCELLED',
+        content: `Task id "${taskConvId}/task-10" was cancelled with result:\nStopped.`,
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        created_at: isoAt(9),
+        status: 'CANCELLED',
+        content: `Task "${taskConvId}/task-10" cancelled.`,
+      },
+    ];
+    writeTranscript(taskConvId, taskSteps);
+
+    const exactCheckNo = core.detectParentTranscriptCancellation(taskConvId, '20261219_150002_exact_tid', baseMs + 2000);
+    assert.equal(exactCheckNo.cancelled, false, 'cancelling task-10 must not cancel tracked task-1');
+
+    const liveTelem = core.extractLiveTranscriptTelemetry(taskSteps, { convId: taskConvId, isRunning: true });
+    assert.equal(liveTelem.isCancelled, false, 'single-task kill with status CANCELLED must not cancel whole live conversation');
+
+    // Now kill exact task-1 -> MUST cancel tracked workflow
+    writeTranscript(taskConvId, [
+      ...taskSteps,
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(12),
+        status: 'CANCELLED',
+        content: `Task id "${taskConvId}/task-1" was cancelled with result:\nStopped.`,
+      },
+    ]);
+    const exactCheckYes = core.detectParentTranscriptCancellation(taskConvId, '20261219_150002_exact_tid', baseMs + 2000);
+    assert.equal(exactCheckYes.cancelled, true, 'cancelling exact tracked task-1 must cancel the workflow');
+
+    // 4. applyCancelledStateToSnapshot clears goal_card.is_pending and rewrites In progress subtitle
+    const cancelRunId = '20261219_150010_goal_pending_cancel_a3';
+    const cancelConvId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa3';
+    const cancelRunDir = join(fakeRunsDir, cancelRunId);
+    mkdirSync(cancelRunDir, { recursive: true });
+    writeFileSync(
+      join(cancelRunDir, 'arena_state.json'),
+      JSON.stringify({
+        run_id: cancelRunId,
+        parent_conversation_id: cancelConvId,
+        raw_task: 'Can you help me build a fast dashboard?',
+        created_at: isoAt(10),
+        updated_at: isoAt(15),
+        status: 'running',
+      }),
+      'utf8'
+    );
+    writeFileSync(
+      join(cancelRunDir, 'live_events.jsonl'),
+      `${JSON.stringify({ ts: isoAt(10), type: 'run_started', data: { task: 'Can you help me build a fast dashboard?' } })}\n`,
+      'utf8'
+    );
+    writeTranscript(cancelConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(8), content: '<USER_REQUEST>Can you help me build a fast dashboard?</USER_REQUEST>' },
+      { step_index: 2, type: 'GOAL_CANCELLED', created_at: isoAt(18), status: 'CANCELLED', content: 'Stopped' },
+    ]);
+    const cancelledSnap = core.getRunSnapshot(cancelRunId);
+    assert.ok(cancelledSnap, 'cancelled run snapshot must resolve');
+    assert.equal(cancelledSnap.status, 'cancelled');
+    assert.equal(cancelledSnap.goal_card.is_pending, false, 'cancelled run must clear goal_card.is_pending');
+    assert.ok(!/In progress$/i.test(String(cancelledSnap.goal_card.subtitle || '')), 'cancelled subtitle must not end with In progress');
+
+    // 5. Fallback subagent task status without turnStartedAtIso maps paused/cancelled to pending (not done) + live_ chat fallback
+    const pausedParentCid = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa4';
+    const pausedChildCid = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa5';
+    writeTranscript(pausedChildCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(1), content: 'Inspect module' },
+      { step_index: 2, type: 'GOAL_CANCELLED', created_at: isoAt(4), status: 'CANCELLED', content: 'Stopped' },
+    ]);
+    writeTranscript(pausedParentCid, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(1),
+        model: 'Gemini 4',
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: '"Audit Worker"', TypeName: '"research"', Prompt: '"Inspect module"' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        created_at: isoAt(2),
+        status: 'DONE',
+        content: `Created the following subagent: {"conversationId":"${pausedChildCid}"}`,
+      },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: isoAt(10), content: 'Paused before completion.' },
+    ]);
+    const liveSnap = core.buildLiveConversationSnapshot(pausedParentCid);
+    assert.ok(liveSnap, 'live snapshot without USER_INPUT must still build');
+    const subTask = (liveSnap.tasks || []).find((t) => String(t.agent_role || '').includes('Audit Worker'));
+    assert.ok(subTask, 'fallback subagent task must be present');
+    assert.equal(subTask.status, 'pending', 'paused/cancelled fallback subagent task must map to pending, not done');
+
+    const liveChat = core.getAgentChat(`live_${pausedParentCid}`, '', '');
+    assert.ok(Array.isArray(liveChat?.events) && liveChat.events.length > 0, 'getAgentChat(live_<convId>, "", "") must load live transcript');
+  });
+
+  it('(b) validates cache freshness, >4.2MB step0 recovery, legacy run isolation, immediate pending subagent link & finished-run cache stability', () => {
+    const baseMs = Date.now() - 40000;
+    const isoAt = (offsetSec) => new Date(baseMs + offsetSec * 1000).toISOString();
+
+    // 1. ui_prefs cache resets cleanly when file is deleted
+    core.setUiPrefs({ hideInactive: true, graphView: 'network' });
+    assert.equal(core.getUiPrefs().hideInactive, true);
+    rmSync(fakePrefsFile, { force: true });
+    const afterDelete = core.getUiPrefs();
+    assert.equal(afterDelete.hideInactive, false, 'deleting ui_prefs.json must reset cached prefs to defaults');
+    assert.equal(afterDelete.graphView, 'steps');
+
+    // 2. Small transcript cache hits on repeat read, reflects immediate same-ms update, and stays separate from >256KB incremental cache
+    const smallConvId = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb1';
+    const smallPath = join(fakeBrainDir, smallConvId, '.system_generated', 'logs', 'transcript.jsonl');
+    writeTranscript(smallConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Initial small prompt</USER_REQUEST>' },
+    ]);
+    const r1 = core.readTranscriptStepsIncremental(smallPath);
+    const r2 = core.readTranscriptStepsIncremental(smallPath);
+    assert.equal(r1.parsedSteps.length, 1);
+    assert.equal(r2.mode, 'hit', 'repeat read of unchanged small transcript must hit internal small cache');
+    assert.equal(core.getTranscriptIncrementalCacheEntry(smallPath), null, 'small transcript must not pollute >256KB incremental cache');
+
+    const prevMtime = statSync(smallPath).mtime;
+    writeTranscript(smallConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Mutated small prompt</USER_REQUEST>' },
+    ]);
+    utimesSync(smallPath, prevMtime, prevMtime);
+    const r3 = core.readTranscriptStepsIncremental(smallPath);
+    assert.ok(String(r3.parsedSteps[0]?.content || '').includes('Mutated small prompt'), 'same-size same-mtime recent update must invalidate small cache via content hash');
+
+    // 3. >4.2MB truncated transcript with >8KB line 0 preserves started_at and goal_card.title
+    const bigConvId = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2';
+    const bigDir = join(fakeBrainDir, bigConvId, '.system_generated', 'logs');
+    mkdirSync(bigDir, { recursive: true });
+    const bigPath = join(bigDir, 'transcript.jsonl');
+    const startedIso = '2026-12-19T10:00:00.000Z';
+    const step0 = JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: startedIso,
+      extra_context: 'x'.repeat(9000),
+      content: '<USER_REQUEST>Huge transcript goal preserved past 6KB</USER_REQUEST>',
+    });
+    const fillerLine = `${JSON.stringify({
+      step_index: 1,
+      type: 'GENERIC',
+      created_at: isoAt(5),
+      status: 'DONE',
+      content: 'y'.repeat(16384),
+    })}\n`;
+    const tailStep = JSON.stringify({
+      step_index: 999,
+      type: 'PLANNER_RESPONSE',
+      created_at: isoAt(30),
+      model: 'Gemini 4',
+      content: 'Finished auditing huge transcript.',
+    });
+    writeFileSync(bigPath, `${step0}\n${fillerLine.repeat(270)}${tailStep}\n`, 'utf8');
+    assert.ok(statSync(bigPath).size > 4.2 * 1024 * 1024, 'fixture must exceed 4MB cap');
+
+    const bigSnap = core.buildLiveConversationSnapshot(bigConvId);
+    assert.ok(bigSnap, 'huge truncated transcript snapshot must build');
+    assert.equal(bigSnap.agents[0]?.started_at, startedIso, 'step0 lead started_at must survive >8KB line 0 on >4MB transcript');
+    assert.equal(bigSnap.live_bar?.started_at, startedIso, 'step0 live_bar started_at must survive >8KB line 0 on >4MB transcript');
+    assert.ok(String(bigSnap.goal_card?.title || '').includes('Huge transcript goal preserved'), 'step0 title must survive >8KB line 0');
+
+    // 4. Modern v5.8+ runs never leak across conversations + newly added legacy run is discovered without stale parent cache
+    const parentA = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb3';
+    const parentB = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb4';
+    const modernRunId = '20261219_151000_modern_owned_a_b3';
+    const modernDir = join(fakeRunsDir, modernRunId);
+    mkdirSync(modernDir, { recursive: true });
+    writeFileSync(
+      join(modernDir, 'arena_state.json'),
+      JSON.stringify({ run_id: modernRunId, parent_conversation_id: parentA, status: 'done', created_at: isoAt(5), updated_at: isoAt(10) }),
+      'utf8'
+    );
+    writeTranscript(parentB, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Unrelated chat B</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"legacy match task"' } }],
+      },
+    ]);
+    const scopedB1 = core.resolveRunsForConversation(parentB);
+    assert.equal(scopedB1.some((r) => r.run_id === modernRunId), false, 'v5.8+ run owned by parentA must never leak to parentB');
+
+    // Now add a legacy run (no parent_conversation_id) matching parentB's launch timestamp without touching parentB's transcript
+    const legacyRunId = '20261219_151002_legacy_match_b4';
+    const legacyDir = join(fakeRunsDir, legacyRunId);
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, 'arena_state.json'),
+      JSON.stringify({ run_id: legacyRunId, task: 'legacy match task', status: 'done', created_at: isoAt(5), updated_at: isoAt(9) }),
+      'utf8'
+    );
+    const scopedB2 = core.resolveRunsForConversation(parentB);
+    assert.equal(scopedB2.some((r) => r.run_id === legacyRunId), true, 'new legacy run must be discovered even when parent transcript statKey is unchanged');
+
+    // 5. Pending brain dir links immediately within 4s cache window + invalidates run ETag + finished run stays cached across parent churn
+    const linkParentCid = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb5';
+    const linkSubCid = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb6';
+    const linkRunId = '20261219_152000_pending_link_b5';
+    const linkRunDir = join(fakeRunsDir, linkRunId);
+    mkdirSync(linkRunDir, { recursive: true });
+    mkdirSync(join(fakeBrainDir, linkSubCid), { recursive: true }); // empty dir before transcript.jsonl exists
+    writeTranscript(linkParentCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Link subagent test</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: isoAt(1), model: 'Gemini 4', content: 'Launched tournament.' },
+    ]);
+    writeFileSync(
+      join(linkRunDir, 'arena_state.json'),
+      JSON.stringify({ run_id: linkRunId, parent_conversation_id: linkParentCid, task: 'Link subagent test', status: 'running', created_at: isoAt(1), updated_at: isoAt(2) }),
+      'utf8'
+    );
+    writeFileSync(
+      join(linkRunDir, 'live_events.jsonl'),
+      `${JSON.stringify({ ts: isoAt(2), type: 'agent_started', data: { agent_key: 'worker_1', role: 'Builder', stage_id: 's2_tournoi' } })}\n`,
+      'utf8'
+    );
+
+    const beforeLink = core.getRunSnapshot(linkRunId);
+    assert.ok(beforeLink);
+    const wBefore = beforeLink.agents.find((a) => a.id === 'worker_1');
+    assert.equal(wBefore?.conversation_id || null, null);
+
+    // Immediately create subagent transcript inside previously empty dir (within 4000ms cache TTL)
+    writeTranscript(linkSubCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(3), content: `[ARENA_TAG run=${linkRunId} agent=worker_1] Build now` },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: isoAt(4), model: 'Gemini 4', content: 'Building.' },
+    ]);
+    const afterLink = core.getRunSnapshot(linkRunId);
+    const wAfter = afterLink.agents.find((a) => a.id === 'worker_1');
+    assert.equal(wAfter?.conversation_id, linkSubCid, 'pending brain dir must link immediately without waiting for 4s brain index TTL');
+    assert.notEqual(afterLink.etag, beforeLink.etag, 'linking agent conversation_id must invalidate snapshot ETag');
+
+    // Mark run finished, warm cache, churn parent transcript -> finished snapshot ETag remains stable
+    appendFileSync(
+      join(linkRunDir, 'live_events.jsonl'),
+      `${JSON.stringify({ ts: isoAt(12), type: 'run_finished', data: { best_score: 94 } })}\n`,
+      'utf8'
+    );
+    const doneSnap1 = core.getRunSnapshot(linkRunId);
+    assert.equal(doneSnap1.status, 'done');
+    writeTranscript(linkParentCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Link subagent test</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: isoAt(12), content: 'All done, parent transcript updated right as run finished.' },
+    ]);
+    const doneSnap2 = core.getRunSnapshot(linkRunId);
+    assert.equal(doneSnap2.status, 'done');
+    assert.equal(doneSnap2.etag, doneSnap1.etag, 'finished run snapshot must stay cached and stable across unrelated parent transcript churn');
+  });
+
+  it('(c) prioritizes latest final_render_ready primary (including relative paths & files[]) and preserves Jury notes JSONL without trailing newline', () => {
+    const runId = '20261219_153000_jury_render_notes_c1';
+    const runDir = join(fakeRunsDir, runId);
+    const rendersDir = join(runDir, 'renders');
+    mkdirSync(rendersDir, { recursive: true });
+    const r1File = join(rendersDir, 'final_hero_r1.png');
+    const r2File = join(rendersDir, 'screen_r2.png');
+    const r2Extra = join(rendersDir, 'extra_r2.png');
+    writeFileSync(r1File, mkTinyPng());
+    writeFileSync(r2File, mkTinyPng());
+    writeFileSync(r2Extra, mkTinyPng());
+
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(runDir, 'arena_state.json'),
+      JSON.stringify({ run_id: runId, task: 'Visual redesign', status: 'running', created_at: nowIso, updated_at: nowIso }),
+      'utf8'
+    );
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts: nowIso, type: 'run_started', data: { task: 'Visual redesign' } },
+        { ts: nowIso, type: 'final_render_ready', data: { primary: r1File, items: [r1File] } },
+        { ts: nowIso, type: 'final_render_ready', data: { primary: 'renders/screen_r2.png', files: ['renders/extra_r2.png'] } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const snap = core.getRunSnapshot(runId);
+    assert.ok(snap?.final_render?.primary, 'final_render primary must be built');
+    assert.equal(snap.final_render.primary.name, 'screen_r2.png', 'latest Round 2 explicit primary must beat stale Round 1 final_hero_r1.png');
+    assert.ok(
+      (snap.artifacts || []).some((a) => a.filename === 'extra_r2.png'),
+      'collectRunArtifacts must extract entries from final_render_ready d.files'
+    );
+
+    // Pre-existing jury_notes.jsonl WITHOUT trailing newline -> addJuryNote must not merge two JSON lines
+    const notesPath = join(runDir, 'jury_notes.jsonl');
+    const preExisting = JSON.stringify({
+      id: 'jn_existing_001',
+      created_at: nowIso,
+      status: 'queued',
+      text: 'First pre-existing note without trailing newline',
+      timecode: null,
+      attachments: [],
+    });
+    writeFileSync(notesPath, preExisting, 'utf8'); // deliberately NO trailing \n
+
+    const addRes = core.addJuryNote(runId, { text: 'Second note appended safely' });
+    assert.equal(addRes.ok, true, 'addJuryNote must succeed');
+    assert.equal(addRes.jury_notes.length, 2, 'both pre-existing and newly appended notes must parse cleanly');
+    assert.equal(addRes.jury_notes[0].id, 'jn_existing_001');
+    assert.equal(addRes.jury_notes[1].text, 'Second note appended safely');
+
+    const delRes = core.deleteJuryNote(runId, addRes.note.id);
+    assert.equal(delRes.ok, true, 'deleteJuryNote must succeed and invalidate cache');
+    assert.equal(delRes.jury_notes.length, 1);
+  });
+
+  it('(d) verifies Sidecar SSE parent watch, /api/prefs SSE broadcast, param trimming, and MCP delta + strict scoping hygiene', async () => {
+    const parentConvId = 'dddddddd-4444-4444-8444-ddddddddddd1';
+    const otherConvId = 'dddddddd-4444-4444-8444-ddddddddddd2';
+    const runId = '20261219_154000_sidecar_mcp_hygiene_d1';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+
+    writeTranscript(parentConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>SSE and MCP hygiene test</USER_REQUEST>' },
+    ]);
+    writeTranscript(otherConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Empty isolated chat</USER_REQUEST>' },
+    ]);
+    writeFileSync(
+      join(runDir, 'arena_state.json'),
+      JSON.stringify({ run_id: runId, parent_conversation_id: parentConvId, task: 'SSE and MCP hygiene test', status: 'running', created_at: nowIso, updated_at: nowIso }),
+      'utf8'
+    );
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      `${JSON.stringify({ ts: nowIso, type: 'run_started', data: { task: 'SSE and MCP hygiene test' } })}\n`,
+      'utf8'
+    );
+
+    const subEnv = {
+      ...process.env,
+      FOXSWARM_BRAIN_DIR: fakeBrainDir,
+      FOXSWARM_RUNS_DIR: fakeRunsDir,
+      FOXSWARM_PREFS_FILE: fakePrefsFile,
+    };
+
+    // 1. Live Sidecar standalone probe
+    const port = await findFreePortLocal();
+    const sidecar = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      env: subEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let sseReq = null;
+    try {
+      const deadline = Date.now() + 8000;
+      let healthy = false;
+      while (Date.now() < deadline) {
+        try {
+          const r = await httpGetJsonLocal(`http://127.0.0.1:${port}/api/health`);
+          if (r.status === 200 && r.json?.ok) {
+            healthy = true;
+            break;
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.equal(healthy, true, 'standalone sidecar must become healthy');
+
+      // Trimmed runId query param
+      const trimmedRes = await httpGetJsonLocal(
+        `http://127.0.0.1:${port}/api/run?runId=${encodeURIComponent(`  ${runId}  `)}`
+      );
+      assert.equal(trimmedRes.status, 200, '/api/run must trim surrounding whitespace from runId');
+      assert.equal(trimmedRes.json?.run_id, runId);
+
+      // Connect SSE with ONLY runId (no convId) and assert parent transcript change + /api/prefs both emit update
+      const sseEvents = [];
+      let sseBuf = '';
+      await new Promise((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('SSE ready timeout')), 5000);
+        sseReq = httpGet(`http://127.0.0.1:${port}/api/stream?runId=${encodeURIComponent(runId)}`, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            sseBuf += chunk;
+            const frames = sseBuf.split('\n\n');
+            sseBuf = frames.pop() || '';
+            for (const frame of frames) {
+              const evMatch = frame.match(/^event:\s*(.+)$/m);
+              const dataMatch = frame.match(/^data:\s*(.+)$/m);
+              const evName = evMatch ? evMatch[1].trim() : '';
+              let parsedData = null;
+              if (dataMatch) {
+                try { parsedData = JSON.parse(dataMatch[1]); } catch {}
+              }
+              if (evName) sseEvents.push({ event: evName, data: parsedData });
+              if (evName === 'ping' && parsedData?.ok) {
+                clearTimeout(timer);
+                resolveReady();
+              }
+            }
+          });
+        });
+        sseReq.on('error', (err) => {
+          clearTimeout(timer);
+          rejectReady(err);
+        });
+      });
+
+      const waitForSseCount = async (predicate, timeoutMs = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          if (sseEvents.some(predicate)) return true;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return false;
+      };
+
+      // Trigger /api/prefs broadcast
+      const prefRes = await httpGetJsonLocal(`http://127.0.0.1:${port}/api/prefs?hideInactive=1`);
+      assert.equal(prefRes.status, 200);
+      const gotPrefsSse = await waitForSseCount((e) => e.event === 'update' && e.data?.reason === 'ui_prefs.json');
+      assert.equal(gotPrefsSse, true, '/api/prefs update must broadcast SSE update with reason ui_prefs.json');
+
+      // Append to parent conversation transcript (watched via runId -> parent_conversation_id)
+      const beforeParentUpdates = sseEvents.filter((e) => e.event === 'update').length;
+      appendFileSync(
+        join(fakeBrainDir, parentConvId, '.system_generated', 'logs', 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: new Date().toISOString(), content: 'Parent tick' })}\n`,
+        'utf8'
+      );
+      const gotParentSse = await waitForSseCount(
+        () => sseEvents.filter((e) => e.event === 'update').length > beforeParentUpdates
+      );
+      assert.equal(gotParentSse, true, 'SSE connected with ?runId= must auto-watch parent conversation logsDir');
+
+      await httpGetJsonLocal(`http://127.0.0.1:${port}/api/prefs?hideInactive=0`);
+    } finally {
+      try { sseReq?.destroy(); } catch {}
+      await stopChildLocal(sidecar);
+    }
+
+    // 2. Live MCP stdio probe (gated on SDK presence)
+    if (hasMcpSdk()) {
+      const mcp = spawn(process.execPath, [mcpServerPath], {
+        env: subEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const pending = new Map();
+      let buf = '';
+      let nextId = 1;
+      mcp.stdout.setEncoding('utf8');
+      mcp.stdout.on('data', (chunk) => {
+        buf += chunk;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              const { resolve, timer } = pending.get(msg.id);
+              clearTimeout(timer);
+              pending.delete(msg.id);
+              resolve(msg);
+            }
+          } catch {}
+        }
+      });
+      const rpc = (method, params = {}) =>
+        new Promise((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`MCP RPC timeout on ${method}`));
+          }, 8000);
+          pending.set(id, { resolve, timer });
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+
+      try {
+        await rpc('initialize', {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'foxswarm-audit-test', version: '1.0.0' },
+        });
+        mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+        // Strict scoping when convId is provided explicitly (parity with Sidecar /api/runs)
+        const scopedList = await rpc('tools/call', {
+          name: 'foxswarm_list_runs',
+          arguments: { convId: otherConvId },
+        });
+        const scopedPayload = scopedList.result?.structuredContent;
+        assert.equal(scopedPayload?.scoped, true, 'foxswarm_list_runs({ convId }) must default to strict scoping');
+        assert.equal(scopedPayload?.runs?.length, 0, 'unrelated conversation must not receive runs from another chat');
+
+        // Global list still works when called with {}
+        const globalList = await rpc('tools/call', { name: 'foxswarm_list_runs', arguments: {} });
+        assert.equal(globalList.result?.structuredContent?.scoped, false);
+        assert.ok((globalList.result?.structuredContent?.runs || []).some((r) => r.run_id === runId));
+
+        // Full snapshot -> append event -> sinceEtag compact delta round-trip
+        const firstGet = await rpc('tools/call', { name: 'foxswarm_get_run', arguments: { runId } });
+        const snap1 = firstGet.result?.structuredContent;
+        assert.ok(snap1?.etag, 'initial foxswarm_get_run must return full snapshot with etag');
+
+        appendFileSync(
+          join(runDir, 'live_events.jsonl'),
+          `${JSON.stringify({ ts: new Date().toISOString(), type: 'agent_started', data: { agent_key: 'w_delta', role: 'Verifier', stage_id: 's2_tournoi' } })}\n`,
+          'utf8'
+        );
+        const deltaGet = await rpc('tools/call', {
+          name: 'foxswarm_get_run',
+          arguments: { runId, sinceEtag: snap1.etag },
+        });
+        const deltaPayload = deltaGet.result?.structuredContent;
+        assert.equal(deltaPayload?.delta, true, 'foxswarm_get_run with matching sinceEtag must return compact delta');
+        const rebuilt = core.applySnapshotDelta(snap1, deltaPayload);
+        assert.ok(rebuilt, 'applySnapshotDelta must reconstruct full snapshot cleanly');
+        assert.ok((rebuilt.agents || []).some((a) => a.id === 'w_delta'), 'reconstructed delta snapshot must include newly started agent');
+
+        // Invalid runId with traversal + newline must be rejected with single-line summary
+        const badGet = await rpc('tools/call', {
+          name: 'foxswarm_get_run',
+          arguments: { runId: '../../evil\ninjected_line' },
+        });
+        assert.equal(badGet.result?.isError, true);
+        assert.equal(badGet.result?.structuredContent?.error, 'run_not_found');
+        const badText = String(badGet.result?.content?.[0]?.text || '');
+        assert.equal(badText.includes('\n'), false, 'error summary must be single-line with zero newline injection');
+        assert.ok(badText.length < 300, 'error summary must stay under 300 chars');
+      } finally {
+        await stopChildLocal(mcp);
+      }
+    }
+  });
+});
+
+describe('PR #35 Jury micro-finitions regressions', () => {
+  const findFreePortMicro = () =>
+    new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rejectPort);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => resolvePort(port));
+      });
+    });
+
+  const httpGetJsonMicro = (url) =>
+    new Promise((resolveReq, rejectReq) => {
+      const req = httpGet(url, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolveReq({ status: res.statusCode || 0, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', rejectReq);
+      req.setTimeout(5000, () => req.destroy(new Error('HTTP timeout')));
+    });
+
+  const stopChildMicro = async (child) => {
+    if (!child || child.exitCode !== null || child.killed) return;
+    try { child.kill(); } catch {}
+    await Promise.race([
+      once(child, 'exit').catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  };
+
+  function extractFunctionSource(src, fnName) {
+    const start = src.indexOf(`function ${fnName}(`);
+    assert.ok(start >= 0, `Could not locate function ${fnName}`);
+    const openParen = src.indexOf('(', start);
+    assert.ok(openParen > start, `Could not locate params for ${fnName}`);
+    let pDepth = 0;
+    let closeParen = -1;
+    for (let i = openParen; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '(') pDepth++;
+      else if (ch === ')') {
+        pDepth--;
+        if (pDepth === 0) { closeParen = i; break; }
+      }
+    }
+    assert.ok(closeParen > openParen, `Unbalanced params for ${fnName}`);
+    const openBrace = src.indexOf('{', closeParen);
+    assert.ok(openBrace > closeParen, `Could not locate body for ${fnName}`);
+    let depth = 0;
+    let inStr = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    for (let i = openBrace; i < src.length; i++) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+        continue;
+      }
+      if (inStr) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+      if (ch === '\'' || ch === '"' || ch === '`') { inStr = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces while extracting ${fnName}`);
+  }
+
+  it('(a) inspects and clears ALL task IDs in batched SYSTEM_MESSAGE and GENERIC cancel steps', () => {
+    const baseMs = Date.now() - 90000;
+    const isoAt = (offsetSec) => new Date(baseMs + offsetSec * 1000).toISOString();
+
+    // 1. detectParentTranscriptCancellation: unrelated task-10 appears FIRST, tracked task-1 appears SECOND
+    const batchConvId = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee1';
+    const baseSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Batched cancel check</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"batched cancel"' } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(3), status: 'DONE', content: `Background workflow started: ${batchConvId}/task-1` },
+    ];
+
+    // Batched SYSTEM_MESSAGE with two unrelated tasks must NOT cancel tracked task-1
+    writeTranscript(batchConvId, [
+      ...baseSteps,
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(6),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${batchConvId}/task-10" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-11" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+    ]);
+    const noMatch = core.detectParentTranscriptCancellation(batchConvId, '20261219_170001_batch_no', baseMs + 2000);
+    assert.equal(noMatch.cancelled, false, 'batched unrelated task kills (task-10, task-11) must not cancel tracked task-1');
+
+    // Batched SYSTEM_MESSAGE where task-10 is FIRST and tracked task-1 is SECOND MUST detect cancellation
+    writeTranscript(batchConvId, [
+      ...baseSteps,
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(10),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${batchConvId}/task-10" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-1" was cancelled with result:\nStopped.`,
+          `Task id "${batchConvId}/task-12" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+    ]);
+    const secondMatch = core.detectParentTranscriptCancellation(batchConvId, '20261219_170001_batch_yes', baseMs + 2000);
+    assert.equal(secondMatch.cancelled, true, 'batched SYSTEM_MESSAGE must inspect every match and cancel when tracked task-1 is 2nd match');
+
+    // Batched GENERIC cancel step where task-10 is FIRST and tracked task-1 is SECOND MUST detect cancellation
+    const batchGenConvId = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee2';
+    writeTranscript(batchGenConvId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>Batched generic cancel</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(2),
+        tool_calls: [{ name: 'run_workflow', args: { ScriptPath: '"foxswarm/run.py"', Description: '"batched generic"' } }],
+      },
+      { step_index: 3, type: 'GENERIC', created_at: isoAt(3), status: 'DONE', content: `Started ${batchGenConvId}/task-1` },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: isoAt(9),
+        status: 'CANCELLED',
+        content: `Task "${batchGenConvId}/task-10" cancelled.\nTask "${batchGenConvId}/task-1" cancelled.`,
+      },
+    ]);
+    const genBatchMatch = core.detectParentTranscriptCancellation(batchGenConvId, '20261219_170002_batch_gen', baseMs + 2000);
+    assert.equal(genBatchMatch.cancelled, true, 'batched GENERIC cancel step must match tracked task-1 even when listed after task-10');
+
+    // 2. extractLiveTranscriptTelemetry: batched SYSTEM_MESSAGE clears ALL background tasks without cancelling whole chat
+    const liveCid = 'eeeeeeee-5555-4555-8555-eeeeeeeeeee3';
+    const liveBatchSteps = [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(0), content: '<USER_REQUEST>First live objective</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: isoAt(1),
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'Step A', status: 'in_progress' }] } }],
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: isoAt(2),
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${liveCid}/task-a`,
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: isoAt(3),
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${liveCid}/task-b`,
+      },
+      {
+        step_index: 5,
+        type: 'SYSTEM_MESSAGE',
+        created_at: isoAt(5),
+        status: 'CANCELLED',
+        content: [
+          `Task id "${liveCid}/task-a" was cancelled with result:\nStopped.`,
+          `Task id "${liveCid}/task-b" was cancelled with result:\nStopped.`,
+        ].join('\n\n'),
+      },
+      { step_index: 6, type: 'PLANNER_RESPONSE', created_at: isoAt(6), content: 'All done.' },
+    ];
+    const midTel = core.extractLiveTranscriptTelemetry(liveBatchSteps, { convId: liveCid, isRunning: true });
+    assert.equal(midTel.isCancelled, false, 'batched single-task SYSTEM_MESSAGE kill must not cancel whole live conversation');
+
+    // A new USER_INPUT after turn completion must start a fresh turn (both task-a and task-b were cleared)
+    const nextTurnTel = core.extractLiveTranscriptTelemetry(
+      [
+        ...liveBatchSteps,
+        { step_index: 7, type: 'USER_INPUT', created_at: isoAt(12), content: '<USER_REQUEST>Fresh second objective</USER_REQUEST>' },
+      ],
+      { convId: liveCid, isRunning: true }
+    );
+    assert.equal(nextTurnTel.primaryUserTitle, 'Fresh second objective', 'clearing all batched task IDs lets the next turn start fresh');
+    assert.equal(nextTurnTel.queuedRequests.length, 0, 'no stale active background task may force follow-up into queuedRequests');
+
+    // Batched SYSTEM_MESSAGE that ALSO includes GOAL_CANCELLED must still cancel the live conversation
+    const goalCancelTel = core.extractLiveTranscriptTelemetry(
+      [
+        ...liveBatchSteps.slice(0, 4),
+        {
+          step_index: 5,
+          type: 'SYSTEM_MESSAGE',
+          created_at: isoAt(5),
+          status: 'CANCELLED',
+          content: `Task id "${liveCid}/task-a" was cancelled.\nGOAL_CANCELLED`,
+        },
+      ],
+      { convId: liveCid, isRunning: true }
+    );
+    assert.equal(goalCancelTel.isCancelled, true, 'batched SYSTEM_MESSAGE containing GOAL_CANCELLED must cancel live chat');
+  });
+
+  it('(b) promotes immediately to logsDir when logsDir appears right after sysGenDir subscription (mkdir -p TOCTOU)', async () => {
+    const { resolve: pathResolve } = await import('node:path');
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const hubFnSrc = extractFunctionSource(sidecarSrc, 'createSseWatcherHub');
+
+    // 1. Deterministic TOCTOU reproduction against the real createSseWatcherHub body + real filesystem isDir/isInsideDir
+    const fakeRoot = pathResolve(fakeBrainDir);
+    const cid = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee1';
+    const convDir = pathResolve(fakeRoot, cid);
+    const sysGenDir = pathResolve(convDir, '.system_generated');
+    const logsDir = pathResolve(sysGenDir, 'logs');
+    mkdirSync(convDir, { recursive: true });
+
+    const realIsDir = (p) => { try { return existsSync(p) && statSync(p).isDirectory(); } catch { return false; } };
+    const activeWatchers = new Map();
+    const closedWatchDirs = [];
+
+    const stubWatch = (dir, _opts, cb) => {
+      const w = {
+        dir,
+        cb,
+        closed: false,
+        on() {},
+        close() {
+          this.closed = true;
+          closedWatchDirs.push(dir);
+          if (activeWatchers.get(dir) === w) activeWatchers.delete(dir);
+        },
+      };
+      activeWatchers.set(dir, w);
+      // Simulate rapid mkdir -p finishing logsDir right as sysGenDir watcher attaches (exact TOCTOU window)
+      if (dir === sysGenDir && !existsSync(logsDir)) {
+        mkdirSync(logsDir, { recursive: true });
+      }
+      return w;
+    };
+
+    const createHub = runInNewContext(`(${hubFnSrc})`, {
+      BRAIN_DIR: fakeRoot,
+      SSE_DEBOUNCE_MS: 20,
+      MAX_SSE_SHARED_DIRS: 24,
+      MAX_SSE_WATCHERS: 6,
+      isDir: realIsDir,
+      isInsideDir: core.isInsideDir,
+      isValidRunId: core.isValidRunId,
+      resolve: pathResolve,
+      watch: stubWatch,
+      setTimeout,
+      clearTimeout,
+    });
+
+    const hub = createHub();
+    const notifications = [];
+    const client = {
+      isClosed: () => false,
+      watchedDirs: new Set(),
+      pinnedDirs: new Set([convDir]),
+      pendingConvDirs: new Map([[convDir, { sysGenDir, logsDir }]]),
+      notify: (reason) => notifications.push(reason),
+    };
+
+    assert.equal(hub.subscribe(convDir, client, false), true, 'initial subscribe to convDir must succeed');
+    assert.ok(activeWatchers.has(convDir), 'convDir watcher must be armed');
+
+    // Step 1 of mkdir -p: sysGenDir exists on disk when convDir event fires, logsDir is created right during subscribe(sysGenDir)
+    mkdirSync(sysGenDir, { recursive: true });
+    assert.equal(realIsDir(logsDir), false, 'logsDir must not exist before convDir callback begins');
+    activeWatchers.get(convDir).cb('rename', '.system_generated');
+
+    assert.equal(client.watchedDirs.has(logsDir), true, 'TOCTOU recheck must promote immediately to logsDir');
+    assert.equal(client.watchedDirs.has(sysGenDir), false, 'sysGenDir watch must be unsubscribed after direct promotion');
+    assert.equal(client.watchedDirs.has(convDir), false, 'convDir watch must be unsubscribed after promotion');
+    assert.equal(client.pendingConvDirs.size, 0, 'pendingConvDirs must be cleared after promotion to logsDir');
+    assert.equal(client.pinnedDirs.has(logsDir), true, 'logsDir must be pinned');
+    assert.deepEqual(notifications, ['transcript.jsonl'], 'promotion must notify transcript.jsonl exactly once');
+    assert.equal(activeWatchers.has(logsDir), true, 'live watcher must now be attached to logsDir');
+    assert.equal(closedWatchDirs.includes(sysGenDir), true, 'temporary sysGenDir watcher must be disposed');
+
+    // Non-race 2-step promotion still works cleanly when logsDir does not exist yet
+    const cid2 = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee2';
+    const convDir2 = pathResolve(fakeRoot, cid2);
+    const sysGenDir2 = pathResolve(convDir2, '.system_generated');
+    const logsDir2 = pathResolve(sysGenDir2, 'logs');
+    mkdirSync(convDir2, { recursive: true });
+    const notifications2 = [];
+    const hub2 = runInNewContext(`(${hubFnSrc})`, {
+      BRAIN_DIR: fakeRoot,
+      SSE_DEBOUNCE_MS: 20,
+      MAX_SSE_SHARED_DIRS: 24,
+      MAX_SSE_WATCHERS: 6,
+      isDir: realIsDir,
+      isInsideDir: core.isInsideDir,
+      isValidRunId: core.isValidRunId,
+      resolve: pathResolve,
+      watch: (dir, _opts, cb) => {
+        const w = { dir, cb, on() {}, close() { if (activeWatchers.get(dir) === w) activeWatchers.delete(dir); } };
+        activeWatchers.set(dir, w);
+        return w;
+      },
+      setTimeout,
+      clearTimeout,
+    })();
+    const client2 = {
+      isClosed: () => false,
+      watchedDirs: new Set(),
+      pinnedDirs: new Set([convDir2]),
+      pendingConvDirs: new Map([[convDir2, { sysGenDir: sysGenDir2, logsDir: logsDir2 }]]),
+      notify: (reason) => notifications2.push(reason),
+    };
+    hub2.subscribe(convDir2, client2, false);
+    mkdirSync(sysGenDir2, { recursive: true });
+    activeWatchers.get(convDir2).cb('rename', '.system_generated');
+    assert.equal(client2.watchedDirs.has(sysGenDir2), true, 'without logsDir, client stays subscribed on sysGenDir');
+    assert.equal(notifications2.length, 0, 'no premature transcript.jsonl notify before logsDir exists');
+    mkdirSync(logsDir2, { recursive: true });
+    activeWatchers.get(sysGenDir2).cb('rename', 'logs');
+    assert.equal(client2.watchedDirs.has(logsDir2), true, 'second step promotes sysGenDir to logsDir');
+    assert.deepEqual(notifications2, ['transcript.jsonl']);
+
+    hub.closeAll();
+    hub2.closeAll();
+
+    // 2. Live Sidecar E2E brand-new chat mkdir -p promotion proof
+    const e2eCid = 'eeeeeeee-6666-4666-8666-eeeeeeeeeee3';
+    const e2eConvDir = join(fakeBrainDir, e2eCid);
+    const e2eLogsDir = join(e2eConvDir, '.system_generated', 'logs');
+    mkdirSync(e2eConvDir, { recursive: true });
+
+    const port = await findFreePortMicro();
+    const sidecar = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      env: {
+        ...process.env,
+        FOXSWARM_BRAIN_DIR: fakeBrainDir,
+        FOXSWARM_RUNS_DIR: fakeRunsDir,
+        FOXSWARM_PREFS_FILE: fakePrefsFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let sseReq = null;
+    try {
+      const deadline = Date.now() + 8000;
+      let healthy = false;
+      while (Date.now() < deadline) {
+        try {
+          const r = await httpGetJsonMicro(`http://127.0.0.1:${port}/api/health`);
+          if (r.status === 200 && r.json?.ok) { healthy = true; break; }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.equal(healthy, true, 'standalone sidecar must become healthy for mkdir -p SSE test');
+
+      const sseEvents = [];
+      let sseBuf = '';
+      await new Promise((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error('SSE ready timeout')), 5000);
+        sseReq = httpGet(`http://127.0.0.1:${port}/api/stream?convId=${encodeURIComponent(e2eCid)}`, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            sseBuf += chunk;
+            const frames = sseBuf.split('\n\n');
+            sseBuf = frames.pop() || '';
+            for (const frame of frames) {
+              const evMatch = frame.match(/^event:\s*(.+)$/m);
+              const dataMatch = frame.match(/^data:\s*(.+)$/m);
+              const evName = evMatch ? evMatch[1].trim() : '';
+              let parsedData = null;
+              if (dataMatch) { try { parsedData = JSON.parse(dataMatch[1]); } catch {} }
+              if (evName) sseEvents.push({ event: evName, data: parsedData });
+              if (evName === 'ping' && parsedData?.ok) {
+                clearTimeout(timer);
+                resolveReady();
+              }
+            }
+          });
+        });
+        sseReq.on('error', (err) => { clearTimeout(timer); rejectReady(err); });
+      });
+
+      const waitForEvent = async (pred, timeoutMs = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          if (sseEvents.some(pred)) return true;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return false;
+      };
+
+      // Rapid recursive mkdir -p creating .system_generated/logs in one shot
+      mkdirSync(e2eLogsDir, { recursive: true });
+      const gotPromote = await waitForEvent((e) => e.event === 'update' && e.data?.reason === 'transcript.jsonl');
+      assert.equal(gotPromote, true, 'rapid mkdir -p on brand-new chat must promote SSE watcher and emit transcript.jsonl');
+
+      const updatesBeforeWrite = sseEvents.filter((e) => e.event === 'update').length;
+      writeFileSync(
+        join(e2eLogsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: new Date().toISOString(), content: 'Hello live chat' })}\n`,
+        'utf8'
+      );
+      const gotFirstLog = await waitForEvent(() => sseEvents.filter((e) => e.event === 'update').length > updatesBeforeWrite);
+      assert.equal(gotFirstLog, true, 'promoted logsDir watcher must deliver first transcript.jsonl write via SSE');
+    } finally {
+      try { sseReq?.destroy(); } catch {}
+      await stopChildMicro(sidecar);
+    }
+  });
+
+  it('(c) verifies Jury composer 300px placeholder shortening, ui/foxswarm.html bundle parity, and dash hygiene', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const selfSrc = readFileSync(join(pluginRoot, 'tests', 'backend_core.test.mjs'), 'utf8');
+
+    for (const tok of ['JURY_NOTE_PLACEHOLDER', 'JURY_NOTE_PLACEHOLDER_COMPACT', 'syncJuryNotePlaceholder', 'Note for the Jury', 'Note for Jury']) {
+      assert.ok(appJs.includes(tok), `ui/app.js must contain ${tok}`);
+      assert.ok(bundleHtml.includes(tok), `compiled ui/foxswarm.html must contain ${tok}`);
+    }
+    assert.ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'ui/foxswarm.html must remain strictly < 4 MiB');
+
+    const longDashRe = /[\u2013\u2014]/;
+    for (const [label, txt] of [
+      ['ui/app.js', appJs],
+      ['ui/foxswarm.html', bundleHtml],
+      ['shared/backend_core.mjs', backendSrc],
+      ['sidecars/foxswarm/main.mjs', sidecarSrc],
+      ['tests/backend_core.test.mjs', selfSrc],
+    ]) {
+      assert.equal(longDashRe.test(txt), false, `${label} must contain zero em-dashes or en-dashes`);
+    }
   });
 });

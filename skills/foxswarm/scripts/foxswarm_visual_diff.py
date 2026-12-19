@@ -576,7 +576,11 @@ def _build_single_diff_entry(
         LOGGER.debug("Skipping unreadable visual pair for %s: %s", key, exc)
         return None
 
-    metrics = _compute_image_diff(before_rgba, after_rgba)
+    try:
+        metrics = _compute_image_diff(before_rgba, after_rgba)
+    except ValueError as exc:
+        LOGGER.debug("Skipping oversized visual diff pair for %s: %s", key, exc)
+        return None
     if metrics["diff_pct"] <= threshold_pct:
         return None
 

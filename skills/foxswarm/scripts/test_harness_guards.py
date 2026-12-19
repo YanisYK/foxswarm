@@ -129,7 +129,27 @@ class TestHarnessGuards(unittest.TestCase):
             with open(lk, "w", encoding="utf-8") as fh:
                 fh.write("99999:0")
             os.utime(lk, (1000, 1000))
-            with hg.atomic_lockfile(lk, timeout_s=1.0, stale_s=1.0):
+            with hg.atomic_lockfile(lk, timeout_s=2.0, stale_s=1.0):
+                self.assertTrue(os.path.isfile(lk))
+            self.assertFalse(os.path.exists(lk))
+
+    def test_atomic_lockfile_contention_timeout_and_exception_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lk = os.path.join(tmp, "contend.lock")
+            with hg.atomic_lockfile(lk, timeout_s=2.0, stale_s=30.0):
+                with self.assertRaises(TimeoutError):
+                    with hg.atomic_lockfile(lk, timeout_s=0.08, stale_s=30.0):
+                        pass
+                self.assertTrue(os.path.isfile(lk))
+            self.assertFalse(os.path.exists(lk))
+
+            with self.assertRaises(RuntimeError):
+                with hg.atomic_lockfile(lk, timeout_s=2.0, stale_s=30.0):
+                    self.assertTrue(os.path.isfile(lk))
+                    raise RuntimeError("simulated_cancellation")
+            self.assertFalse(os.path.exists(lk))
+
+            with hg.atomic_lockfile(lk, timeout_s=2.0, stale_s=30.0):
                 self.assertTrue(os.path.isfile(lk))
             self.assertFalse(os.path.exists(lk))
 
@@ -214,6 +234,61 @@ class TestHarnessGuards(unittest.TestCase):
         self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "enforce")), "enforce")
         self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "off")), "off")
         self.assertEqual(_run_case(None), "off")
+
+    def test_workflow_attribution_auto_mode_real_module_interaction(self):
+        import foxswarm_lesson_attribution as la
+
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        with open(wf_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        start = next(i for i, ln in enumerate(lines) if ln.strip() == "_mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)")
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == '_smart_mem_lead_raw = ""')
+        block = textwrap.dedent("\n".join(lines[start:end]))
+        code = compile(block, wf_path, "exec")
+
+        prev_mode = os.environ.get("LESSON_ATTRIBUTION_MODE")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_core = types.SimpleNamespace(MEMORY_FILE_PATH=os.path.join(tmp, "lessons_learned.md"))
+
+                def _resolve():
+                    ns = {"os": os, "arena_core": fake_core, "_lesson_attr_mod": la}
+                    exec(code, ns)
+                    return ns["_attr_mode"]
+
+                os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+                self.assertEqual(_resolve(), "shadow")
+
+                r = la.admit_lesson(
+                    tmp,
+                    {"domain": "code_strategy", "cue": "ci", "lesson": "bound pollers", "error_signature": "sig_wire_1"},
+                    final_approved=True,
+                    run_id="r_wire_1",
+                )
+                self.assertTrue(r["admitted"])
+                for _ in range(5):
+                    la.record_outcome(
+                        tmp,
+                        r["id"],
+                        cohort="applied",
+                        error_recurred=False,
+                        regression=False,
+                        isolated=True,
+                        outcome_class="prevented",
+                    )
+                self.assertEqual(_resolve(), "enforce")
+
+                os.environ["LESSON_ATTRIBUTION_MODE"] = "off"
+                self.assertEqual(_resolve(), "off")
+                os.environ["LESSON_ATTRIBUTION_MODE"] = "shadow"
+                self.assertEqual(_resolve(), "shadow")
+                os.environ["LESSON_ATTRIBUTION_MODE"] = "auto"
+                self.assertEqual(_resolve(), "enforce")
+        finally:
+            if prev_mode is None:
+                os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+            else:
+                os.environ["LESSON_ATTRIBUTION_MODE"] = prev_mode
 
 
 if __name__ == "__main__":
