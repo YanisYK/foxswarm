@@ -1399,7 +1399,17 @@ try:
             "must_haves": {"type": "array", "items": {"type": "string"}},
             "verification_checks": {"type": "array", "items": {"type": "string"}},
             "execution_mode": {"type": "string", "enum": ["compete", "parallel_builders", "focused"]},
-            "shared_contracts": {"type": "array", "items": {"type": "string"}},
+            "shared_contracts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "contract": {"type": "string"},
+                        "why": {"type": "string"},
+                    },
+                    "required": ["contract"],
+                },
+            },
             "angles": {
                 "type": "array",
                 "items": {
@@ -1532,7 +1542,7 @@ Scoping Instructions
 2. Synthesize a dense look_dev_and_anti_slop (palette/tone/craft/audience + banned cliches): RAW USER REQUEST always takes absolute precedence; when the user does not lock a specific aesthetic, anchor Look-Dev in current flagship studio aesthetics (Apple, Google, Linear, Pixar, Awwwards SOTD) rather than dated templates. Also synthesize skills_playbook (max 15 crisp actionable rules).
 3. Define verifiable must_haves (max 8) and concrete objective verification_checks (max 6, including mandatory visual PNG/capture inspection whenever producing visual UI, video, 3D, game, or brand assets).
 {scaling_rule}
-5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys so isolated builders never drift; set "focused" when designing 1 single-specialist track; otherwise set "compete" and shared_contracts: [].
+5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts as {{"contract": "...", "why": "..."}} entries pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys, each paired with a short optional "why" rationale explaining the intentional boundary so workers never refactor it away or "clean up" deliberate isolation; set "focused" when designing 1 single-specialist track; otherwise set "compete" and shared_contracts: [].
 6. Populate concise goal_title (4 to 8 words reformulating the core goal cleanly, never echoing file paths or prefixes) and goal_subtitle (1 crisp line <= 14 words summarizing scope/outcome).
 7. Strictly ZERO em-dashes or en-dashes. Write concise, crystal-clear English (preserving any target language explicitly requested in User Request). Do NOT use raw Markdown hashes (#, ##) or ** bold wrappers in fields.
 """
@@ -1611,7 +1621,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         elif dir_res["ok"]:
             director_pack = arena_core.sanitize_payload_dashes(dir_res["value"])
             if fast_start_needs_sharpen and fast_start_pack:
-                director_pack["shared_contracts"] = arena_core._dedupe_str_list(list(fast_start_pack.get("shared_contracts") or []) + list(director_pack.get("shared_contracts") or []))
+                director_pack["shared_contracts"] = arena_core.normalize_shared_contracts(list(fast_start_pack.get("shared_contracts") or []) + list(director_pack.get("shared_contracts") or []))
                 da_list = [dict(a) for a in (director_pack.get("angles") or []) if isinstance(a, dict)]
                 da_map = {arena_core.normalize_text(a.get("name") or ""): a for a in da_list if a.get("name")}
                 merged = [
@@ -1671,6 +1681,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         state["phase_completed"] = "stage_1"
         state["fast_start"] = fast_start_enabled
         state["active_studios"] = active_studios
+        director_pack["shared_contracts"] = arena_core.normalize_shared_contracts(director_pack.get("shared_contracts"))
         state["director_pack"] = director_pack
         state["grounding_dossier"] = grounding_dossier
         persist_state(run_id, state)
@@ -1688,9 +1699,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         while len(angles) < competitors_count:
             idx = len(angles) + 1
             angles.append({"name": f"Track {idx}", "strategy": f"Independent specialist approach #{idx}"})
-    shared_contracts = arena_core._dedupe_str_list(
-        [arena_core.strip_long_dashes(x) for x in (director_pack.get("shared_contracts") or [])]
-    )
+    shared_contracts = arena_core.normalize_shared_contracts(director_pack.get("shared_contracts"))
     exec_plan = arena_core.resolve_execution_mode(
         raw_task,
         studio_blend,
@@ -1787,7 +1796,12 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     brief_file_path = arena_core.write_run_brief_file(run_id, brief_doc, runs_dir=runs_dir)
     must_haves_inline_md = arena_core.format_markdown_bullets(director_pack.get("must_haves"), max_item_chars=220)
     verification_checks_inline_md = arena_core.format_markdown_bullets(director_pack.get("verification_checks"), max_item_chars=180)
-    compact_contracts_block = ("\nShared Contracts (Must Honor)\n" + arena_core.format_markdown_bullets(shared_contracts) + "\n") if shared_contracts else ""
+    _compact_contracts_text = arena_core.format_shared_contracts_block(
+        shared_contracts,
+        heading="Shared Contracts (Must Honor)",
+        include_guard=True,
+    )
+    compact_contracts_block = f"\n{_compact_contracts_text}\n" if _compact_contracts_text else ""
     inline_req_block = f"\nMust-Haves\n{must_haves_inline_md}\n\nVerification Checks\n{verification_checks_inline_md}\n"
     opt_brief_line = f"- Optional deep reference (skip unless needed): {brief_file_path}"
     speed_rule_worker = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules inline here) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
@@ -2230,13 +2244,12 @@ Constraints & Isolation
                 )
                 strategy_plain = arena_core._strip_raw_md_symbols(a.get("strategy") or "")
                 scoped_contracts = arena_core.filter_contracts_for_scope(shared_contracts, owned_scope, a.get("name", ""))
-                scoped_contracts_block = (
-                    "\nShared Contracts (Must Honor)\n"
-                    + arena_core.format_markdown_bullets(scoped_contracts)
-                    + "\n"
-                    if scoped_contracts
-                    else ""
+                _scoped_contracts_text = arena_core.format_shared_contracts_block(
+                    scoped_contracts,
+                    heading="Shared Contracts (Must Honor)",
+                    include_guard=True,
                 )
+                scoped_contracts_block = f"\n{_scoped_contracts_text}\n" if _scoped_contracts_text else ""
                 fallback_mission_block = (
                     f"\nMission Context\n{arena_core.truncate_clean_boundary(task_plain, 1200)}\n\nMust-Haves\n{must_haves_inline_md}\n"
                     if len(deliverable_contract) < 160

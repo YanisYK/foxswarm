@@ -32,7 +32,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 1. **Guaranteed Reframe + Sharpen, Focused Mode, Direct Disjoint Builders & RAM-Only Scaling:**
    - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, `must_haves`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
    - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs 0-token preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
-   - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 18` disjoint / `> 10` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts`; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
+   - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 18` disjoint / `> 10` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` with optional `why` rationales (`{"contract": "...", "why": "..."}` or `"Contract | why: rationale"`) so workers never refactor away intentional boundaries; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
    - Every sub-agent receives a plain-text Contractor Memo with Must-Haves, Verification Checks, Look-Dev, and Scoped Contracts inlined on Turn 1 (`runs/<run_id>/brief.md` stays optional deep reference; lossless handoffs live in `runs/<run_id>/tracks/track_X.md`, `group_p<pass>_g<idx>.md`, `champion_r<n>.md`).
@@ -86,7 +86,7 @@ run_workflow(
         # "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
         # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}],
         # "must_haves": ["..."], "verification_checks": ["node --test ..."],
-        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "owned_scope": "api/", "do_not_touch": "ui/", ...}, ...], "shared_contracts": ["..."], "look_dev": "...",
+        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "owned_scope": "api/", "do_not_touch": "ui/", ...}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
     },
 )
 ```

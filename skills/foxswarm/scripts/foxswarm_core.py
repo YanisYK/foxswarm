@@ -2798,6 +2798,162 @@ def _strip_raw_md_symbols(text):
     return s
 
 
+
+_SHARED_CONTRACT_WHY_INLINE_RE = re.compile(r"\s*\|\s*(?:why|rationale)\s*:\s*", re.IGNORECASE)
+_SHARED_CONTRACT_WHY_MULTILINE_RE = re.compile(r"\r?\n\s*(?:why|rationale)\s*:\s*", re.IGNORECASE)
+_SHARED_CONTRACT_WHY_PREFIX_RE = re.compile(r"^(?:why|rationale)\s*:\s*", re.IGNORECASE)
+_SHARED_CONTRACT_GUARD_LINE = (
+    'Treat every boundary below as intentional; never refactor away or "clean up" a contract backed by a Why rationale.'
+)
+
+
+def _clean_contract_text(value):
+    s = _strip_raw_md_symbols(value)
+    return re.sub(r"\s+", " ", s).strip() if s else ""
+
+
+def _clean_contract_why(value):
+    cleaned = _clean_contract_text(value)
+    return _SHARED_CONTRACT_WHY_PREFIX_RE.sub("", cleaned).strip() if cleaned else ""
+
+
+def _split_contract_and_why(raw_text):
+    text = strip_long_dashes(str(raw_text or "")).strip()
+    if not text:
+        return "", ""
+    parts = _SHARED_CONTRACT_WHY_INLINE_RE.split(text, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    ml_parts = _SHARED_CONTRACT_WHY_MULTILINE_RE.split(text, maxsplit=1)
+    if len(ml_parts) == 2:
+        return ml_parts[0], ml_parts[1]
+    return text, ""
+
+
+def _coerce_shared_contract_seq(raw_contracts):
+    if raw_contracts is None:
+        return []
+    if isinstance(raw_contracts, (list, tuple, set)):
+        return list(raw_contracts)
+    if isinstance(raw_contracts, dict):
+        return [raw_contracts]
+    if not isinstance(raw_contracts, str):
+        return [raw_contracts]
+    s = raw_contracts.strip()
+    if not s:
+        return []
+    if not s.startswith(("[", "{")):
+        return [s]
+    try:
+        parsed = json.loads(s)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return [s]
+    if isinstance(parsed, list):
+        return parsed
+    return [parsed] if isinstance(parsed, dict) else [s]
+
+
+def parse_shared_contract_entry(raw_entry):
+    """Parse a plain string, 'Contract | why: rationale' string, or dict into {'contract', 'why'}."""
+    if raw_entry is None:
+        return None
+    if isinstance(raw_entry, dict):
+        raw_contract = next(
+            (
+                str(raw_entry.get(k))
+                for k in ("contract", "rule", "text", "spec", "boundary", "interface", "name")
+                if raw_entry.get(k) is not None and str(raw_entry.get(k)).strip()
+            ),
+            "",
+        )
+        if not raw_contract:
+            return None
+        raw_why = next(
+            (
+                str(raw_entry.get(k))
+                for k in ("why", "rationale", "reason")
+                if raw_entry.get(k) is not None and str(raw_entry.get(k)).strip()
+            ),
+            "",
+        )
+        if not raw_why:
+            raw_contract, raw_why = _split_contract_and_why(raw_contract)
+    else:
+        raw_contract, raw_why = _split_contract_and_why(raw_entry)
+    contract = _clean_contract_text(raw_contract)
+    why = _clean_contract_why(raw_why)
+    return {"contract": contract, "why": why} if contract else None
+
+
+def normalize_shared_contracts(raw_contracts):
+    """Normalize mixed string/inline/dict shared_contracts into deduplicated {'contract', 'why'} dicts."""
+    out = []
+    seen_idx = {}
+    for item in _coerce_shared_contract_seq(raw_contracts):
+        entry = parse_shared_contract_entry(item)
+        if not entry:
+            continue
+        key = entry["contract"].lower()
+        if key not in seen_idx:
+            seen_idx[key] = len(out)
+            out.append(entry)
+        elif entry["why"] and not out[seen_idx[key]]["why"]:
+            out[seen_idx[key]]["why"] = entry["why"]
+    return out
+
+
+def format_shared_contracts_bullets(
+    shared_contracts,
+    empty_text="(none)",
+    max_items=None,
+    max_item_chars=None,
+    max_why_chars=None,
+):
+    """Render shared_contracts as '- <contract>' with optional indented '  Why: <rationale>' lines."""
+    entries = normalize_shared_contracts(shared_contracts)
+    if max_items is not None:
+        entries = entries[: int(max_items)]
+    if not entries:
+        return f"- {empty_text}"
+    lines = []
+    for entry in entries:
+        c_txt = entry["contract"]
+        w_txt = entry["why"]
+        if max_item_chars and len(c_txt) > max_item_chars:
+            c_txt = truncate_clean_boundary(c_txt, max_item_chars)
+        if w_txt and max_why_chars and len(w_txt) > max_why_chars:
+            w_txt = truncate_clean_boundary(w_txt, max_why_chars)
+        lines.append(f"- {c_txt}")
+        if w_txt:
+            lines.append(f"  Why: {w_txt}")
+    return "\n".join(lines)
+
+
+def format_shared_contracts_block(
+    shared_contracts,
+    heading="Shared Contracts (Must Honor)",
+    include_guard=True,
+    max_items=None,
+    max_item_chars=None,
+    max_why_chars=None,
+):
+    """Render a complete plain-text shared_contracts section with optional boundary-preservation guidance."""
+    entries = normalize_shared_contracts(shared_contracts)
+    if not entries:
+        return ""
+    bullets = format_shared_contracts_bullets(
+        entries,
+        max_items=max_items,
+        max_item_chars=max_item_chars,
+        max_why_chars=max_why_chars,
+    )
+    parts = [_clean_contract_text(heading) or "Shared Contracts (Must Honor)"]
+    if include_guard:
+        parts.append(_SHARED_CONTRACT_GUARD_LINE)
+    parts.append(bullets)
+    return "\n".join(parts)
+
+
 def format_markdown_bullets(items, empty_text="(none)", max_items=None, max_item_chars=None):
     """Format a sequence of strings as clean plain-text bullets without mid-word truncation."""
     cleaned = []
@@ -3171,7 +3327,7 @@ def build_fast_start_director_pack(
     if not clean_look_dev:
         stds = [strip_long_dashes(str(s)).strip() for s in ((blend.get("world_benchmark_rubric") or {}).get("reference_standards") or [])[:4] if str(s).strip()]
         clean_look_dev = f"Flagship studio craft anchored in {'; '.join(stds)}. Zero AI slop, zero long dashes." if stds else "World-class studio craft, zero AI slop, zero long dashes."
-    clean_contracts = _coerce_clean_str_list(shared_contracts)
+    clean_contracts = normalize_shared_contracts(shared_contracts)
     selected_skills = _dedupe_str_list([strip_long_dashes(str(s)).strip() for s in (blend.get("mandatory_local_skills") or [])[:8] if str(s).strip()])
     selected_mcps = _dedupe_str_list([
         strip_long_dashes(str(m.get("server") if isinstance(m, dict) else m)).strip()
@@ -3234,8 +3390,13 @@ def build_run_brief_document(
         f"Sharpened Brief\n{_strip_raw_md_symbols(director_pack.get('sharpened_task') or raw_task)}",
         f"Original User Request\n{_strip_raw_md_symbols(raw_task)}",
     ])
-    if shared_contracts:
-        parts.append("Shared Cross-Module Contracts\n" + format_markdown_bullets(shared_contracts))
+    contracts_section = format_shared_contracts_block(
+        shared_contracts,
+        heading="Shared Cross-Module Contracts",
+        include_guard=True,
+    )
+    if contracts_section:
+        parts.append(contracts_section)
     if director_pack.get("must_haves"):
         parts.append("Must-Haves\n" + format_markdown_bullets(director_pack.get("must_haves")))
     if director_pack.get("verification_checks"):
@@ -3259,18 +3420,45 @@ def build_run_brief_document(
 
 def filter_contracts_for_scope(shared_contracts, owned_scope="", angle_name=""):
     """Keep all shared contracts when compact (<= 6), or prioritize contracts touching owned_scope."""
-    contracts = [strip_long_dashes(str(c).strip()) for c in (shared_contracts or []) if str(c).strip()]
-    if len(contracts) <= 6:
-        return contracts
+    parsed_pairs = []
+    seen_idx = {}
+    for raw_item in _coerce_shared_contract_seq(shared_contracts):
+        entry = parse_shared_contract_entry(raw_item)
+        if not entry:
+            continue
+        is_dict = isinstance(raw_item, dict)
+        key = entry["contract"].lower()
+        if key not in seen_idx:
+            seen_idx[key] = len(parsed_pairs)
+            parsed_pairs.append([entry, is_dict])
+            continue
+        prev_entry, prev_is_dict = parsed_pairs[seen_idx[key]]
+        if entry["why"] and not prev_entry["why"]:
+            prev_entry["why"] = entry["why"]
+        if is_dict and not prev_is_dict:
+            parsed_pairs[seen_idx[key]][1] = True
+
+    def _emit(pair):
+        entry, is_dict = pair
+        if is_dict:
+            return dict(entry)
+        return f"{entry['contract']} | why: {entry['why']}" if entry["why"] else entry["contract"]
+
+    if len(parsed_pairs) <= 6:
+        return [_emit(p) for p in parsed_pairs]
     tokens = {
         tok
         for tok in re.findall(r"[a-z0-9_./-]{3,}", f"{owned_scope} {angle_name}".lower())
         if tok not in ("src", "app", "the", "and", "for", "with", "all")
     }
     if not tokens:
-        return contracts
-    matched = [c for c in contracts if any(t in c.lower() for t in tokens)]
-    return matched if matched else contracts
+        return [_emit(p) for p in parsed_pairs]
+    matched = [
+        _emit(p)
+        for p in parsed_pairs
+        if any(t in f"{p[0]['contract']} {p[0]['why']}".lower() for t in tokens)
+    ]
+    return matched if matched else [_emit(p) for p in parsed_pairs]
 
 
 def compact_raw_request_for_downstream(raw_task, max_chars=2400):
