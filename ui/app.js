@@ -3192,6 +3192,83 @@
     return null;
   }
 
+  const GOAL_ORCHESTRATOR_ROLE_RE =
+    /^(?:orchestrat(?:or|eur)|direct(?:eur|or)|chef\s+d['\u2019]?orchestre|coordinat(?:or|eur))(?:\s*\(solo\))?$/i;
+  const GOAL_GENERIC_SOLO_ROLE_RE = /^(?:lead|live[\s_]+lead|agent|step|task|solo|user|assistant)$/i;
+  const GOAL_COORDINATOR_IDS = new Set(['live_lead', 'stage_0_core', 'user_steering']);
+
+  function isCoordinatorAgentRecord(rawAgent) {
+    if (!rawAgent || typeof rawAgent !== 'object') return false;
+    const rawAgentId = String(rawAgent.id || '').toLowerCase();
+    return (
+      GOAL_COORDINATOR_IDS.has(rawAgentId) ||
+      String(rawAgent.raw_stage || '').toLowerCase() === 'coordinator'
+    );
+  }
+
+  function isSoloOrchestratorChecklist(list, baseSnap, targets) {
+    if (!Array.isArray(list) || list.length === 0) return false;
+    if (baseSnap && baseSnap.is_solo_turn === true) return true;
+
+    const rawAgents = Array.isArray(baseSnap?.agents) ? baseSnap.agents.filter((a) => a && typeof a === 'object') : [];
+    const rawJudges = Array.isArray(baseSnap?.jury?.judges)
+      ? baseSnap.jury.judges.filter((j) => j && typeof j === 'object')
+      : [];
+    const onlyCoordinatorAgents =
+      rawAgents.length > 0 && rawAgents.every((a) => isCoordinatorAgentRecord(a)) && rawJudges.length === 0;
+
+    let hasExplicitSoloIdentity = onlyCoordinatorAgents;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const target = targets[i] || null;
+
+      const explicitPhase = String(t.phase || t.phase_key || '').toLowerCase().trim();
+      if (explicitPhase && Object.prototype.hasOwnProperty.call(GOAL_PHASE_KEY_MAP, explicitPhase)) {
+        return false;
+      }
+      const stageFields = [t.stage_id, t.raw_stage, t.stage]
+        .map((v) => String(v || '').toLowerCase().trim())
+        .filter(Boolean);
+      if (stageFields.some((s) => s !== 'coordinator' && !GOAL_COORDINATOR_IDS.has(s))) {
+        return false;
+      }
+      if (String(t.judge_id || '').trim()) return false;
+      const explicitAgentId = String(t.agent_id || '').toLowerCase().trim();
+      if (explicitAgentId && !GOAL_COORDINATOR_IDS.has(explicitAgentId)) return false;
+
+      if (target) {
+        if (target.kind === 'judge' || target.isJudge || !isCoordinatorAgentRecord(target.agent)) {
+          return false;
+        }
+        hasExplicitSoloIdentity = true;
+      }
+
+      const mKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
+      if (mKey && VALID_MASCOT_KEYS.has(mKey)) {
+        if (mKey !== 'directeur' && mKey !== 'repos') return false;
+        if (mKey === 'directeur') hasExplicitSoloIdentity = true;
+      }
+
+      if (/^[wv]\d+\s*\u00b7/i.test(String(t.title || '').trim())) return false;
+
+      const isStepId = /^step_/i.test(String(t.id || t.task_id || '').trim());
+      if (isStepId) hasExplicitSoloIdentity = true;
+
+      const roleNorm = String(t.agent_role || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      if (roleNorm) {
+        if (GOAL_ORCHESTRATOR_ROLE_RE.test(roleNorm)) {
+          hasExplicitSoloIdentity = true;
+        } else if (!GOAL_GENERIC_SOLO_ROLE_RE.test(roleNorm)) {
+          return false;
+        }
+      } else if (!isStepId && mKey !== 'directeur' && !target && !onlyCoordinatorAgents) {
+        return false;
+      }
+    }
+
+    return hasExplicitSoloIdentity;
+  }
+
   function classifyTaskPhase(task, matchedAgent) {
     const t = task && typeof task === 'object' ? task : {};
     const rawAgent =
@@ -3218,14 +3295,7 @@
     const aRole = rawAgent ? String(rawAgent.role || rawAgent.judge || rawAgent.name || '').toLowerCase() : '';
     const aText = aStage + ' ' + aRole;
 
-    const rawAgentId = String(rawAgent?.id || '').toLowerCase();
-    const isCoordinatorAgent = Boolean(
-      rawAgent &&
-        (rawAgentId === 'live_lead' ||
-          String(rawAgent.raw_stage || '').toLowerCase() === 'coordinator' ||
-          rawAgentId === 'stage_0_core' ||
-          rawAgentId === 'user_steering')
-    );
+    const isCoordinatorAgent = isCoordinatorAgentRecord(rawAgent);
     const hasSpecialistAgent = Boolean(rawAgent && !isCoordinatorAgent);
     const agentIsJudge = Boolean(
       matchedAgent?.kind === 'judge' ||
@@ -3305,12 +3375,15 @@
       typeof isRunning === 'boolean'
         ? { ...baseSnap, status: isRunning ? 'running' : baseSnap.status === 'running' ? 'done' : (baseSnap.status || '') }
         : baseSnap;
+    const normalized = list.map((raw) => (raw && typeof raw === 'object' ? raw : {}));
+    const targets = normalized.map((task) => resolveTaskAgentTarget(task, baseSnap));
+    const soloChecklist = isSoloOrchestratorChecklist(normalized, baseSnap, targets);
     const buckets = new Map(GOAL_PHASE_DEFS.map((d) => [d.key, []]));
     const items = [];
-    for (let index = 0; index < list.length; index++) {
-      const task = list[index] && typeof list[index] === 'object' ? list[index] : {};
-      const target = resolveTaskAgentTarget(task, baseSnap);
-      const phase = classifyTaskPhase(task, target || null);
+    for (let index = 0; index < normalized.length; index++) {
+      const task = normalized[index];
+      const target = targets[index];
+      const phase = soloChecklist ? 'prep' : classifyTaskPhase(task, target || null);
       const status = effectiveTaskStatus(task.status, effSnap);
       const entry = { task, index, status, target, phase };
       items.push(entry);
@@ -3332,7 +3405,7 @@
         items: pItems,
       });
     }
-    const grouped = phases.length >= 2;
+    const grouped = !soloChecklist && phases.length >= 2;
     const sig = JSON.stringify([
       grouped,
       phases.map((p) => [p.key, p.done, p.total]),

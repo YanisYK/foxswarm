@@ -9248,6 +9248,187 @@ describe('GOAL card phase groups & clickable mascot jump', () => {
     eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'bundle must embed 23 WebP sprites');
     eq((bun.match(/data:video\/webm/g) || []).length, 0, 'bundle must embed 0 WebM payloads');
   });
+
+  it('(e) keeps solo Orchestrator update_steps checklists flat in exact 1-2-3-4 DOM order even with French/English tournament keywords while preserving multi-phase tournament grouping', () => {
+    const { ui, hooks, nodes } = loadGoalCardHarness();
+    const extractTitles = (html) =>
+      Array.from(html.matchAll(/<div class="task-title">([\s\S]*?)<\/div>/g)).map((m) => m[1]);
+
+    // 1. Live solo conversation via real backend_core.mjs update_steps parsing (no prior tournament)
+    const soloConv = 'f4100001-1111-4222-8333-444455550001';
+    const soloTitles = [
+      'Analyser le bug de groupement GOAL',
+      'Corriger groupGoalTasksByPhase dans ui/app.js',
+      'Mettre a jour la PR #35, verifier la CI et fusionner la PR #35',
+      'Verifier le rendu final avec le Jury et livrer',
+    ];
+    const nowMs = Date.now();
+    const mkIso = (offsetSec) => new Date(nowMs - 30000 + offsetSec * 1000).toISOString();
+    writeTranscript(soloConv, [
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: mkIso(1),
+        content: '<USER_REQUEST>Corriger le groupement GOAL solo</USER_REQUEST>',
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: mkIso(3),
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: soloTitles[0], status: 'done' },
+                { title: soloTitles[1], status: 'done' },
+                { title: soloTitles[2], status: 'in_progress' },
+                { title: soloTitles[3], status: 'pending' },
+              ]),
+            },
+          },
+        ],
+      },
+    ]);
+    const soloSnap = core.buildLiveConversationSnapshot(soloConv);
+    ok(soloSnap && soloSnap.tasks.length === 4, 'solo snapshot must expose all 4 sequential steps');
+    const soloGrouped = ui.groupGoalTasksByPhase(soloSnap.tasks, soloSnap, true);
+    eq(soloGrouped.grouped, false, 'solo Orchestrator update_steps checklist must never split into phases');
+    deq(
+      Array.from(soloGrouped.items.map((it) => it.task.title)),
+      soloTitles,
+      'solo checklist items must preserve exact 1-2-3-4 order'
+    );
+    hooks.state.tasksOpen = true;
+    hooks.state.snap = soloSnap;
+    hooks.state.lastGoalSig = '';
+    hooks.renderGoalCard(soloSnap);
+    const soloHtml = nodes.get('goalCard').innerHTML;
+    eq(soloHtml.includes('task-phase-head'), false, 'solo Orchestrator GOAL card must render zero .task-phase-head headers');
+    eq(soloHtml.includes('goal-phase-hdr'), false, 'solo Orchestrator GOAL card must render zero .goal-phase-hdr headers');
+    deq(extractTitles(soloHtml), soloTitles, 'solo Orchestrator GOAL card must render exact 1-2-3-4 DOM order');
+
+    // 2. Overlaid solo follow-up on a finished tournament (is_solo_turn === true with historical agents)
+    const ovConv = 'f4100001-1111-4222-8333-444455550002';
+    const priorRunId = '20261219_170000_goal_solo_prior_tourney';
+    const priorRunDir = join(fakeRunsDir, priorRunId);
+    mkdirSync(priorRunDir, { recursive: true });
+    writeFileSync(
+      join(priorRunDir, 'live_events.jsonl'),
+      [
+        { ts: mkIso(-60), type: 'run_started', data: { parent_conversation_id: ovConv, raw_task: 'Prior tournament', active_studios: ['code_strategy'] } },
+        { ts: mkIso(-50), type: 'agent_started', data: { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' } },
+        { ts: mkIso(-40), type: 'agent_finished', data: { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true } },
+        { ts: mkIso(-30), type: 'round_judged', data: { round: 1, min_score: 96, avg_score: 96, verdicts: [{ judge: 'R1 \u00b7 Tech', score: 96, blocking_issues: [] }] } },
+        { ts: mkIso(-20), type: 'run_finished', data: { best_min_score: 96 } },
+      ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+      'utf8'
+    );
+    const ovTitles = [
+      'Prepare build and review brief',
+      'Run local checks before merge',
+      'Mettre a jour la PR #35, verifier la CI et fusionner',
+      'Check Jury audit notes and wrap up',
+    ];
+    writeTranscript(ovConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: mkIso(10), content: '<USER_REQUEST>Quick solo follow-up</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: mkIso(12),
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: ovTitles[0], status: 'done' },
+                { title: ovTitles[1], status: 'done' },
+                { title: ovTitles[2], status: 'in_progress' },
+                { title: ovTitles[3], status: 'pending' },
+              ]),
+            },
+          },
+        ],
+      },
+    ]);
+    const ovSnap = core.getRunSnapshot(`chat_${ovConv}`);
+    ok(ovSnap && ovSnap.tasks.length === 4, 'overlaid solo snapshot must expose all 4 steps');
+    eq(ovSnap.is_solo_turn, true, 'overlaid solo follow-up must set is_solo_turn = true');
+    const ovGrouped = ui.groupGoalTasksByPhase(ovSnap.tasks, ovSnap, true);
+    eq(ovGrouped.grouped, false, 'is_solo_turn checklist must stay flat even when prior tournament agents exist');
+    hooks.state.snap = ovSnap;
+    hooks.state.lastGoalSig = '';
+    hooks.renderGoalCard(ovSnap);
+    const ovHtml = nodes.get('goalCard').innerHTML;
+    eq(ovHtml.includes('task-phase-head'), false, 'is_solo_turn GOAL card must render zero phase headers');
+    deq(extractTitles(ovHtml), ovTitles, 'is_solo_turn GOAL card must preserve exact 1-2-3-4 DOM order');
+
+    // 3. Direct boundary checks: step_* IDs without roles, Directeur/Orchestrator roles without step_* IDs, and coordinator-only agents
+    const stepIdOnlyTasks = [
+      { id: 'step_0', title: 'Inspect build config', status: 'done' },
+      { id: 'step_1', title: 'Review diff carefully', status: 'done' },
+      { id: 'step_2', title: 'Merge and fusionner la PR #35', status: 'in_progress' },
+      { id: 'step_3', title: 'Confirm Jury sign-off', status: 'pending' },
+    ];
+    const stepIdRes = ui.groupGoalTasksByPhase(stepIdOnlyTasks, { status: 'running', agents: [] }, true);
+    eq(stepIdRes.grouped, false, 'step_* checklist with no specialist roles must stay flat');
+    deq(Array.from(stepIdRes.items.map((it) => it.task.title)), stepIdOnlyTasks.map((t) => t.title));
+
+    const roleOnlyTasks = [
+      { title: 'Plan build steps', status: 'done', agent_role: 'Orchestrator' },
+      { title: 'Review test logs', status: 'done', agent_role: 'Directeur' },
+      { title: 'Fusionner la PR #35', status: 'in_progress', agent_role: 'Orchestrator' },
+      { title: 'Verify Jury checklist', status: 'pending', agent_role: 'Directeur' },
+    ];
+    const roleOnlyRes = ui.groupGoalTasksByPhase(roleOnlyTasks, { status: 'running', agents: [] }, true);
+    eq(roleOnlyRes.grouped, false, 'Orchestrator/Directeur-only checklist without step_* IDs must stay flat');
+    deq(Array.from(roleOnlyRes.items.map((it) => it.task.title)), roleOnlyTasks.map((t) => t.title));
+
+    const coordOnlySnap = {
+      status: 'running',
+      agents: [{ id: 'live_lead', role: 'Orchestrator', raw_stage: 'coordinator', status: 'running' }],
+    };
+    const blankRoleTasks = [
+      { title: 'Inspect files', status: 'done' },
+      { title: 'Fusionner la PR #35', status: 'in_progress' },
+      { title: 'Jury verification', status: 'pending' },
+    ];
+    const coordOnlyRes = ui.groupGoalTasksByPhase(blankRoleTasks, coordOnlySnap, true);
+    eq(coordOnlyRes.grouped, false, 'coordinator-only snapshot with plain tasks must stay flat');
+    deq(Array.from(coordOnlyRes.items.map((it) => it.task.title)), blankRoleTasks.map((t) => t.title));
+
+    // 4. Real multi-agent tournament run keeps canonical PREP / BUILDERS / CHAMPION / JURY headers 100% intact
+    const tourneySnap = {
+      status: 'running',
+      is_solo_turn: false,
+      goal_card: { title: 'Tournament Build', subtitle: 'Multi-agent execution', is_pending: false },
+      agents: [
+        { id: 'live_lead', role: 'Orchestrator', raw_stage: 'coordinator', status: 'running' },
+        { id: 's2_w1', role: 'W1 \u00b7 Core Fix', stage_id: 'stage_2_compete_1', raw_stage: 'stage_2_compete', status: 'done' },
+        { id: 's2_synth', role: 'Lead Integrator', stage_id: 'stage_2_synth', raw_stage: 'stage_2_synth', status: 'in_progress' },
+        { id: 's3_j1', role: 'Technical & Proof Judge', stage_id: 'stage_3_r1_judge', raw_stage: 'stage_3', status: 'pending' },
+      ],
+      tasks: [
+        { id: 'step_0', title: 'Frame brief', status: 'done', agent_role: 'Orchestrator', mascot_key: 'directeur' },
+        { id: 'step_1', title: 'W1 \u00b7 Implement fix', status: 'done', agent_role: 'W1 \u00b7 Core Fix', mascot_key: 'codeur' },
+        { id: 'step_2', title: 'Synthesize champion', status: 'in_progress', agent_role: 'Lead Integrator', mascot_key: 'fusionneur' },
+        { id: 'step_3', title: 'Audit proof', status: 'pending', agent_role: 'Technical & Proof Judge', mascot_key: 'juge_tech' },
+      ],
+    };
+    const tourneyRes = ui.groupGoalTasksByPhase(tourneySnap.tasks, tourneySnap, true);
+    eq(tourneyRes.grouped, true, 'real multi-agent tournament run must remain phase-grouped');
+    deq(Array.from(tourneyRes.phases.map((p) => p.key)), ['prep', 'builders', 'champion', 'jury']);
+    hooks.state.snap = tourneySnap;
+    hooks.state.lastGoalSig = '';
+    hooks.renderGoalCard(tourneySnap);
+    const tourneyHtml = nodes.get('goalCard').innerHTML;
+    eq((tourneyHtml.match(/class="task-phase-head/g) || []).length, 4, 'real multi-agent tournament must render 4 phase headers');
+
+    // 5. Compiled bundle parity check for the solo checklist guard
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bun = readFileSync(bundleHtmlPath, 'utf8');
+    ok(appJs.includes('isSoloOrchestratorChecklist') && bun.includes('isSoloOrchestratorChecklist'), 'ui/app.js and ui/foxswarm.html must both contain isSoloOrchestratorChecklist');
+  });
 });
 
 describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Jury, SSE & MCP hygiene', () => {
