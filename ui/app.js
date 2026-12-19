@@ -6402,6 +6402,24 @@
     if ((e.key === 'Enter' || e.key === ' ') && e.target?.matches?.('[data-click-agent],[data-click-judge]')) {
       e.preventDefault();
       e.target.click();
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && !state.lightboxOpen) {
+      const tabMap = { '1': 'overview', '2': 'members', '3': 'graph', '4': 'jury' };
+      const targetTab = tabMap[e.key];
+      if (targetTab) {
+        const active = document.activeElement;
+        const el = active || e.target;
+        const isEditable = Boolean(
+          el?.closest?.('input, textarea, select, [contenteditable="true"]') ||
+          el?.isContentEditable
+        );
+        if (!isEditable) {
+          e.preventDefault();
+          setTab(targetTab);
+          document.querySelector(`.tab[data-tab="${targetTab}"]`)?.focus?.();
+        }
+      }
     }
   });
 
