@@ -1832,16 +1832,31 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     _attr_mode = _lesson_attr_mod.attribution_mode() if (_lesson_attr_mod is not None and hasattr(_lesson_attr_mod, "attribution_mode")) else "off"
     _mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)
     _smart_mem_lead_raw = ""
-    if _lesson_attr_mod is not None and _attr_mode == "enforce" and hasattr(_lesson_attr_mod, "select_top_k"):
-        _picked_lessons = _lesson_attr_mod.select_top_k(
-            _mem_dir_path,
-            candidates=list(_ws_rel_files or ()) + [task],
-            studio_tags=active_studios,
-            top_k=5,
-            max_chars=_mem_lead_cap,
-        )
-        if _picked_lessons:
-            _smart_mem_lead_raw = _lesson_attr_mod.format_compact_bullets(_picked_lessons, max_chars=_mem_lead_cap)
+    _tracked_injected_ids = []
+    _tracked_holdout_ids = []
+    if _lesson_attr_mod is not None and _attr_mode in ("shadow", "enforce") and hasattr(_lesson_attr_mod, "select_top_k"):
+        try:
+            _picked_lessons = _lesson_attr_mod.select_top_k(
+                _mem_dir_path,
+                candidates=list(_ws_rel_files or ()) + [task],
+                studio_tags=active_studios,
+                top_k=5,
+                max_chars=_mem_lead_cap,
+            )
+            _cand_ids = [str(m["id"]) for m in (_picked_lessons or []) if isinstance(m, dict) and m.get("id")]
+            if _cand_ids and hasattr(_lesson_attr_mod, "record_injection"):
+                _tracked_holdout_ids = list(
+                    _lesson_attr_mod.record_injection(_mem_dir_path, _cand_ids, task_id=run_id, run_id=run_id) or []
+                )
+                _holdout_set = set(_tracked_holdout_ids)
+                _tracked_injected_ids = [lid for lid in _cand_ids if lid not in _holdout_set]
+            if _attr_mode == "enforce" and _picked_lessons:
+                _enforce_lessons = [m for m in _picked_lessons if str(m.get("id")) not in set(_tracked_holdout_ids)]
+                if _enforce_lessons:
+                    _smart_mem_lead_raw = _lesson_attr_mod.format_compact_bullets(_enforce_lessons, max_chars=_mem_lead_cap)
+        except Exception:
+            _tracked_injected_ids = []
+            _tracked_holdout_ids = []
     if not _smart_mem_lead_raw:
         _smart_mem_lead_raw = arena_core._strip_raw_md_symbols(
             arena_core.load_memory_lessons(
@@ -2876,10 +2891,28 @@ Constraints & Isolation
                     },
                     "required": ["winner_label", "winner_artifact_path", "visual_rationale_fr", "borrow_from_other_variant"],
                 }
-                ab_variants_md = "\n".join(
-                    f"- Variant {v.get('label', '?')}: {v.get('artifact_path', '')} ({v.get('concept', '')})"
-                    for v in ab_check["verified"]
+                _use_blind_ab = (
+                    os.environ.get("FOXSWARM_BLIND_IDS", "0").strip() == "1"
+                    and _harness_guards_mod is not None
+                    and _harness_guards_mod.guards_enabled()
+                    and hasattr(_harness_guards_mod, "assign_blind_ids")
                 )
+                _ab_id_to_lbl = {}
+                _ab_raw_labels = [str(v.get("label") or f"v{idx + 1}") for idx, v in enumerate(ab_check["verified"])]
+                if _use_blind_ab:
+                    _ab_id_to_lbl, _ab_lbl_to_id = _harness_guards_mod.assign_blind_ids(
+                        _ab_raw_labels, run_id=run_id, round_idx=0, mode="visual_ab"
+                    )
+                    ab_variants_md = "\n".join(
+                        f"- Variant {_ab_lbl_to_id.get(str(v.get('label') or f'v{idx + 1}'), '?')}: "
+                        f"{v.get('artifact_path', '')} ({v.get('concept', '')})"
+                        for idx, v in sorted(enumerate(ab_check["verified"]), key=lambda p: _ab_lbl_to_id.get(str(p[1].get("label") or f"v{p[0] + 1}"), "ZZ"))
+                    )
+                else:
+                    ab_variants_md = "\n".join(
+                        f"- Variant {v.get('label', '?')}: {v.get('artifact_path', '')} ({v.get('concept', '')})"
+                        for v in ab_check["verified"]
+                    )
                 ab_bench_line = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
                 ab_res = await safe_run_agent(
                     "stage_2_visual_ab",
@@ -2908,6 +2941,14 @@ Choose the strongest pixel direction and list up to 3 micro-details worth borrow
                 )
                 if ab_res["ok"]:
                     ab_visual_decision = arena_core.sanitize_payload_dashes(ab_res["value"])
+                    if _use_blind_ab and _ab_id_to_lbl:
+                        _chosen_bid = str(ab_visual_decision.get("winner_label") or "").strip().upper()
+                        _mapped_lbl = _ab_id_to_lbl.get(_chosen_bid)
+                        if not _mapped_lbl:
+                            _mapped_lbl = _harness_guards_mod.neutral_fallback_label(_ab_raw_labels)
+                        ab_visual_decision["blind_winner_id"] = _chosen_bid
+                        ab_visual_decision["winner_label"] = _mapped_lbl
+                        ab_visual_decision["blind_ids_used"] = True
                     emit_live(
                         "ab_decision",
                         {
@@ -3940,6 +3981,43 @@ Constraints & Execution Rule
                         )
                     except Exception:
                         pass
+
+    if (
+        _lesson_attr_mod is not None
+        and _attr_mode in ("shadow", "enforce")
+        and hasattr(_lesson_attr_mod, "record_outcome")
+        and (_tracked_injected_ids or _tracked_holdout_ids)
+    ):
+        _has_blockers = int((best_ranking or {}).get("blocking_total", 999)) > 0
+        _n_inj = max(1, len(_tracked_injected_ids))
+        for _lid in _tracked_injected_ids:
+            try:
+                _lesson_attr_mod.record_outcome(
+                    _mem_dir_path,
+                    _lid,
+                    cohort="injected_only",
+                    error_recurred=not final_approved,
+                    regression=_has_blockers,
+                    isolated=(_n_inj == 1),
+                    outcome_class="prevented" if final_approved else "failed_to_prevent",
+                    n_coapplied=_n_inj,
+                )
+            except Exception:
+                pass
+        for _lid in _tracked_holdout_ids:
+            try:
+                _lesson_attr_mod.record_outcome(
+                    _mem_dir_path,
+                    _lid,
+                    cohort="holdout",
+                    error_recurred=not final_approved,
+                    regression=_has_blockers,
+                    isolated=False,
+                    outcome_class="neutral" if final_approved else "failed_to_prevent",
+                    n_coapplied=1,
+                )
+            except Exception:
+                pass
     summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
     blind_audit = {
         "approved": final_approved,
