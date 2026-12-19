@@ -1350,13 +1350,15 @@ describe('FoxSwarm v1.0 - rebrand, portability, overlaid requests, cancellation 
       { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${parConv}/task-99 content=Task id "${parConv}/task-99" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>` },
     ]);
     assert.equal(core.detectParentTranscriptCancellation(parConv, parRunId, baseMs).cancelled, false, 'unrelated killed helper task must not cancel running tournament');
-    writeTranscript(parConv, [
+    // Distinct conversation id: the stat-key cache (mtime+size) could collide on Windows after two same-size rewrites of one file.
+    const parConvKill = 'bbbb4444-5555-6666-7777-888899990001';
+    writeTranscript(parConvKill, [
       { step_index: 1, type: 'USER_INPUT', created_at: iso(0), content: 'Run FoxSwarm' },
       { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(1), tool_calls: [{ name: 'run_workflow', args: { ScriptPath: 'foxswarm/run.py', Description: 'FoxSwarm' } }] },
-      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Tool is running as a background task with task id: ${parConv}/task-10` },
-      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${parConv}/task-10 content=Task id "${parConv}/task-10" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>` },
+      { step_index: 3, type: 'GENERIC', status: 'RUNNING', created_at: iso(2), content: `Tool is running as a background task with task id: ${parConvKill}/task-10` },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(5), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${iso(5)} sender=${parConvKill}/task-10 content=Task id "${parConvKill}/task-10" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>` },
     ]);
-    assert.equal(core.detectParentTranscriptCancellation(parConv, parRunId, baseMs).cancelled, true, 'killing the tracked workflow task must still cancel the tournament');
+    assert.equal(core.detectParentTranscriptCancellation(parConvKill, parRunId, baseMs).cancelled, true, 'killing the tracked workflow task must still cancel the tournament');
 
     // (4) run_command git toolSummary precedence without breaking fallback or test detection
     const gitSummary = core.translateToolCall('run_command', {
