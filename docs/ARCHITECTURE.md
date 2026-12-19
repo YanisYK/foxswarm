@@ -22,7 +22,7 @@ flowchart TD
     Skill["skills/foxswarm/SKILL.md"]
     WF["scripts/foxswarm_workflow.py"]
     Core["scripts/foxswarm_core.py"]
-    ExtMods["6 Sibling Modules (fastpath, pipeline, probes_ext, contracts, memory, visual_diff)"]
+    ExtMods["8 Runtime Sibling Modules (fastpath, pipeline, probes_ext, contracts, memory, visual_diff, harness_guards, lesson_attribution)"]
     Studios["studios/studio_profiles.json"]
     GitSafe["Isolated GIT_INDEX_FILE + Non-Git Backups"]
   end
@@ -30,7 +30,7 @@ flowchart TD
   subgraph RunStore["Portable Run State (~/.gemini/foxswarm/)"]
     Runs["runs/{run_id}/ (live_events.jsonl, arena_state.json, brief.md, tracks/)"]
     Latest["runs/latest_run.json"]
-    Mem["memory/lessons_learned.md"]
+    Mem["memory/ (lessons_learned.md, lessons_events.jsonl, lessons_store.json)"]
   end
 
   subgraph ReadPlane["Read-Only Observation Plane (Node.js ESM)"]
@@ -106,9 +106,9 @@ When a user triggers `/foxswarm`, the host orchestrator emits an uncollapsed lau
 
 `foxswarm_core.py` uses only the Python standard library (`ast`, `ctypes`, `difflib`, `fnmatch`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `tempfile`, `unicodedata`). Opportunistic tools (`ruff`, `tsc`, `playwright`, `ffmpeg`, `ffprobe`, `PIL`) are detected dynamically and degrade cleanly when absent.
 
-### Modular Engine Extensions (6 Sibling Modules)
+### Modular Engine Extensions (8 Runtime Modules + Eval Runner)
 
-Both `foxswarm_core.py` and `foxswarm_workflow.py` import 6 focused sibling modules relative to `Path(__file__).resolve().parent` (matching `_resolve_foxswarm_core_path`) so scripts run identically regardless of active CWD:
+Both `foxswarm_core.py` and `foxswarm_workflow.py` import 8 focused runtime sibling modules relative to `Path(__file__).resolve().parent` (matching `_resolve_foxswarm_core_path`) so scripts run identically regardless of active CWD, paired with a standalone 0-token evaluation fixture runner:
 
 1. **Workspace Fast-Path (`foxswarm_fastpath.py`)**: `can_use_workspace_share()` and `resolve_direct_disjoint_write()` verify Git worktree share eligibility and direct disjoint disk-write rollback safety upfront with zero side effects.
 2. **Pipelined Wave Synthesis (`foxswarm_pipeline.py`)**: `run_wave_with_pipelined_groups()` flushes early worker tracks and overlaps 8-10 Group Synthesis with slower peers while preserving exact deterministic `wave_angles` ordering and safe cancellation/error isolation.
@@ -116,6 +116,9 @@ Both `foxswarm_core.py` and `foxswarm_workflow.py` import 6 focused sibling modu
 4. **Cross-Module Contract Drift (`foxswarm_contracts.py`)**: `check_cross_module_contracts()` and `format_contract_drift_block()` validate local JS/MJS/CJS/TS/TSX and Python imports/exports in under 1s using `ast` and regex, ignoring third-party packages and TypeScript `import type` syntax.
 5. **Stack-Aware Memory Ranking (`foxswarm_memory.py`)**: `extract_task_stack_tokens()` and `rank_memory_lessons()` surface the top-K most relevant persistent lessons per task, active studio, and touched files with deterministic tie-breaking.
 6. **Backstage-Only Visual Diffs (`foxswarm_visual_diff.py`)**: `snapshot_round_visuals()`, `build_backstage_before_after_sheets()`, and `format_backstage_diff_block()` write round snapshots and before/after sheets exclusively under `<run_dir>/tracks/round_visuals/` and `<run_dir>/tracks/before_after/` for Jury `read_file` auditing; they NEVER mutate `rendered_artifacts`, `final_render_ready`, or UI state.
+7. **Harness Reliability Guards (`foxswarm_harness_guards.py`)**: Zero-dependency stdlib guards (`FOXSWARM_HARNESS_GUARDS=1` default) enforcing verdict-leakage validation (`validate_experience_entry`), default-on deterministic blind candidate IDs (`FOXSWARM_BLIND_IDS=1`), `RunLedger`, `compute_run_identity` (`SHA-256[:16]`), `promote_gate`, `parse_optional_score`, cross-platform `atomic_lockfile`, and `scrub_personal_paths`.
+8. **Lesson Attribution Engine (`foxswarm_lesson_attribution.py`)**: Additive sidecar (`lessons_events.jsonl` + rebuildable `lessons_store.json`) under `LESSON_ATTRIBUTION_MODE=auto` (cold-start `shadow`, graduating automatically to `enforce` at `>= 5` outcome events or `>= 1` quarantined lesson via `resolve_effective_attribution_mode()`) with 10% holdout lift, Beta-LCB decay, quarantine-before-probation lifecycle, Jaccard dedup, polarity conflict suppression, and `--as-of` replay.
+9. **0-Token Evaluation Fixtures (`foxswarm_eval_fixtures.py`, test-only)**: Standalone stdlib suite verifying reliability gates `E1` to `E7` in `< 0.5 s` with zero tokens and zero host state reads.
 
 ### Portable Storage and Environment Overrides
 
@@ -134,6 +137,8 @@ All mutable workflow state lives outside the target repository under `~/.gemini/
 | `FOXSWARM_MCP_REGISTRY` | `~/.gemini/mcp-servers/mcp-lazy-gateway/data/registry.json` | Optional lazy-gateway registry (silently skipped if absent). |
 | `FOXSWARM_PREFS_FILE` | `<pluginRoot>/.cache/ui_prefs.json` | Cross-conversation UI preference persistence (`ARENA_PREFS_FILE` alias). |
 
+For runtime reliability feature flags (`FOXSWARM_HARNESS_GUARDS`, `FOXSWARM_BLIND_IDS`, `LESSON_ATTRIBUTION_MODE`, `FOXSWARM_GROUP_SYNTH_THRESHOLD`, `FOXSWARM_STRICT_EXPERIENCE`), see [Troubleshooting & FAQ](TROUBLESHOOTING.md).
+
 ### On-Disk Run Layout
 
 Each workflow execution allocates a unique `run_id` formatted as `YYYYMMDD_HHMMSS_<task_slug>_<4-hex>` (`create_run_id`) and writes structured artifacts into `<FOXSWARM_RUNS_DIR>/<run_id>/`:
@@ -141,7 +146,9 @@ Each workflow execution allocates a unique `run_id` formatted as `YYYYMMDD_HHMMS
 ```text
 ~/.gemini/foxswarm/
 ├── memory/
-│   └── lessons_learned.md          # Domain-tagged persistent lessons (max 12/studio, 60 total)
+│   ├── lessons_learned.md          # Domain-tagged persistent lessons (max 12/studio, 60 total)
+│   ├── lessons_events.jsonl        # Append-only lesson attribution & outcome event log
+│   └── lessons_store.json          # Rebuildable lifecycle projection (active/probation/quarantined)
 └── runs/
     ├── latest_run.json             # Atomic pointer updated at run start, goal update, and completion
     └── <run_id>/
@@ -182,12 +189,16 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 
 | Phase | Standard Stall Timeout | Standard Hard Timeout | Heavy Media (`video_motion` / `3d_webgl`) Stall | Heavy Media Hard |
 | --- | --- | --- | --- | --- |
-| `judge` | `240s` | `480s` | `240s` | `480s` |
-| `stage_1` / `director` / `grounding` | `300s` | `600s` | `300s` | `600s` |
-| `semi` (Group Synthesis) | `360s` | `900s` | `360s` | `900s` |
-| `compete` / `improve` | `420s` | `1500s` | `600s` | `2400s` |
-| `synth` / `visual_ab` | `480s` | `1800s` | `660s` | `2700s` |
+| `pre_jury` | `240s` | `720s` | `300s` | `900s` |
+| `judge` | `270s` | `720s` | `330s` | `900s` |
+| `stage_1` / `director` / `grounding` | `300s` | `780s` | `300s` | `780s` |
+| `semi` (Group Synthesis) | `360s` | `1080s` | `360s` | `1080s` |
+| `improve` | `270s` | `1200s` | `360s` | `1800s` |
+| `compete` | `420s` | `1500s` | `600s` | `2400s` |
+| `synth` / `visual_ab` / focused `compete` | `480s` | `1800s` | `660s` | `2700s` |
 | Default fallback | `360s` | `1200s` | `360s` | `1200s` |
+
+`improve` rounds also record soft `no_file_change_s` telemetry alongside the tightened `270s`/`360s` idle stall ceilings.
 
 When an agent exceeds its stall or hard ceiling, `AgentStallError` cancels the hung coroutine cleanly, emits `agent_stalled`, and (when `recover_on_stall=True`) runs at most `1` focused recovery attempt at `0.75x` tightened timeout ceilings. If recovery also fails, peer waves continue unblocked and the incomplete track is explicitly handed to the Lead Integrator for direct takeover.
 
@@ -267,8 +278,8 @@ Because MCP App HTML resources run in sandboxed iframes without external network
 The UI (`ui/shell.html`, `ui/app.js`, `ui/graph.js`) implements:
 - **Strict per-conversation scoping**: Passes `strict=1` with `window.sidecar.conversationId` (or `?conversationId=`). Conversations without FoxSwarm activity display a calm sleeping-fox empty state and never leak agents from unrelated chats.
 - **Dynamic Island (`#focusIslandShell` / `#focusIsland`)**: Single-surface Option C activity indicator (`buildFocusIslandPayload`) prioritizing Needs you (#1, `.is-needs-you`, amber dot, `"Needs you"` | `Chat` chevron via `#focusActionLabelText`, expanded `"Action needed"` + `"Open chat"` cue) > Final render ready (#2, `.is-render-ready`, emerald dot, `"Render ready"` | `Jury` chevron, expanded `"Final render ready"` + `"Jury stage"` footer + `"Open Jury"` cue, per-revision acknowledgment via `seenFinalRenderRev`) > active running agent (#3). Both Option C alert modes inherit the native 220px compact width with zero nested HTML pills, neutral monochrome borders/rails, `180 ms` hover-intent, `14px/14px` symmetry, and `0px` CLS.
-- **4 Synchronized Tabs**:
-  - `Overview`: Swarm-styled reformulated goal card with calm `Recovered by Integrator` task reconciliation, current-run Jury score hero card (shown only once the current run's Jury finishes), and grouped agent status list (`Needs you` pinned first, `Orchestrator`, `Active`, and completed agents) with enlarged pixel mascot tiles.
+- **4 Synchronized Tabs (`1-4` keyboard shortcuts)**:
+  - `Overview`: Swarm-styled reformulated goal card with inline phase mini-headers (`Prep`, `Builders`, `Groups`, `Champion`, `Jury` with tabular `done/total` counters when tasks span `>= 2` phases), accessible clickable mascot buttons (`.task-mascot-btn`) opening the matching agent chat or Jury tab, calm `Recovered by Integrator` task reconciliation, current-run Jury score hero card (shown only once the current run's Jury finishes), and grouped agent status list (`Needs you` pinned first, `Orchestrator`, `Active`, and completed agents) with enlarged pixel mascot tiles.
   - `Members`: Complete team directory with filters and compact wave accordions.
   - `Graph`: Interactive SVG renderer (`ui/graph.js`) supporting `Steps` (5-lane constellation: `Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) and `Network` (radial hub-and-spoke topology with exchange counters), playback timeline scrubbing, `Current`/`History` scope toggle, `Hide inactive` live filter, and `prefers-reduced-motion` compliance.
   - `Jury`: Visual-only Final Render viewer (`#juryFinalRender`, `#juryFinalVideo`, `#juryFinalImg`, `#renderLightbox`; hidden on pure-code runs), `jury_chat_open`-scoped live feedback composer (`#juryChatBox`, `#juryNotesList`, `#juryAttachBtn`, `#juryPinTimeBtn`), Output Quality summary card with smooth in-place 366ms score & 3-pillar bar micro-transitions (`Engineering`, `Design`, `Polish`, `prefers-reduced-motion` safe), chronological round/verdict timeline, verified artifact previews, and collapsible `Previous jury runs` archive.
@@ -327,7 +338,7 @@ If `is_git_repo(cwd)` returns true, `foxswarm_workflow.py` creates a private tem
    - Copies the repository's real `.git/index` into `temp_git_index` (leaving `.git/index`, `HEAD`, branches, stash, and `git log` completely untouched).
    - Runs `git add -A` and `git write-tree` with `GIT_INDEX_FILE=temp_git_index`, producing an immutable Git tree SHA covering both tracked and untracked files.
    - Records the exact file set via `git ls-tree -r --name-only -z <tree_sha>`.
-   - Captured once pre-run (`pre_run_git_tree`) and refreshed after every `KEEP` Jury round (`best_git_tree`).
+   - Captured once pre-run (`pre_run_git_tree`, overlapped read-only with Stage 1 and awaited before Stage 2 mutates disk) and refreshed after every `KEEP` Jury round (`best_git_tree` + `best_git_files` persisted in `arena_state.json` for resume safety).
 2. **Rollback (`restore_git_tree`)**:
    - Captures the current file set, computes `extra_files = current_files - target_files`, removes newly created untracked files from the regressed round, and prunes empty parent directories (`_prune_empty_parent_dirs`, stopping before `.git` and repo root).
    - Restores every file cleanly via `git checkout <target_tree_sha> -- .` using `GIT_INDEX_FILE=temp_git_index`.

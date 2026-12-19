@@ -24,6 +24,7 @@ import {
 import {
   addJuryNote,
   closeSummariesDb,
+  computeSnapshotDelta,
   deleteJuryNote,
   ensureSqliteReady,
   getAgentChat,
@@ -33,6 +34,7 @@ import {
   isValidConvId,
   isValidRunId,
   listRuns,
+  LruCache,
   readSafeArtifact,
   resolveRootConversationId,
   resolveRunsForConversation,
@@ -46,6 +48,38 @@ const uiHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
 const APP_URI = 'ui://foxswarm/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 const MAX_MCP_ARTIFACT_BYTES = 600 * 1024; // 600 KiB raw -> <= 800 KiB base64 (< 1 MiB MCP CallToolResult cap)
+const MCP_RUN_DELTA_MAX_RUNS = 16;
+const MCP_RUN_DELTA_HISTORY_PER_RUN = 4;
+const _mcpRunSnapshotHistory = new LruCache(MCP_RUN_DELTA_MAX_RUNS);
+
+function normalizeMcpEtag(raw) {
+  return String(raw || '').trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+}
+
+function sanitizeOneLineLabel(raw, fallback = '(empty)', maxLen = 80) {
+  const clean = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return fallback;
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}...` : clean;
+}
+
+function getCachedMcpSnapshot(runKey, etag) {
+  if (!runKey || !etag) return null;
+  const perRun = _mcpRunSnapshotHistory.get(runKey);
+  return perRun ? perRun.get(etag) || null : null;
+}
+
+function recordMcpSnapshotHistory(runKey, etag, fullSnap) {
+  if (!runKey || !etag || !fullSnap) return;
+  let perRun = _mcpRunSnapshotHistory.get(runKey);
+  if (!perRun) {
+    perRun = new LruCache(MCP_RUN_DELTA_HISTORY_PER_RUN);
+    _mcpRunSnapshotHistory.set(runKey, perRun);
+  }
+  perRun.set(etag, fullSnap);
+}
 
 function isSafeRequestedRunId(rawId) {
   if (typeof rawId !== 'string') return false;
@@ -199,6 +233,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           runId: { type: 'string' },
           etag: { type: 'string' },
+          sinceEtag: { type: 'string' },
           demoStep: { type: 'number' },
         },
         required: ['runId'],
@@ -326,10 +361,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
 
     if (name === 'foxswarm_list_runs') {
+      const hasExplicitConv =
+        Object.prototype.hasOwnProperty.call(args, 'convId') ||
+        Object.prototype.hasOwnProperty.call(args, 'conversationId');
       const rawConvId = String(args.convId || args.conversationId || '').trim();
       const convId = isValidConvId(rawConvId) ? rawConvId : '';
       const rootConvId = convId ? resolveRootConversationId(convId) : '';
-      const strict = Boolean(args.strict);
+      const strict =
+        args.strict === false
+          ? false
+          : Boolean(
+              args.strict === true ||
+                args.strict === '1' ||
+                args.strict === 'true' ||
+                hasExplicitConv
+            );
       const runs = strict
         ? convId
           ? resolveRunsForConversation(convId)
@@ -360,17 +406,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     if (name === 'foxswarm_get_run') {
       const runId = String(args.runId || '').trim();
-      const clientEtag = String(args.etag || '').trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+      const safeRunLabel = sanitizeOneLineLabel(runId, '(empty)');
+      const clientEtag = normalizeMcpEtag(args.etag);
+      const sinceEtag = normalizeMcpEtag(args.sinceEtag);
       const rawStep = args.demoStep;
       const demoStep =
         rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep))
           ? Number(rawStep)
           : null;
-      const snap = getRunSnapshot(runId, { demoStep });
+      const snap = isSafeRequestedRunId(runId) ? getRunSnapshot(runId, { demoStep }) : null;
       if (!snap) {
         return {
           isError: true,
-          content: [{ type: 'text', text: `Run not found: ${runId || '(empty)'}.` }],
+          content: [{ type: 'text', text: `Run not found: ${safeRunLabel}.` }],
           structuredContent: { error: 'run_not_found' },
         };
       }
@@ -379,16 +427,33 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (clientEtag && snap.etag && clientEtag === compositeEtag) {
         const unchangedPayload = { unchanged: true };
         return {
-          content: [{ type: 'text', text: `Run ${runId} unchanged.` }],
+          content: [{ type: 'text', text: `Run ${safeRunLabel} unchanged.` }],
           structuredContent: unchangedPayload,
         };
       }
+      const historyKey = String(runId || snap.run_id || '');
+      const prevFull = sinceEtag ? getCachedMcpSnapshot(historyKey, sinceEtag) : null;
       const out = { ...snap, etag: compositeEtag, ui_prefs: uiPrefs };
+      recordMcpSnapshotHistory(historyKey, compositeEtag, out);
+      if (sinceEtag && prevFull && prevFull.etag === sinceEtag) {
+        const delta = computeSnapshotDelta(prevFull, out);
+        if (delta) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Loaded delta for run ${sanitizeOneLineLabel(out.run_id || runId, safeRunLabel)}.`,
+              },
+            ],
+            structuredContent: delta,
+          };
+        }
+      }
       return {
         content: [
           {
             type: 'text',
-            text: `Loaded run ${out.run_id || runId} (${out.status || 'unknown'}, ${(out.agents || []).length} agents).`,
+            text: `Loaded run ${sanitizeOneLineLabel(out.run_id || runId, safeRunLabel)} (${out.status || 'unknown'}, ${(out.agents || []).length} agents).`,
           },
         ],
         structuredContent: out,
@@ -458,7 +523,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           content: [
             {
               type: 'text',
-              text: `Video artifact ${payload.name} (${payload.mime}) is stream-only over HTTP 206 Range.`,
+              text: `Video artifact ${sanitizeOneLineLabel(payload.name, 'video')} (${payload.mime}) is stream-only over HTTP 206 Range.`,
             },
           ],
           structuredContent: payload,
@@ -493,7 +558,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         content: [
           {
             type: 'text',
-            text: `Loaded artifact ${art.filename} (${art.mime}, ${art.buffer.length} bytes).`,
+            text: `Loaded artifact ${sanitizeOneLineLabel(art.filename, 'artifact')} (${art.mime}, ${art.buffer.length} bytes).`,
           },
         ],
         structuredContent: payload,
@@ -509,7 +574,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (!res.ok) {
         return {
           isError: true,
-          content: [{ type: 'text', text: res.message || `Failed to save Jury note (${res.error}).` }],
+          content: [{ type: 'text', text: sanitizeOneLineLabel(res.message || `Failed to save Jury note (${res.error}).`, 'Failed to save Jury note.', 240) }],
           structuredContent: { ok: false, error: res.error, ...(res.message ? { message: res.message } : {}) },
         };
       }
@@ -530,7 +595,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (!res.ok) {
         return {
           isError: true,
-          content: [{ type: 'text', text: res.message || `Failed to delete Jury note (${res.error}).` }],
+          content: [{ type: 'text', text: sanitizeOneLineLabel(res.message || `Failed to delete Jury note (${res.error}).`, 'Failed to delete Jury note.', 240) }],
           structuredContent: {
             ok: false,
             error: res.error,
@@ -554,7 +619,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     return {
       isError: true,
-      content: [{ type: 'text', text: `Unknown tool: ${name}` }],
+      content: [{ type: 'text', text: `Unknown tool: ${sanitizeOneLineLabel(name, '(empty)')}` }],
       structuredContent: { error: 'unknown_tool' },
     };
   } catch (err) {

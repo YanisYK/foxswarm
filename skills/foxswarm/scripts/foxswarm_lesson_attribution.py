@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 
 try:
@@ -136,23 +137,47 @@ def _next_seq(events_path: str) -> int:
     return (max(int(e.get("seq", 0)) for e in evs) + 1) if evs else 1
 
 
-def _append_event(events_path: str, event: dict) -> int:
-    os.makedirs(os.path.dirname(events_path), exist_ok=True)
-    seq = _next_seq(events_path)
+def _append_event(events_path: str, event: dict, *, existing_events=None) -> tuple[int, dict]:
+    parent = os.path.dirname(events_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if existing_events is not None:
+        seq = (max(int(e.get("seq", 0)) for e in existing_events) + 1) if existing_events else 1
+    else:
+        seq = _next_seq(events_path)
     payload = dict(event)
     payload["seq"] = seq
     payload.setdefault("ts", round(time.time(), 3))
     with open(events_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
-    return seq
+    if existing_events is not None:
+        existing_events.append(payload)
+    return seq, payload
 
 
 def _write_store_atomic(store_path: str, store: dict) -> None:
-    os.makedirs(os.path.dirname(store_path), exist_ok=True)
-    tmp_path = f"{store_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(store, fh, indent=2, ensure_ascii=False, sort_keys=True)
-    os.replace(tmp_path, store_path)
+    parent = os.path.dirname(store_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{store_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, indent=2, ensure_ascii=False, sort_keys=True)
+        for retry_idx in range(3):
+            try:
+                os.replace(tmp_path, store_path)
+                return
+            except PermissionError:
+                if retry_idx == 2:
+                    raise
+                time.sleep(0.02 * (retry_idx + 1))
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _derive_state(events: list, as_of_seq=None):
@@ -167,6 +192,25 @@ def _derive_state(events: list, as_of_seq=None):
             data = dict(ev.get("lesson") or {})
             lid = data.get("id")
             if not lid:
+                continue
+            if lid in lessons:
+                existing = lessons[lid]
+                emeta = existing["meta"]
+                merged_tags = list(dict.fromkeys(list(emeta.get("studio_tags") or []) + list(data.get("studio_tags") or [])))
+                merged_files = list(dict.fromkeys(list(emeta.get("files_touched") or []) + list(data.get("files_touched") or [])))
+                merged_verdicts = list(dict.fromkeys(list(emeta.get("cited_verdicts") or []) + list(data.get("cited_verdicts") or [])))
+                emeta["studio_tags"] = merged_tags
+                emeta["files_touched"] = merged_files
+                emeta["cited_verdicts"] = merged_verdicts
+                if data.get("source_run_id"):
+                    emeta["source_run_id"] = str(data.get("source_run_id"))
+                if data.get("source_score") is not None:
+                    emeta["source_score"] = data.get("source_score")
+                if data.get("approved"):
+                    emeta["approved"] = True
+                    existing["evidence_count"] += 1
+                if data.get("is_permanent"):
+                    emeta["is_permanent"] = True
                 continue
             lessons[lid] = {
                 "meta": {
@@ -387,8 +431,8 @@ def admit_lesson(memory_dir, entry: dict, *, final_approved: bool, run_id: str) 
             "is_permanent": bool(cleaned.get("is_permanent", False)),
             "files_touched": [scrub_personal_paths(p) for p in (cleaned.get("files_touched") or [])],
         }
-        seq = _append_event(events_path, {"type": "admit", "lesson": record})
         events = _read_events(events_path)
+        seq, _ = _append_event(events_path, {"type": "admit", "lesson": record}, existing_events=events)
         cur_seq, derived = _derive_state(events)
         _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
                                          "lessons": [derived[k]["meta"] for k in sorted(derived)]})
@@ -407,11 +451,11 @@ def record_injection(memory_dir, lesson_ids, *, task_id: str, run_id: str) -> li
         (held_out if bucket == 0 else injected).append(lid)
     events_path, store_path, lock_path, _ = _paths(memory_dir)
     with atomic_lockfile(lock_path):
-        if injected:
-            _append_event(events_path, {"type": "inject", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": injected})
-        if held_out:
-            _append_event(events_path, {"type": "holdout", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": held_out})
         events = _read_events(events_path)
+        if injected:
+            _append_event(events_path, {"type": "inject", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": injected}, existing_events=events)
+        if held_out:
+            _append_event(events_path, {"type": "holdout", "task_id": str(task_id), "run_id": str(run_id), "lesson_ids": held_out}, existing_events=events)
         cur_seq, derived = _derive_state(events)
         _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
                                          "lessons": [derived[k]["meta"] for k in sorted(derived)]})
@@ -424,6 +468,7 @@ def record_outcome(memory_dir, lesson_id: str, *, cohort: str, error_recurred: b
         return
     events_path, store_path, lock_path, _ = _paths(memory_dir)
     with atomic_lockfile(lock_path):
+        events = _read_events(events_path)
         _append_event(events_path, {
             "type": "outcome",
             "lesson_id": str(lesson_id),
@@ -433,8 +478,7 @@ def record_outcome(memory_dir, lesson_id: str, *, cohort: str, error_recurred: b
             "isolated": bool(isolated),
             "outcome_class": str(outcome_class),
             "n_coapplied": int(n_coapplied),
-        })
-        events = _read_events(events_path)
+        }, existing_events=events)
         cur_seq, derived = _derive_state(events)
         _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
                                          "lessons": [derived[k]["meta"] for k in sorted(derived)]})
@@ -498,7 +542,7 @@ def format_compact_bullets(lessons, *, max_chars: int = 1200) -> str:
 
 
 def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: str = "",
-                 top_k: int = 5, max_chars: int = 1200) -> list:
+                 top_k: int = 5, max_chars: int = 1200, require_subject_match: bool = False) -> list:
     if attribution_mode() == "off":
         return []
     events_path, _, _, md_path = _paths(memory_dir)
@@ -514,7 +558,12 @@ def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: st
             continue
         doc_toks = _tokens(m.get("cue", "") + " " + m.get("lesson", "") + " " + " ".join(m.get("files_touched") or ()))
         overlap = _jaccard(q_toks, doc_toks) if q_toks else 0.0
-        studio_hit = 1.0 if (st_set & {str(t).lower() for t in (m.get("studio_tags") or ())}) else 0.0
+        m_tags = {str(t).lower() for t in (m.get("studio_tags") or ())}
+        studio_hit = 1.0 if (st_set & m_tags) else 0.0
+        if require_subject_match and (q_toks or st_set):
+            is_universal = bool(m_tags & {"global", "general"}) or str(m.get("domain") or "").lower() in ("global", "general")
+            if overlap <= 0.0 and studio_hit <= 0.0 and not is_universal:
+                continue
         recency = 0.5 ** (max(0, cur_seq - int(m.get("created_seq", 0))) / HALF_LIFE_SEQ) if cur_seq else 0.5
         util = float((item.get("stats") or {}).get("u_lcb", 0.5))
         ev_score = min(1.0, float(m.get("evidence_count", 0)) / 5.0)
@@ -539,9 +588,8 @@ def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: st
     kept = []
     for m in chosen:
         trial = kept + [m]
-        if len(format_compact_bullets(trial, max_chars=max_chars)) <= max_chars and (
-            not kept or len(format_compact_bullets(trial, max_chars=max_chars).splitlines()) == len(trial)
-        ):
+        rendered = format_compact_bullets(trial, max_chars=max_chars)
+        if len(rendered) <= max_chars and (not kept or len(rendered.splitlines()) == len(trial)):
             kept.append(m)
     return kept
 

@@ -13,12 +13,12 @@ flowchart TD
   S1["Stage 1: Creative Director (Reframe + Sharpen) + Studio Reference Grounders"]
   S1B["Fast-Start Director Bypass (Optional Grounding Only)"]
   S2W["Stage 2a: Focused Specialist OR Parallel Disjoint Builders (RAM-Aware Waves, Disk Tracks)"]
-  GCHK{"Candidates > 10 (or > 18 Direct Disjoint)?"}
+  GCHK{"Candidates > 6 (or > 10 Direct Disjoint)?"}
   S2G["Stage 2b: Parallel 8-10 Group Synthesis (Read-Only Research Integrators)"]
   S2L["Stage 2c: Lead Integrator / Synthesizer (Unified Build, Tests, Silent Visual Proofs)"]
   VAB{"Visual A/B Enabled AND >= 2 Verified PNGs?"}
   S2AB["Stage 2d: Real-Pixel Visual A/B Selector"]
-  S3P["Stage 3a: 0-Token Parallel Preflight Probes (Incremental Fingerprints, Syntax, Ruff, Anim, Web, FFmpeg)"]
+  S3P["Stage 3a: 0-Token Parallel Preflight Probes (Fingerprints, Syntax, Drift, Paths, Anim, Web, FFmpeg)"]
   S3J["Stage 3b: Independent Multi-Judge Panel + Code-Enforced Dual Caps (80 / 75)"]
   KD{"Keep or Discard (Lexicographic Rank Tuple)"}
   RB["Auto Rollback (Isolated Git Tree or Non-Git Backup)"]
@@ -46,7 +46,7 @@ flowchart TD
 
 | Stage | Primary Roles | Default Model | Checkpoint Written | Key Live Events |
 | --- | --- | --- | --- | --- |
-| Stage 0 | Deterministic Python engine (`0` LLM tokens) | None | Pre-run Git tree snapshot | `run_started` |
+| Stage 0 | Deterministic Python engine (`0` LLM tokens) | None | Pre-run Git tree snapshot (overlapped with Stage 1) | `run_started` |
 | Stage 1 | Creative Director + per-studio Grounders | `inherit` (Director), `flash` (Grounders) | `phase_completed: "stage_1"` | `phase_started`, `goal_updated`, `plan_ready` |
 | Stage 2 | Focused 1-Specialist (direct to Stage 3) or Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `ab_decision` |
 | Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `final_render_ready`, `preflight_done`, `round_judged`, `run_finished` (+ `jury_notes.jsonl` injection) |
@@ -105,7 +105,7 @@ By default (`profile="adaptive"`), `plan_adaptive_swarm()` sizes the run dynamic
 
 ### 5. Conversation Context, Stack-Aware Memory, and Live Mid-Run Steering
 
-- **Stack-Aware Persistent Memory (`foxswarm_memory.py`)**: Before Stage 1/2 launch, `extract_task_stack_tokens()` extracts lowercase stack tokens from `raw_task`, `active_studios`, and `files_touched`, and `rank_memory_lessons()` ranks lessons from `~/.gemini/foxswarm/memory/lessons_learned.md` to inject only the top-K highest-signal lessons with deterministic tie-breaking and clean empty-memory fallback.
+- **Stack-Aware Persistent Memory & Auto-Graduating Attribution (`foxswarm_memory.py`, `foxswarm_lesson_attribution.py`)**: Before Stage 1/2 launch, `extract_task_stack_tokens()` extracts lowercase stack tokens from `raw_task`, `active_studios`, and `files_touched`, and `rank_memory_lessons()` ranks lessons from `~/.gemini/foxswarm/memory/lessons_learned.md` within the Stage 2 compact memory budget (`1,200` / `1,800` chars) with deterministic tie-breaking and clean empty-memory fallback. Alongside `lessons_learned.md`, `resolve_effective_attribution_mode()` runs `LESSON_ATTRIBUTION_MODE=auto` by default (cold-start `shadow`, graduating automatically to `enforce` at `>= 5` outcome events or `>= 1` quarantined lesson in `lessons_events.jsonl`, with 10% deterministic holdout lift and recency-decayed Beta-LCB filtering).
 - **Trajectory & Live Steering**: When `use_trajectory=True`, Stage 0 captures the last `8` `USER_INPUT`/`PLANNER_RESPONSE` steps as compact context and snapshots initial `USER_INPUT` turns from both `trajectory()` and the parent `transcript.jsonl`. Before Stage 2 Lead Synthesis and before every Stage 3 Improver round, `poll_live_followups()` checks for new user chat messages and injects them as `Live User Follow-Up Steering` (`followup_injected` event).
 
 ---
@@ -194,7 +194,7 @@ Whenever candidates exceed the threshold, `foxswarm_pipeline.run_wave_with_pipel
   - **Video Keyframes-First Rule**: On `video_motion` runs, Champion v1 renders crisp keyframes and a contact sheet (or fast preview) before Jury review rather than running a heavy 60fps full MP4 encode prematurely.
 - **Real-Pixel Visual A/B Selector (`stage_2_visual_ab`)**:
   - Activated when `visual_ab=True`, or under `visual_ab="auto"` for greenfield visual tasks (`is_greenfield_visual_task` + `apply_to_workspace` + visual studio).
-  - Lead renders 2 distinct headless PNG variants inside `runs/<run_id>/visual_ab/` (outside the target repo). When `verify_visual_ab_variants()` confirms `>= 2` non-empty files on disk, `Visual A/B Selector (Real Pixels)` (`devil_model`) inspects both images via `read_file`, selects the winner, lists up to 3 micro-details to borrow, and emits `ab_decision`.
+  - Lead renders 2 distinct headless PNG variants inside `runs/<run_id>/visual_ab/` (outside the target repo). When `verify_visual_ab_variants()` confirms `>= 2` non-empty files on disk, `Visual A/B Selector (Real Pixels)` (`devil_model`) inspects both images via `read_file`, selects the winner, lists up to 3 micro-details to borrow, and emits `ab_decision`. By default (`FOXSWARM_BLIND_IDS=1`), `assign_blind_ids()` maps variants to deterministic anonymized `A..Z` labels (`blind_ids_used=True`) to eliminate name and order bias at 0 token cost, prompting the selector to return only the anonymized ID and normalizing any optional leading `Variant ` prefix before lookup (set `FOXSWARM_BLIND_IDS=0` to restore raw variant labels).
 
 Stage 2 then checkpoints `state["phase_completed"] = "stage_2"`.
 
@@ -213,16 +213,16 @@ Before invoking any Judge, `run_local_preflight_probes()` executes objective loc
 | Disk Long-Dash Scan | Touched text files (`TEXT_SCAN_EXTS`, `<= 512 KB`) | Exact count and sample snippets of any `\u2014` (em-dash) or `\u2013` (en-dash). |
 | Secret Leak Guard | Touched text files | Regex checks for 7 credential patterns (`21st_sk_`, `figd_`, `sbp_`, `sk-ant-`, `ghp_`/`gho_`, `AIzaSy`, private key PEM headers). |
 | Personal Path Leak Guard (`foxswarm_probes_ext`) | Touched text files | `scan_personal_path_leaks()` flags concrete Windows (`<drive>:\Users\<user>` or `<drive>:/Users/<user>`), macOS (`/Users/<user>`), and Linux (`/home/<user>`) personal home paths while allowing relative paths and `~/...`. |
-| Static Syntax and Lint | `.json`, `.py`, `.js`/`.mjs`/`.cjs` touched files | `json.loads()`, `ast.parse()`, cached `node --check` via `foxswarm_probes_ext.probe_js_syntax_files()`, and `ruff check --no-cache --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
+| Static Syntax and Lint | `.json`, `.py`, `.js`/`.mjs`/`.cjs`, `.toml`, `.yaml`/`.yml` touched files | `json.loads()`, `ast.parse()`, stdlib `tomllib` and optional `yaml.compose_all` (`SafeLoader`, redacted `OSError` paths), cached `node --check` via `foxswarm_probes_ext.probe_js_syntax_files()`, and `ruff check --no-cache --output-format concise` (`12s` bound if `ruff` is on `PATH`). |
 | TypeScript Typecheck Probe (Opportunistic, `foxswarm_probes_ext`) | `.ts`/`.tsx` touched files | Bounded `CREATE_NO_WINDOW` `tsc --noEmit` (`20s` timeout, cached via `probe_typescript_tsc`) when `tsconfig.json` and `tsc` are present; skips cleanly when absent. |
 | Cross-Module Contract Drift (`foxswarm_contracts`) | Touched JS/MJS/CJS/TS/TSX & Python files | Sub-second pure-stdlib `check_cross_module_contracts()` (`ast` + regex) verifying local imports against real target exports with zero false positives on external packages or TypeScript `import type`; formatted via `format_contract_drift_block()`. |
 | Visual Artifact Check | Declared `rendered_artifacts` | Confirms each file exists on disk, is non-empty, and matches `VISUAL_ARTIFACT_EXTS` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.gif`, `.mp4`, `.mov`, `.pdf`). |
-| Change Digest | Git tree diff or non-Git backup diff | Builds compact changed-file hunk summaries, inline diffs, and `git diff --stat` (`build_preflight_change_digest`). |
+| Change Digest | Git tree diff or non-Git backup diff | Builds hunk-priority changed-file summaries (`8 KB/file`, `96 KB` total budget), inline diffs, and `git diff --stat` (`build_preflight_change_digest`). |
 | Animation Fluidity Probe | `.webp`, `.gif`, `.webm`, `.mp4`, `.mov` | Native RIFF/ANMF WebP header parser, Pillow GIF frame parser, or `ffprobe`; on animation tasks flags choppy assets (`< 20` frames or `< 15.0` fps). |
 | Headless Web Probe (Opportunistic) | Up to 6 `.html`/`.htm` files (if Python `playwright` installed) | Isolated `CREATE_NO_WINDOW` Chromium subprocess (`25s` timeout) checking `420x900` and `1280x800` viewports for `console_errors`, `page_errors`, and horizontal overflow (`> 2px` warning, `> 20px` severe). Cleanly skips when absent. |
 | FFprobe / FFmpeg Media Probe (Opportunistic) | Up to 6 media files (`.mp4`, `.mov`, `.webm`, `.mkv`, `.wav`, `.mp3`, `.m4a`) | Inspects codecs, resolution, fps, duration, and runs EBU R128 loudness (`ebur128=framelog=quiet`) against `-14.0 LUFS` (flags `> 3.0 LU` deviation or `-inf` silent audio). Cleanly skips when absent. |
 
-`foxswarm_probes_ext.classify_mechanical_preflight_blockers()` inspects the combined preflight report to classify deterministic mechanical blockers (syntax errors, JSON errors, TypeScript errors, long dashes, secret hits, personal path leaks) and synthesize a concise plain-text `fix_brief` for fast mechanical remediation.
+`foxswarm_probes_ext.classify_mechanical_preflight_blockers()` inspects the combined preflight report to classify deterministic mechanical blockers (syntax errors, JSON errors, TypeScript errors, long dashes, secret hits, personal path leaks, `animation_quality.low_fps_hits`) and synthesize a concise plain-text `fix_brief` for fast mechanical remediation, while preflight markdown surfaces `severe_overflow_hits` and `probe_coverage` notices for oversized files.
 
 ### 2. Independent Multi-Judge Panel and Backstage Visual Diffs
 
@@ -250,11 +250,12 @@ Judge scores are never trusted blindly; Python enforces deterministic penalties 
 | `media_loudness_cap_80` | `strict_world_benchmark=True` and FFmpeg EBU R128 deviates `> 3.0 LU` from `-14.0 LUFS` (or `-inf`) | Hard cap `80/100` + injected blocker |
 | `anti_pattern_cap_75` | `strict_world_benchmark=True` and non-empty `anti_patterns_triggered`, deliverable/disk long-dash hit, or secret leak hit | Hard cap `75/100` + injected blocker |
 | `static_syntax_cap_75` | Local probe detects `.json` or `.py` syntax errors | Hard cap `75/100` + injected blocker |
+| `contract_drift_cap_75` | Cross-module contract drift detector flags unresolved local import/export mismatches | Hard cap `75/100` + injected blocker |
 | `animation_fluidity_cap_75` | `strict_world_benchmark=True` and animation probe detects `< 20` frames or `< 15 fps` on animation task | Hard cap `75/100` + injected blocker |
 | `web_runtime_cap_75` | `strict_world_benchmark=True` and headless Chromium detects console or page errors | Hard cap `75/100` + injected blocker |
 | `media_corrupt_cap_75` | `strict_world_benchmark=True` and `ffprobe` fails to read media stream | Hard cap `75/100` + injected blocker |
 
-Whenever any hard cap applies, individual sub-scores (`score_engineering`, `score_design`, `score_polish`) are clamped to at most `capped_score + 5`. Fake empty-issue strings (`"none"`, `"aucun"`, `"n/a"`, `"no blocking"`, etc.) are stripped by `clean_issue_list()`.
+Whenever any hard cap applies, original sub-scores are preserved in `sub_scores_before_cap` and individual sub-scores (`score_engineering`, `score_design`, `score_polish`) are clamped to at most `capped_score + 5`. Ungraded (`None`/malformed) judge scores are parsed via `parse_optional_score` and excluded from round denominators rather than coerced to `0`. Fake empty-issue strings (`"none"`, `"aucun"`, `"n/a"`, `"no blocking"`, etc.) are stripped by `clean_issue_list()`.
 
 ### 4. Keep / Discard Ranking, Rollback, and Stop Conditions
 
@@ -265,8 +266,8 @@ rank_tuple = (min_score, -blocking_total, avg_score, int(all_benchmarks_passed))
 ```
 
 - **`KEEP`** (Round 1 or `rank_tuple > best_rank_tuple`): Promotes candidate to `best_champion`, snapshots Git tree checkpoint (or non-Git backup), and resets `stagnation_count = 0`.
-- **`DISCARD`** (equal or lower rank): Increments `stagnation_count` and automatically rolls back the workspace via `restore_git_tree()` or `restore_workspace_files()`.
-- **Checkpoint**: Persists `arena_state.json` and emits `round_judged`.
+- **`DISCARD`** (equal or lower rank): Increments `stagnation_count` and automatically rolls back the workspace via `restore_git_tree()` or `restore_workspace_files()` (passing `candidate_files` on non-Git workspaces).
+- **Checkpoint**: Persists `arena_state.json` (including `best_git_tree` and `best_git_files` so resuming after Round 1 never reverts kept improvements) and emits `round_judged`.
 
 The Stage 3 loop exits cleanly when any of these conditions holds:
 1. **Approved**: `min_score >= target_score` AND `blocking_total == 0` AND (`all_benchmarks_passed` when `strict_world_benchmark=True`).
@@ -278,7 +279,7 @@ The Stage 3 loop exits cleanly when any of these conditions holds:
 
 When another round is needed, FoxSwarm polls live user follow-ups and invokes `Vision-First Improver` (`stage_3_r<n>_improve`, `model_tier`) in either `SURGICAL_UPGRADE` mode (`stagnation_count == 0`) or `CREATIVE_FORK` mode (`stagnation_count >= 1`). The Improver inspects current rendered PNGs via `read_file`, resolves every blocker, cap trigger, and polish note without regressing `strengths_to_preserve`, runs verification silently once, and feeds the new candidate into the next Jury round.
 
-After Stage 3 exits, up to `3` deduplicated `durable_lessons` from `best_verdicts` are saved atomically to `~/.gemini/foxswarm/memory/lessons_learned.md` (when `save_memory=True`), `arena_state.json` is marked `"done"`, `run_finished` is emitted, `latest_run.json` is updated, and the complete structured result JSON is printed.
+After Stage 3 exits and `final_approved` is evaluated (so unapproved or failed runs never pollute durable memory), up to `3` deduplicated `durable_lessons` from `best_verdicts` pass `foxswarm_harness_guards.py` verdict-leakage validation and personal-path scrubbing (`FOXSWARM_HARNESS_GUARDS=1`), are saved atomically under cross-platform `atomic_lockfile` to `~/.gemini/foxswarm/memory/lessons_learned.md` (when `save_memory=True`), and record outcome/admission events in `lessons_events.jsonl` / `lessons_store.json` when `LESSON_ATTRIBUTION_MODE` resolves active (`auto` default). Then `arena_state.json` is marked `"done"`, `run_finished` is emitted, `latest_run.json` is updated, and the complete structured result JSON is printed.
 
 ---
 
@@ -364,7 +365,7 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 | `must_haves` | `list[str] \| string` | `[]` | Verifiable must-have requirements for Fast-Start (and sharpened-spec check). |
 | `verification_checks` | `list[str] \| string` | `[]` | Concrete objective checks for Fast-Start (and sharpened-spec check). |
 | `look_dev` | `string` | `""` | Look-Dev and anti-slop direction override for Fast-Start. |
-| `shared_contracts` | `list[str] \| string` | `[]` | Cross-module interface, DOM ID, CSS state class, function, or JSON contracts pinned across parallel builders. |
+| `shared_contracts` | `list[str \| dict] \| string` | `[]` | Cross-module interface, DOM ID, CSS state class, function, or JSON contracts pinned across parallel builders, with optional `why` rationales (`{"contract": "...", "why": "..."}` or `"Contract \| why: rationale"`). |
 | `enable_grounding` | `bool \| None` | Preset default | Explicitly force Stage 1 Reference Grounders on or off. |
 | `skip_grounding` | `string \| bool` | `"auto"` | `"auto"` skips grounding on verified Fast-Start runs (unless `enable_grounding=True`); `"true"`/`True` always skips; `"false"`/`False` forces grounding. |
 
@@ -406,7 +407,7 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `save_memory` | `bool` | `True` | Appends up to 3 durable Jury lessons into `~/.gemini/foxswarm/memory/lessons_learned.md`. |
+| `save_memory` | `bool` | `True` | On approved runs (`final_approved`), appends up to 3 verdict-leakage-checked durable Jury lessons into `~/.gemini/foxswarm/memory/lessons_learned.md` and records attribution events (`LESSON_ATTRIBUTION_MODE=auto`). |
 | `checkpoint_enabled` | `bool` | `True` | Persists atomic `arena_state.json` checkpoints after Stage 1, Stage 2, and each Stage 3 round. |
 | `resume_run_id` | `string \| None` | `None` | Resumes a prior run from its last saved `arena_state.json` checkpoint. |
 | `runs_dir` | `string` | `FOXSWARM_RUNS_DIR` | Custom directory for run checkpoints, events, briefs, tracks, and backups. |

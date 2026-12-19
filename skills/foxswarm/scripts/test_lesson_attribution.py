@@ -238,6 +238,77 @@ class TestAutoAttributionMode(unittest.TestCase):
                 self.assertEqual(la.attribution_mode(mature), "shadow")
                 self.assertEqual(la.resolve_effective_attribution_mode(mature), "shadow")
 
+    def test_auto_mode_multi_lesson_lifecycle_and_env_transitions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+            l1 = la.admit_lesson(
+                tmp,
+                {"domain": "code_strategy", "cue": "timing", "lesson": "avoid tight sleeps", "error_signature": "sig_ml_1"},
+                final_approved=True,
+                run_id="r1",
+            )
+            l2 = la.admit_lesson(
+                tmp,
+                {"domain": "code_strategy", "cue": "cancel", "lesson": "close poller on cancel", "error_signature": "sig_ml_2"},
+                final_approved=True,
+                run_id="r2",
+            )
+            self.assertTrue(l1["admitted"] and l2["admitted"])
+            for _ in range(2):
+                la.record_outcome(tmp, l1["id"], cohort="applied", error_recurred=False, regression=False, isolated=True, outcome_class="prevented")
+            for _ in range(2):
+                la.record_outcome(tmp, l2["id"], cohort="holdout", error_recurred=False, regression=False, isolated=False, outcome_class="neutral")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "shadow")
+
+            la.record_outcome(tmp, l2["id"], cohort="applied", error_recurred=False, regression=False, isolated=True, outcome_class="prevented")
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "enforce")
+            st_before = la.rebuild_store(tmp)
+
+            os.environ["LESSON_ATTRIBUTION_MODE"] = "off"
+            self.assertFalse(
+                la.admit_lesson(
+                    tmp,
+                    {"domain": "code_strategy", "cue": "ignored", "lesson": "never admitted when off", "error_signature": "sig_ml_off"},
+                    final_approved=True,
+                    run_id="r3",
+                )["admitted"]
+            )
+            self.assertEqual(la.select_top_k(tmp, ["timing"], studio_tags=["code_strategy"]), [])
+
+            os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
+            self.assertEqual(la.resolve_effective_attribution_mode(tmp), "enforce")
+            st_after = la.rebuild_store(tmp)
+            self.assertEqual(json.dumps(st_before, sort_keys=True), json.dumps(st_after, sort_keys=True))
+
+    def test_auto_mode_corrupt_tail_resilience_and_dir_isolation(self):
+        with tempfile.TemporaryDirectory() as dir_mature, tempfile.TemporaryDirectory() as dir_fresh:
+            ev_path = os.path.join(dir_mature, la.EVENTS_FILENAME)
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                for seq in range(1, 6):
+                    fh.write(json.dumps({
+                        "seq": seq,
+                        "type": "outcome",
+                        "lesson_id": "L-iso",
+                        "cohort": "applied",
+                        "error_recurred": False,
+                        "regression": False,
+                        "isolated": True,
+                        "outcome_class": "prevented",
+                        "n_coapplied": 1,
+                    }) + "\n")
+
+            self.assertEqual(la.resolve_effective_attribution_mode(dir_mature), "enforce")
+            self.assertEqual(la.resolve_effective_attribution_mode(dir_fresh), "shadow")
+            self.assertEqual(la.resolve_effective_attribution_mode(dir_mature), "enforce")
+            self.assertEqual(la.resolve_effective_attribution_mode(dir_fresh), "shadow")
+
+            # Simulated interrupted/cancelled partial write at EOF must not break mode resolution or store rebuild
+            with open(ev_path, "a", encoding="utf-8") as fh:
+                fh.write('{"seq": 6, "type": "outcome", "truncated')
+            self.assertEqual(la.resolve_effective_attribution_mode(dir_mature), "enforce")
+            st = la.rebuild_store(dir_mature)
+            self.assertEqual(st["seq"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

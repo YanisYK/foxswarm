@@ -1142,6 +1142,35 @@
     return explainAgentMessage(ag, snap);
   }
 
+  function openTaskTargetAgent(ag) {
+    if (!ag || !state.snap) return;
+    if (ag.conversation_id && window.ArenaBridge.canOpenNativeConversation()) {
+      window.ArenaBridge.openNativeConversation(ag.conversation_id);
+      return;
+    }
+    const leadIds = new Set(pickLeadAgents(state.snap).map((a) => a.id));
+    const isVisibleInOverview =
+      leadIds.has(ag.id) ||
+      isAgentNeedsUser(ag, state.snap) ||
+      (isAgentActivelyRunning(ag, state.snap) && !ag.is_historical);
+    if (isVisibleInOverview) {
+      if (state.tab !== 'overview') setTab('overview');
+    } else {
+      if (state.tab !== 'members') setTab('members');
+      ensureAgentVisibleInMembers(ag, state.snap);
+    }
+    state.openAgentId = ag.id;
+    state.lastGroupsHtml = '';
+    state.lastMembersHtml = '';
+    renderAgentGroups(state.snap);
+    renderMembersTab(state.snap);
+    requestAnimationFrame(() => {
+      const scope = state.tab === 'members' ? $('membersRoot') : $('agentGroups');
+      const wrap = scope?.querySelector(`[data-row-wrap="${CSS.escape(ag.id)}"]`);
+      wrap?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+    });
+  }
+
   function openAgentOrFallback(ag, inlineBox) {
     if (!ag) return;
     if (inlineBox) {
@@ -1456,6 +1485,16 @@
       requestAnimationFrame(() => graphCtrl.resize());
     }
     if (name === 'jury' && state.snap) {
+      const fr = state.snap.final_render;
+      const frRev =
+        fr && fr.ready === true
+          ? String(fr.revision || fr.primary?.id || fr.primary?.name || 'ready').trim()
+          : '';
+      if (frRev && state.seenFinalRenderRev !== frRev) {
+        state.seenFinalRenderRev = frRev;
+        renderFocusIsland(state.snap);
+        applyFocusVisibility();
+      }
       requestAnimationFrame(() => renderJury(state.snap));
     }
   }
@@ -6537,7 +6576,11 @@
     if (agRow && state.snap) {
       const aid = agRow.getAttribute('data-click-agent');
       const ag = (state.snap.agents || []).find((a) => a.id === aid);
-      openAgentOrFallback(ag, null);
+      if (agRow.classList.contains('task-mascot-btn') && ag) {
+        openTaskTargetAgent(ag);
+      } else {
+        openAgentOrFallback(ag, null);
+      }
       return;
     }
 
@@ -6551,7 +6594,11 @@
       } else if (raw) {
         const jAg = (state.snap.agents || []).find((a) => a && !a.is_planned && String(a.id) === raw);
         if (jAg) {
-          openAgentOrFallback(jAg, null);
+          if (jRow.classList.contains('task-mascot-btn')) {
+            openTaskTargetAgent(jAg);
+          } else {
+            openAgentOrFallback(jAg, null);
+          }
         } else {
           const vIdx = (state.snap.verdicts || []).findIndex(
             (v) => v && (String(v.id || '') === raw || String(v.conversation_id || '') === raw)

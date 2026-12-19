@@ -1309,7 +1309,8 @@ def scan_personal_path_leaks(content, raw_path):
     for lineno, line in enumerate(str(content).splitlines(), start=1):
         if len(findings) >= _MAX_PII_HITS_PER_FILE:
             break
-        if "users" not in line.lower() and "/home/" not in line and "documents and settings" not in line.lower():
+        low_line = line.lower()
+        if "users" not in low_line and "/home/" not in line and "documents and settings" not in low_line:
             continue
 
         url_spans = _find_url_spans(line)

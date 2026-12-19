@@ -553,7 +553,7 @@ def _parse_memory_timestamp(raw_stamp: object) -> datetime.datetime | None:
     if isinstance(raw_stamp, datetime.datetime):
         dt = raw_stamp
         if dt.tzinfo is not None:
-            dt = dt.astimezone(datetime.UTC).replace(tzinfo=None)
+            dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         return dt
     if isinstance(raw_stamp, datetime.date):
         return datetime.datetime(raw_stamp.year, raw_stamp.month, raw_stamp.day)
@@ -569,7 +569,7 @@ def _parse_memory_timestamp(raw_stamp: object) -> datetime.datetime | None:
     try:
         dt = datetime.datetime.fromisoformat(iso_cand)
         if dt.tzinfo is not None:
-            dt = dt.astimezone(datetime.UTC).replace(tzinfo=None)
+            dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         return dt
     except ValueError:
         pass
@@ -855,12 +855,9 @@ def rank_memory_lessons(
 
     # Separate direct task/file stack tokens (high weight) from studio-inferred anchors
     direct_tokens = extract_task_stack_tokens(raw_task, active_studios=None, files_touched=files_touched)
-    all_query_tokens = extract_task_stack_tokens(
-        raw_task,
-        active_studios=active_list,
-        files_touched=files_touched,
-    )
-    studio_only_tokens = all_query_tokens - direct_tokens
+    studio_tokens = _extract_studio_tokens(active_list)
+    all_query_tokens = direct_tokens | studio_tokens
+    studio_only_tokens = studio_tokens - direct_tokens
     query_weights: dict[str, float] = {}
     for tok in direct_tokens:
         query_weights[tok] = 1.0
