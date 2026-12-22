@@ -2,8 +2,12 @@
 
 import ast
 import asyncio
+import calendar
 import copy
+import datetime
+import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -6583,6 +6587,1176 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 os.environ["LESSON_ATTRIBUTION_MODE"] = prev_attr_env
             for d in (tmp_brain, tmp_ws, tmp_runs):
                 shutil.rmtree(d, ignore_errors=True)
+
+    @staticmethod
+    def _call_with_matching_kwargs(fn, candidate_kwargs):
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_varkw:
+            return fn(**candidate_kwargs)
+        filtered = {k: v for k, v in candidate_kwargs.items() if k in params}
+        return fn(**filtered)
+
+    def test_64_quota_error_detection_parsing_and_sanitization(self):
+        # 1. Load foxswarm_quota.py CWD-independently and verify all pinned exports + hygiene
+        fq_path = os.path.join(SCRIPTS_DIR, "foxswarm_quota.py")
+        self.assertTrue(os.path.isfile(fq_path), f"Missing foxswarm_quota.py at {fq_path}")
+        with open(fq_path, "rb") as f:
+            raw_b = f.read()
+        self.assertFalse(raw_b.startswith(b"\xef\xbb\xbf"), "foxswarm_quota.py must not contain UTF-8 BOM")
+        fq_src = raw_b.decode("utf-8")
+        fq_tree = ast.parse(fq_src, filename=fq_path)
+        self.assertEqual(self._find_py311_fstring_expr_backslashes(fq_src), [])
+        self.assertFalse(arena_core.detect_long_dashes(fq_src)["found"], "Long dash found in foxswarm_quota.py")
+        personal_user = bytes((102, 121, 97, 110, 105)).decode("ascii")
+        self.assertNotIn(personal_user, fq_src.lower(), "Personal user marker found in foxswarm_quota.py")
+        concrete_user_path_re = re.compile(
+            r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|[A-Za-z]:/Users/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+        )
+        self.assertIsNone(concrete_user_path_re.search(fq_src), "Concrete personal path in foxswarm_quota.py")
+        allowed_roots = set(getattr(sys, "stdlib_module_names", set())) | {"foxswarm_core", "foxswarm_quota"}
+        for node in ast.walk(fq_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], allowed_roots)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                self.assertIn(node.module.split(".")[0], allowed_roots)
+
+        fq = self._load_sibling_module("foxswarm_quota")
+        pinned_exports = (
+            "QuotaExhaustedError",
+            "is_quota_or_rate_limit_error",
+            "parse_quota_reset_delay_s",
+            "sanitize_quota_reason",
+            "compute_file_sha256",
+            "get_resume_checkpoint_path",
+            "get_cancel_sentinel_path",
+            "is_run_cancelled_sentinel",
+            "build_resume_checkpoint",
+            "save_resume_checkpoint",
+            "load_resume_checkpoint",
+            "verify_completed_tracks",
+            "build_paused_quota_handoff",
+            "wait_for_quota_reset_async",
+            "wait_for_quota_reset_sync",
+        )
+        for sym in pinned_exports:
+            self.assertTrue(hasattr(fq, sym), f"Missing pinned foxswarm_quota export: {sym}")
+
+        # 2. QuotaExhaustedError contract
+        err = fq.QuotaExhaustedError(
+            "Quota exceeded for model",
+            raw_error="HTTP 429 RESOURCE_EXHAUSTED",
+            retry_after_s=120,
+            resume_at_iso="2026-12-22T05:00:00Z",
+            stage_id="stage_2_compete",
+            role="W1 · Core",
+        )
+        self.assertIsInstance(err, Exception)
+        self.assertEqual(err.reason, "Quota exceeded for model")
+        self.assertEqual(err.raw_error, "HTTP 429 RESOURCE_EXHAUSTED")
+        self.assertEqual(err.retry_after_s, 120)
+        self.assertEqual(err.resume_at_iso, "2026-12-22T05:00:00Z")
+        self.assertEqual(err.stage_id, "stage_2_compete")
+        self.assertEqual(err.role, "W1 · Core")
+        self.assertIn("Quota exceeded", str(err))
+
+        # 3. Real quota/rate-limit error detection vs false-positive rejection
+        true_positives = (
+            "RESOURCE_EXHAUSTED: You exceeded your current quota, please check your plan and billing details.",
+            "HTTP 429 Too Many Requests: rate limit exceeded. Retry-After: 120",
+            "Error 429: quota exceeded for generate_content_requests",
+            "Your model quota will reset in 2h 15m",
+            "rate_limit_exceeded: tokens per minute limit reached",
+            "Too many requests, please try again in 45 minutes",
+            "Usage limit reached. Quota resets at 2026-12-22T06:00:00Z",
+        )
+        for msg in true_positives:
+            self.assertTrue(
+                fq.is_quota_or_rate_limit_error(msg),
+                f"Expected quota error detection to return True for: {msg}",
+            )
+
+        false_positives = (
+            "",
+            None,
+            "   ",
+            "SyntaxError: invalid syntax on line 429",
+            "AssertionError: expected 429 items but received 428",
+            "NullPointerException at Parser.java:429",
+            "JSON schema validation failed: missing required property summary",
+            "TypeError: cannot read properties of undefined (reading length)",
+            "ValueError: frame rate must be between 20 and 60 fps",
+            "HTTP 500 Internal Server Error",
+            "HTTP 404 Not Found: Requested entity was not found",
+            "FileNotFoundError: missing config file settings.json",
+            "TimeoutError: agent stalled after 180s with zero transcript activity",
+            "PermissionError: Access is denied while writing build artifact",
+        )
+        for msg in false_positives:
+            self.assertFalse(
+                fq.is_quota_or_rate_limit_error(msg),
+                f"False positive quota detection on non-quota error: {msg!r}",
+            )
+
+        # 4. parse_quota_reset_delay_s: duration, Retry-After, ISO-8601, clock, clamping, safety buffer, fallback
+        now_epoch = float(calendar.timegm((2026, 12, 22, 4, 0, 0, 0, 0, 0)))  # 2026-12-22T04:00:00Z
+        expected_keys = {"delay_s", "base_delay_s", "buffer_s", "source", "resume_at_iso"}
+
+        def _assert_parsed_shape(res, min_expected_s=None, max_expected_s=None):
+            self.assertIsInstance(res, dict)
+            self.assertTrue(expected_keys.issubset(set(res.keys())), f"Missing keys in {res}")
+            self.assertIsInstance(res["source"], str)
+            self.assertTrue(len(res["source"]) > 0)
+            iso_val = str(res["resume_at_iso"])
+            parsed_dt = datetime.datetime.fromisoformat(iso_val.replace("Z", "+00:00"))
+            self.assertIsNotNone(parsed_dt.tzinfo, f"resume_at_iso must be timezone-aware UTC: {iso_val}")
+            delta_from_expected = abs(parsed_dt.timestamp() - (now_epoch + res["delay_s"]))
+            self.assertLessEqual(delta_from_expected, 2.0, f"resume_at_iso mismatch: {iso_val} vs {res}")
+            if min_expected_s is not None:
+                self.assertGreaterEqual(res["delay_s"], min_expected_s)
+            if max_expected_s is not None:
+                self.assertLessEqual(res["delay_s"], max_expected_s)
+
+        # Duration: hours + minutes
+        r_hm = fq.parse_quota_reset_delay_s("Quota exceeded. Try again in 2h 30m", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_hm)
+        self.assertEqual(r_hm["base_delay_s"], 9000)
+        self.assertEqual(r_hm["buffer_s"], 30)
+        self.assertEqual(r_hm["delay_s"], 9030)
+
+        # Duration: minutes + seconds
+        r_ms = fq.parse_quota_reset_delay_s("Rate limit reached. Reset in 45m 15s", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_ms)
+        self.assertEqual(r_ms["base_delay_s"], 2715)
+        self.assertEqual(r_ms["delay_s"], 2745)
+
+        # Duration: natural words
+        r_words = fq.parse_quota_reset_delay_s("Please wait 1 hour and 10 minutes before retrying", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_words)
+        self.assertEqual(r_words["base_delay_s"], 4200)
+        self.assertEqual(r_words["delay_s"], 4230)
+
+        # Duration: seconds
+        r_sec = fq.parse_quota_reset_delay_s("Please try again in 90 seconds", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_sec)
+        self.assertEqual(r_sec["base_delay_s"], 90)
+        self.assertEqual(r_sec["delay_s"], 120)
+
+        # Retry-After header with custom safety buffer
+        r_ra = fq.parse_quota_reset_delay_s("HTTP 429 Too Many Requests. Retry-After: 180", now_epoch=now_epoch, buffer_s=45)
+        _assert_parsed_shape(r_ra)
+        self.assertEqual(r_ra["base_delay_s"], 180)
+        self.assertEqual(r_ra["buffer_s"], 45)
+        self.assertEqual(r_ra["delay_s"], 225)
+
+        # ISO-8601 future timestamp (+75 min = 4500s)
+        r_iso = fq.parse_quota_reset_delay_s("Quota resets at 2026-12-22T05:15:00Z", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_iso)
+        self.assertTrue(4499 <= r_iso["base_delay_s"] <= 4501, f"Unexpected ISO base_delay_s: {r_iso}")
+        self.assertTrue(4529 <= r_iso["delay_s"] <= 4531, f"Unexpected ISO delay_s: {r_iso}")
+
+        # ISO-8601 past timestamp must never go negative and must obey min_wait_s
+        r_iso_past = fq.parse_quota_reset_delay_s(
+            "Quota resets at 2026-12-22T03:00:00Z", now_epoch=now_epoch, min_wait_s=30, buffer_s=30
+        )
+        _assert_parsed_shape(r_iso_past, min_expected_s=30, max_expected_s=21600)
+
+        # Clock reset time (06:30 UTC -> 2h 30m = 9000s)
+        r_clk = fq.parse_quota_reset_delay_s("Your quota will reset at 06:30 UTC", now_epoch=now_epoch, buffer_s=30)
+        _assert_parsed_shape(r_clk)
+        self.assertTrue(8999 <= r_clk["base_delay_s"] <= 9001, f"Unexpected clock base_delay_s: {r_clk}")
+        self.assertTrue(9029 <= r_clk["delay_s"] <= 9031, f"Unexpected clock delay_s: {r_clk}")
+
+        # Lower & upper clamping boundaries
+        r_min = fq.parse_quota_reset_delay_s("Retry-After: 2", now_epoch=now_epoch, min_wait_s=30, max_wait_s=3600, buffer_s=0)
+        _assert_parsed_shape(r_min)
+        self.assertEqual(r_min["delay_s"], 30)
+
+        r_max_zero_buf = fq.parse_quota_reset_delay_s(
+            "Quota resets in 48 hours", now_epoch=now_epoch, min_wait_s=30, max_wait_s=3600, buffer_s=0
+        )
+        _assert_parsed_shape(r_max_zero_buf)
+        self.assertEqual(r_max_zero_buf["delay_s"], 3600)
+
+        r_max_buf = fq.parse_quota_reset_delay_s(
+            "Quota resets in 48 hours", now_epoch=now_epoch, min_wait_s=30, max_wait_s=3600, buffer_s=30
+        )
+        _assert_parsed_shape(r_max_buf, min_expected_s=3600, max_expected_s=3630)
+
+        # Default fallback & attempt backoff bounded by max_wait_s
+        r_def0 = fq.parse_quota_reset_delay_s(
+            "RESOURCE_EXHAUSTED: quota exceeded", now_epoch=now_epoch, default_wait_s=900, min_wait_s=30, max_wait_s=21600, buffer_s=30, attempt=0
+        )
+        r_def2 = fq.parse_quota_reset_delay_s(
+            "RESOURCE_EXHAUSTED: quota exceeded", now_epoch=now_epoch, default_wait_s=900, min_wait_s=30, max_wait_s=21600, buffer_s=30, attempt=2
+        )
+        _assert_parsed_shape(r_def0, min_expected_s=900, max_expected_s=21600)
+        _assert_parsed_shape(r_def2, min_expected_s=r_def0["delay_s"], max_expected_s=21600)
+
+        # 5. sanitize_quota_reason: dummy placeholder redaction, path redaction, dash stripping, length bound
+        dummy_bearer_val = "".join(("DUMMY", "TEST", "TOK", "0123456789ABCDEF"))
+        dummy_query_val = "".join(("DUMMY", "QUERY", "KEY", "9876543210FEDCBA"))
+        synth_win_path = "C:" + "\\" + "Users" + "\\" + "devuser" + "\\project\\runner.py"
+        synth_unix_path = "/" + "home" + "/" + "devuser" + "/workspace/runner.py"
+        noisy_err = (
+            "HTTP 429 RESOURCE_EXHAUSTED \u2014 quota exceeded \u2013 retry later\n"
+            + "Authorization: Bearer " + dummy_bearer_val + "\r\n"
+            + "Endpoint: https://api.example.invalid/v1/models?api_key=" + dummy_query_val + "\n"
+            + "WinPath: " + synth_win_path + " UnixPath: " + synth_unix_path + "\n"
+            + ("Extra detail padding for length cap verification. " * 8)
+        )
+        cleaned = fq.sanitize_quota_reason(noisy_err, max_chars=240)
+        self.assertIsInstance(cleaned, str)
+        self.assertTrue(len(cleaned) > 0)
+        self.assertLessEqual(len(cleaned), 240)
+        self.assertNotIn("\n", cleaned)
+        self.assertNotIn("\r", cleaned)
+        self.assertFalse(arena_core.detect_long_dashes(cleaned)["found"])
+        self.assertNotIn(dummy_bearer_val, cleaned, "Bearer placeholder value must be redacted")
+        self.assertNotIn(dummy_query_val, cleaned, "Query key placeholder value must be redacted")
+        self.assertNotIn("devuser", cleaned, "Concrete personal username must be redacted")
+        self.assertTrue("429" in cleaned or "quota" in cleaned.lower() or "resource_exhausted" in cleaned.lower())
+
+        tight = fq.sanitize_quota_reason(noisy_err, max_chars=80)
+        self.assertLessEqual(len(tight), 80)
+        self.assertFalse(arena_core.detect_long_dashes(tight)["found"])
+
+        for empty_in in ("", None, "   \n\t  "):
+            empty_out = fq.sanitize_quota_reason(empty_in, max_chars=120)
+            self.assertIsInstance(empty_out, str)
+            self.assertLessEqual(len(empty_out), 120)
+            self.assertFalse(arena_core.detect_long_dashes(empty_out)["found"])
+
+    def test_65_quota_checkpoint_sha256_verify_and_handoff(self):
+        fq = self._load_sibling_module("foxswarm_quota")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_q65_runs_")
+        tmp_outside = tempfile.mkdtemp(prefix="foxswarm_q65_out_")
+        try:
+            run_id = "20261222_050100_quota_ckpt_test"
+            run_dir = os.path.join(tmp_runs, run_id)
+            os.makedirs(run_dir, exist_ok=True)
+
+            # 1. Path helpers & strict path-traversal rejection
+            ckpt_path = fq.get_resume_checkpoint_path(run_id, tmp_runs)
+            sent_path = fq.get_cancel_sentinel_path(run_id, tmp_runs)
+            run_dir_real = os.path.realpath(run_dir)
+            self.assertEqual(os.path.basename(ckpt_path), "resume_checkpoint.json")
+            self.assertEqual(os.path.commonpath([run_dir_real, os.path.realpath(ckpt_path)]), run_dir_real)
+            self.assertEqual(os.path.commonpath([run_dir_real, os.path.realpath(sent_path)]), run_dir_real)
+
+            for bad_rid in ("", "..", "../escape", "../../etc", "nested/run", "nested\\run"):
+                with self.assertRaises(ValueError, msg=f"get_resume_checkpoint_path must reject {bad_rid!r}"):
+                    fq.get_resume_checkpoint_path(bad_rid, tmp_runs)
+                with self.assertRaises(ValueError, msg=f"get_cancel_sentinel_path must reject {bad_rid!r}"):
+                    fq.get_cancel_sentinel_path(bad_rid, tmp_runs)
+
+            # 2. Write real tracks via arena_core and verify compute_file_sha256
+            cands = [
+                {
+                    "angle_name": "ModAlpha",
+                    "summary": "Implemented ModAlpha cleanly.",
+                    "key_decisions": ["Pure stdlib helper"],
+                    "strengths": ["Deterministic"],
+                    "solution": "ALPHA_VERIFIED_CONTENT_V1\n",
+                },
+                {
+                    "angle_name": "ModBeta",
+                    "summary": "Implemented ModBeta cleanly.",
+                    "key_decisions": ["Atomic writes"],
+                    "strengths": ["Fast"],
+                    "solution": "BETA_VERIFIED_CONTENT_V1\n",
+                },
+                {
+                    "angle_name": "ModGamma",
+                    "summary": "Implemented ModGamma cleanly.",
+                    "key_decisions": ["Strict schema"],
+                    "strengths": ["Clean"],
+                    "solution": "GAMMA_VERIFIED_CONTENT_V1\n",
+                },
+            ]
+            entries = arena_core.write_all_track_files(run_id, cands, prefix="track", runs_dir=tmp_runs)
+            self.assertEqual(len(entries), 3)
+
+            completed_tracks = []
+            for idx, entry in enumerate(entries, start=1):
+                fpath = entry["file_path"]
+                with open(fpath, "rb") as f:
+                    raw_bytes = f.read()
+                exp_sha = hashlib.sha256(raw_bytes).hexdigest()
+                got_sha, got_size = fq.compute_file_sha256(fpath)
+                self.assertEqual(got_sha, exp_sha)
+                self.assertEqual(got_size, len(raw_bytes))
+                completed_tracks.append({
+                    "index": idx,
+                    "angle_name": cands[idx - 1]["angle_name"],
+                    "file_path": fpath,
+                    "sha256": got_sha,
+                    "size_bytes": got_size,
+                    "summary": cands[idx - 1]["summary"],
+                })
+
+            pending_tracks = [{"index": 4, "angle_name": "ModDelta", "owned_scope": "mod_delta.py"}]
+            resume_at_iso = "2026-12-22T06:30:00Z"
+            paused_at_iso = "2026-12-22T06:00:00Z"
+
+            # 3. build_resume_checkpoint + atomic save_resume_checkpoint + load_resume_checkpoint
+            ckpt = self._call_with_matching_kwargs(
+                fq.build_resume_checkpoint,
+                {
+                    "run_id": run_id,
+                    "paused_stage": "stage_2_compete",
+                    "completed_tracks": completed_tracks,
+                    "pending_tracks": pending_tracks,
+                    "completed_groups": [],
+                    "current_round": 0,
+                    "best_git_tree": None,
+                    "quota_reason": "HTTP 429 quota exceeded \u2014 paused cleanly",
+                    "resume_at_iso": resume_at_iso,
+                    "resume_after_s": 1800,
+                    "quota_wait_attempts": 1,
+                    "resume_args": {"resume_run_id": run_id, "task": "Build 4 modules"},
+                    "task": "Build 4 modules",
+                    "raw_task": "Build 4 modules",
+                    "auto_resume_enabled": True,
+                    "auto_resume": True,
+                    "paused_at_iso": paused_at_iso,
+                },
+            )
+            saved_path = fq.save_resume_checkpoint(run_id, ckpt, tmp_runs)
+            self.assertEqual(os.path.realpath(saved_path), os.path.realpath(ckpt_path))
+            with open(saved_path, "rb") as f:
+                saved_raw = f.read()
+            self.assertFalse(saved_raw.startswith(b"\xef\xbb\xbf"), "resume_checkpoint.json must be UTF-8 without BOM")
+            leftover_tmps = [fn for fn in os.listdir(run_dir) if fn.endswith(".tmp")]
+            self.assertEqual(leftover_tmps, [], f"Atomic checkpoint save left stray temp files: {leftover_tmps}")
+
+            loaded = fq.load_resume_checkpoint(run_id, tmp_runs)
+            self.assertIsInstance(loaded, dict)
+            for req_key in (
+                "status",
+                "run_id",
+                "paused_stage",
+                "completed_tracks",
+                "pending_tracks",
+                "completed_groups",
+                "current_round",
+                "best_git_tree",
+                "quota_reason",
+                "resume_at_iso",
+                "resume_after_s",
+                "quota_wait_attempts",
+                "resume_args",
+                "quota_pause",
+            ):
+                self.assertIn(req_key, loaded, f"Checkpoint missing canonical schema key: {req_key}")
+            self.assertEqual(loaded["status"], "paused_quota")
+            self.assertEqual(loaded["run_id"], run_id)
+            self.assertEqual(loaded["paused_stage"], "stage_2_compete")
+            self.assertEqual(len(loaded["completed_tracks"]), 3)
+            self.assertEqual(len(loaded["pending_tracks"]), 1)
+            self.assertEqual(loaded["resume_args"].get("resume_run_id"), run_id)
+            self.assertFalse(arena_core.detect_long_dashes(json.dumps(loaded))["found"])
+
+            qp = loaded["quota_pause"]
+            for qp_key in (
+                "paused_stage",
+                "quota_reason",
+                "resume_at_iso",
+                "resume_after_s",
+                "quota_wait_attempts",
+                "completed_tracks_count",
+                "pending_tracks_count",
+                "auto_resume_enabled",
+                "paused_at_iso",
+            ):
+                self.assertIn(qp_key, qp, f"Nested quota_pause missing key: {qp_key}")
+            self.assertEqual(qp["completed_tracks_count"], 3)
+            self.assertEqual(qp["pending_tracks_count"], 1)
+
+            # Missing & corrupt checkpoint degrade gracefully
+            self.assertIsNone(fq.load_resume_checkpoint("20261222_050199_nonexistent", tmp_runs))
+            corrupt_rid = "20261222_050198_corrupt_ckpt"
+            os.makedirs(os.path.join(tmp_runs, corrupt_rid), exist_ok=True)
+            with open(os.path.join(tmp_runs, corrupt_rid, "resume_checkpoint.json"), "w", encoding="utf-8") as f:
+                f.write("{truncated_json")
+            self.assertIsNone(fq.load_resume_checkpoint(corrupt_rid, tmp_runs))
+
+            # 4. verify_completed_tracks: intact, tampered SHA-256, deleted file, outside-run_dir traversal
+            ver_ok, bad_ok = fq.verify_completed_tracks(completed_tracks, run_dir=run_dir)
+            self.assertEqual(len(ver_ok), 3)
+            self.assertEqual(bad_ok, [])
+
+            # Tamper track_2.md & delete track_3.md
+            with open(completed_tracks[1]["file_path"], "a", encoding="utf-8") as f:
+                f.write("\nTAMPERED_BYTE\n")
+            os.remove(completed_tracks[2]["file_path"])
+
+            ver_part, bad_part = fq.verify_completed_tracks(completed_tracks, run_dir=run_dir)
+            self.assertEqual([t["index"] for t in ver_part], [1])
+            self.assertEqual(len(bad_part), 2)
+
+            # Outside-run_dir file with valid matching SHA-256 must STILL be rejected
+            outside_file = os.path.join(tmp_outside, "escape_track.md")
+            with open(outside_file, "w", encoding="utf-8") as f:
+                f.write("OUTSIDE_PAYLOAD\n")
+            out_sha, out_sz = fq.compute_file_sha256(outside_file)
+            ver_esc, bad_esc = fq.verify_completed_tracks(
+                [{"index": 9, "angle_name": "Escape", "file_path": outside_file, "sha256": out_sha, "size_bytes": out_sz, "summary": "x"}],
+                run_dir=run_dir,
+            )
+            self.assertEqual(ver_esc, [], "Track path escaping run_dir must be rejected")
+            self.assertEqual(len(bad_esc), 1)
+
+            # 5. build_paused_quota_handoff payload contract
+            handoff = fq.build_paused_quota_handoff(
+                run_id, loaded, workflow_script_path="skills/foxswarm/scripts/foxswarm_workflow.py"
+            )
+            self.assertIsInstance(handoff, dict)
+            self.assertEqual(handoff.get("status"), "paused_quota")
+            self.assertEqual(handoff.get("run_id"), run_id)
+            handoff_blob = json.dumps(handoff, ensure_ascii=False)
+            self.assertIn(run_id, handoff_blob)
+            self.assertIn("foxswarm_workflow.py", handoff_blob)
+            self.assertIn(resume_at_iso, handoff_blob)
+            self.assertFalse(arena_core.detect_long_dashes(handoff_blob)["found"])
+
+            # 6. End-to-End Stage 2 resume skips verified completed track and re-runs tampered track
+            blend = arena_core.detect_and_blend_studios(
+                "Build 2 disjoint Python modules", ARENA_ROOT, self.profiles, explicit_studios="code_strategy"
+            )
+            tracks_2 = [
+                {"name": "ModAlpha", "strategy": "Build mod_a.py", "owned_scope": "mod_a.py", "deliverable_contract": "Ship mod_a.py."},
+                {"name": "ModBeta", "strategy": "Build mod_b.py", "owned_scope": "mod_b.py", "deliverable_contract": "Ship mod_b.py."},
+            ]
+
+            def _seed_paused_run(target_rid, tamper_track1=False):
+                t_entries = arena_core.write_all_track_files(target_rid, [cands[0]], prefix="track", runs_dir=tmp_runs)
+                t1_path = t_entries[0]["file_path"]
+                t1_sha, t1_sz = fq.compute_file_sha256(t1_path)
+                comp = [{
+                    "index": 1,
+                    "angle_name": "ModAlpha",
+                    "file_path": t1_path,
+                    "sha256": t1_sha,
+                    "size_bytes": t1_sz,
+                    "summary": cands[0]["summary"],
+                }]
+                pend = [{"index": 2, "angle_name": "ModBeta", "owned_scope": "mod_b.py"}]
+                pack = arena_core.build_fast_start_director_pack(
+                    "Build ModAlpha and ModBeta",
+                    "Quota Resume Verification",
+                    "Skip verified tracks on resume",
+                    tracks_2,
+                    studio_blend=blend,
+                    execution_mode="parallel_builders",
+                )
+                brief_doc = arena_core.build_run_brief_document(
+                    raw_task="Build ModAlpha and ModBeta",
+                    director_pack=pack,
+                    studio_rules_text="- Silent QA only",
+                    shared_contracts=[],
+                )
+                arena_core.write_run_brief_file(target_rid, brief_doc, runs_dir=tmp_runs)
+                seed_ckpt = self._call_with_matching_kwargs(
+                    fq.build_resume_checkpoint,
+                    {
+                        "run_id": target_rid,
+                        "paused_stage": "stage_2_compete",
+                        "completed_tracks": comp,
+                        "pending_tracks": pend,
+                        "completed_groups": [],
+                        "current_round": 0,
+                        "best_git_tree": None,
+                        "quota_reason": "HTTP 429 quota exceeded",
+                        "resume_at_iso": "2026-12-22T05:00:00Z",
+                        "resume_after_s": 60,
+                        "quota_wait_attempts": 1,
+                        "resume_args": {"resume_run_id": target_rid, "task": "Build ModAlpha and ModBeta"},
+                        "task": "Build ModAlpha and ModBeta",
+                        "auto_resume_enabled": True,
+                    },
+                )
+                fq.save_resume_checkpoint(target_rid, seed_ckpt, tmp_runs)
+                arena_state = {
+                    **seed_ckpt,
+                    "raw_task": "Build ModAlpha and ModBeta",
+                    "director_pack": pack,
+                    "fast_start": True,
+                }
+                arena_core.save_checkpoint(target_rid, arena_state, runs_dir=tmp_runs)
+                arena_core.append_live_event(target_rid, "run_started", {"raw_task": "Build ModAlpha and ModBeta"}, runs_dir=tmp_runs)
+                arena_core.append_live_event(target_rid, "quota_paused", seed_ckpt["quota_pause"], runs_dir=tmp_runs)
+                if tamper_track1:
+                    with open(t1_path, "a", encoding="utf-8") as f:
+                        f.write("\nCORRUPTED_ON_DISK\n")
+
+            skip_rid = "20261222_050200_resume_skip_ok"
+            _seed_paused_run(skip_rid, tamper_track1=False)
+            r_skip = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "resume_run_id": skip_rid,
+                    "task": "Build ModAlpha and ModBeta",
+                    "goal_title": "Quota Resume Skip Verified Track",
+                    "goal_subtitle": "Verify SHA-256 track skip on resume",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": tracks_2,
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            s2_skip_calls = [c for c in r_skip["calls"] if c["key"].startswith("stage_2_compete")]
+            self.assertEqual(r_skip["result"]["run_id"], skip_rid)
+            self.assertTrue(r_skip["result"]["blind_audit"]["approved"])
+            self.assertEqual(
+                len(s2_skip_calls),
+                1,
+                f"Expected verified completed track to be skipped on resume (1 builder call), got {len(s2_skip_calls)}: {[c['role'] for c in s2_skip_calls]}",
+            )
+
+            rerun_rid = "20261222_050210_resume_tampered_rerun"
+            _seed_paused_run(rerun_rid, tamper_track1=True)
+            r_tamper = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "resume_run_id": rerun_rid,
+                    "task": "Build ModAlpha and ModBeta",
+                    "goal_title": "Quota Resume Tampered Track Rerun",
+                    "goal_subtitle": "Re-run track when SHA-256 fails verification",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": tracks_2,
+                },
+                stub_overrides={"judge_scores": [96]},
+            )
+            s2_tamper_calls = [c for c in r_tamper["calls"] if c["key"].startswith("stage_2_compete")]
+            self.assertEqual(
+                len(s2_tamper_calls),
+                2,
+                f"Expected tampered track to fail SHA-256 check and re-run (2 builder calls), got {len(s2_tamper_calls)}",
+            )
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+            shutil.rmtree(tmp_outside, ignore_errors=True)
+
+    def test_66_quota_async_sync_wait_and_cancel_sentinel(self):
+        fq = self._load_sibling_module("foxswarm_quota")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_q66_wait_")
+        try:
+            run_id = "20261222_050300_wait_sentinel"
+            os.makedirs(os.path.join(tmp_runs, run_id), exist_ok=True)
+            sentinel_path = fq.get_cancel_sentinel_path(run_id, tmp_runs)
+
+            # 1. Cancel sentinel lifecycle + traversal safety
+            self.assertFalse(fq.is_run_cancelled_sentinel(run_id, tmp_runs))
+            with open(sentinel_path, "w", encoding="utf-8") as f:
+                f.write("cancelled\n")
+            self.assertTrue(fq.is_run_cancelled_sentinel(run_id, tmp_runs))
+            os.remove(sentinel_path)
+            self.assertFalse(fq.is_run_cancelled_sentinel(run_id, tmp_runs))
+
+            try:
+                trav_res = fq.is_run_cancelled_sentinel("../../escape", tmp_runs)
+                self.assertFalse(trav_res)
+            except ValueError:
+                pass
+
+            # 2. Async 0-token wait loop: zero wait, bounded full wait, pre-cancelled, mid-wait sentinel, Task.cancel
+            async def _exercise_async():
+                # 2a. wait_s <= 0 resumes immediately with 0 sleeps
+                zero_sleeps = []
+
+                async def _rec_sleep_zero(dt):
+                    zero_sleeps.append(dt)
+                    await asyncio.sleep(min(dt, 0.01))
+
+                r_zero = await fq.wait_for_quota_reset_async(0, poll_s=0.05, sleep_fn=_rec_sleep_zero)
+                self.assertTrue(r_zero["resumed"])
+                self.assertFalse(r_zero["cancelled"])
+                self.assertLessEqual(r_zero["remaining_s"], 0.01)
+                self.assertEqual(zero_sleeps, [])
+
+                # 2b. Full short wait completes cleanly across multiple polls with on_tick notifications
+                sleeps = []
+                ticks = []
+
+                async def _rec_sleep(dt):
+                    sleeps.append(dt)
+                    await asyncio.sleep(dt)
+
+                t0 = time.monotonic()
+                r_full = await fq.wait_for_quota_reset_async(
+                    0.12,
+                    poll_s=0.04,
+                    cancel_check=lambda: fq.is_run_cancelled_sentinel(run_id, tmp_runs),
+                    on_tick=lambda *a, **kw: ticks.append((a, kw)),
+                    sleep_fn=_rec_sleep,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(r_full["resumed"])
+                self.assertFalse(r_full["cancelled"])
+                self.assertGreaterEqual(r_full["waited_s"], 0.08)
+                self.assertLessEqual(r_full["remaining_s"], 0.01)
+                self.assertGreaterEqual(len(sleeps), 2)
+                self.assertGreaterEqual(len(ticks), 1)
+
+                # 2c. Pre-existing cancel sentinel preempts immediately with 0 sleep calls
+                with open(sentinel_path, "w", encoding="utf-8") as f:
+                    f.write("stop_now\n")
+                pre_sleeps = []
+
+                async def _pre_sleep(dt):
+                    pre_sleeps.append(dt)
+                    await asyncio.sleep(dt)
+
+                r_pre = await fq.wait_for_quota_reset_async(
+                    60.0,
+                    poll_s=0.05,
+                    cancel_check=lambda: fq.is_run_cancelled_sentinel(run_id, tmp_runs),
+                    sleep_fn=_pre_sleep,
+                )
+                self.assertTrue(r_pre["cancelled"])
+                self.assertFalse(r_pre["resumed"])
+                self.assertEqual(pre_sleeps, [])
+                os.remove(sentinel_path)
+
+                # 2d. Cancel sentinel written mid-wait preempts 30s wait promptly
+                mid_count = {"n": 0}
+
+                async def _mid_sleep(dt):
+                    mid_count["n"] += 1
+                    await asyncio.sleep(dt)
+                    if mid_count["n"] >= 2 and not os.path.exists(sentinel_path):
+                        with open(sentinel_path, "w", encoding="utf-8") as fh:
+                            fh.write("mid_cancel\n")
+
+                t_mid0 = time.monotonic()
+                r_mid = await fq.wait_for_quota_reset_async(
+                    30.0,
+                    poll_s=0.03,
+                    cancel_check=lambda: fq.is_run_cancelled_sentinel(run_id, tmp_runs),
+                    sleep_fn=_mid_sleep,
+                )
+                self.assertLess(time.monotonic() - t_mid0, 2.0)
+                self.assertTrue(r_mid["cancelled"])
+                self.assertFalse(r_mid["resumed"])
+                self.assertGreater(r_mid["remaining_s"], 0)
+                os.remove(sentinel_path)
+
+                # 2e. External asyncio.Task.cancel() propagates CancelledError cleanly
+                entered = asyncio.Event()
+
+                async def _cancel_sleep(dt):
+                    entered.set()
+                    await asyncio.sleep(dt)
+
+                task = asyncio.create_task(
+                    fq.wait_for_quota_reset_async(30.0, poll_s=0.25, sleep_fn=_cancel_sleep)
+                )
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                t_c0 = time.monotonic()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertLess(time.monotonic() - t_c0, 1.5)
+
+            asyncio.run(_exercise_async())
+
+            # 3. Sync wait loop completes short wait and preempts on cancel sentinel
+            r_sync_ok = self._call_with_matching_kwargs(
+                fq.wait_for_quota_reset_sync,
+                {
+                    "wait_s": 0.08,
+                    "poll_s": 0.03,
+                    "cancel_check": lambda: fq.is_run_cancelled_sentinel(run_id, tmp_runs),
+                    "sleep_fn": time.sleep,
+                },
+            )
+            self.assertTrue(r_sync_ok["resumed"])
+            self.assertFalse(r_sync_ok["cancelled"])
+
+            sync_ticks = {"n": 0}
+
+            def _sync_sleep_trigger(dt):
+                sync_ticks["n"] += 1
+                time.sleep(dt)
+                if sync_ticks["n"] >= 1 and not os.path.exists(sentinel_path):
+                    with open(sentinel_path, "w", encoding="utf-8") as fh:
+                        fh.write("sync_cancel\n")
+
+            t_s0 = time.monotonic()
+            r_sync_can = self._call_with_matching_kwargs(
+                fq.wait_for_quota_reset_sync,
+                {
+                    "wait_s": 15.0,
+                    "poll_s": 0.03,
+                    "cancel_check": lambda: fq.is_run_cancelled_sentinel(run_id, tmp_runs),
+                    "sleep_fn": _sync_sleep_trigger,
+                },
+            )
+            self.assertLess(time.monotonic() - t_s0, 2.0)
+            self.assertTrue(r_sync_can["cancelled"])
+            self.assertFalse(r_sync_can["resumed"])
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_67_quota_prune_protection_resume_cli_and_hygiene(self):
+        fq = self._load_sibling_module("foxswarm_quota")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_q67_cli_")
+        try:
+            # 1. prune_old_runs MUST protect paused_quota runs even when they are the oldest directories
+            now_ts = time.time()
+            old_done_ids = [f"20260101_00000{i}_done_old_{i}" for i in range(1, 6)]
+            for idx, rid in enumerate(old_done_ids):
+                rdir = os.path.join(tmp_runs, rid)
+                os.makedirs(rdir, exist_ok=True)
+                with open(os.path.join(rdir, "arena_state.json"), "w", encoding="utf-8") as f:
+                    json.dump({"run_id": rid, "status": "done"}, f)
+                old_t = now_ts - (30 - idx) * 86400
+                os.utime(rdir, (old_t, old_t))
+
+            paused_both_id = "20260101_000000_paused_both"
+            paused_ckpt_id = "20260101_000000_paused_ckpt_only"
+            for prid, write_state in ((paused_both_id, True), (paused_ckpt_id, False)):
+                pdir = os.path.join(tmp_runs, prid)
+                os.makedirs(pdir, exist_ok=True)
+                ckpt = self._call_with_matching_kwargs(
+                    fq.build_resume_checkpoint,
+                    {
+                        "run_id": prid,
+                        "paused_stage": "stage_2_compete",
+                        "completed_tracks": [],
+                        "pending_tracks": [{"index": 1, "angle_name": "Core", "owned_scope": "core.py"}],
+                        "completed_groups": [],
+                        "current_round": 0,
+                        "best_git_tree": None,
+                        "quota_reason": "HTTP 429 quota exceeded",
+                        "resume_at_iso": "2026-12-22T06:00:00Z",
+                        "resume_after_s": 900,
+                        "quota_wait_attempts": 1,
+                        "resume_args": {"resume_run_id": prid, "task": "Protect paused run"},
+                        "task": "Protect paused run",
+                        "auto_resume_enabled": True,
+                    },
+                )
+                fq.save_resume_checkpoint(prid, ckpt, tmp_runs)
+                if write_state:
+                    with open(os.path.join(pdir, "arena_state.json"), "w", encoding="utf-8") as f:
+                        json.dump(ckpt, f)
+                oldest_t = now_ts - 60 * 86400
+                os.utime(pdir, (oldest_t, oldest_t))
+
+            self.assertTrue(hasattr(arena_core, "prune_old_runs"), "arena_core must export prune_old_runs")
+            prune_sig = inspect.signature(arena_core.prune_old_runs).parameters
+            prune_kw = {}
+            for k in ("runs_dir", "base_dir", "root_dir"):
+                if k in prune_sig:
+                    prune_kw[k] = tmp_runs
+                    break
+            for k in ("max_runs", "keep", "max_keep", "keep_last", "limit"):
+                if k in prune_sig:
+                    prune_kw[k] = 2
+                    break
+            for k in ("max_age_days", "older_than_days"):
+                if k in prune_sig:
+                    prune_kw[k] = 1
+                    break
+            arena_core.prune_old_runs(**prune_kw)
+
+            self.assertTrue(os.path.isdir(os.path.join(tmp_runs, paused_both_id)), "paused_quota run must be protected by prune_old_runs")
+            self.assertTrue(os.path.isdir(os.path.join(tmp_runs, paused_ckpt_id)), "resume_checkpoint.json run must be protected by prune_old_runs")
+            remaining_done = [rid for rid in old_done_ids if os.path.isdir(os.path.join(tmp_runs, rid))]
+            self.assertLessEqual(len(remaining_done), 2, f"Expected old completed runs to be pruned to <=2, kept: {remaining_done}")
+
+            # 2. foxswarm_resume.py hygiene + CLI flags + path-traversal rejection
+            resume_path = os.path.join(SCRIPTS_DIR, "foxswarm_resume.py")
+            self.assertTrue(os.path.isfile(resume_path), f"Missing foxswarm_resume.py at {resume_path}")
+            with open(resume_path, "rb") as f:
+                res_raw = f.read()
+            self.assertFalse(res_raw.startswith(b"\xef\xbb\xbf"), "foxswarm_resume.py must not contain UTF-8 BOM")
+            res_src = res_raw.decode("utf-8")
+            res_tree = ast.parse(res_src, filename=resume_path)
+            self.assertEqual(self._find_py311_fstring_expr_backslashes(res_src), [])
+            self.assertFalse(arena_core.detect_long_dashes(res_src)["found"], "Long dash found in foxswarm_resume.py")
+            personal_user = bytes((102, 121, 97, 110, 105)).decode("ascii")
+            self.assertNotIn(personal_user, res_src.lower(), "Personal user marker in foxswarm_resume.py")
+            concrete_user_path_re = re.compile(
+                r"(?:[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|[A-Za-z]:/Users/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)"
+            )
+            self.assertIsNone(concrete_user_path_re.search(res_src), "Concrete personal path in foxswarm_resume.py")
+            allowed_roots = set(getattr(sys, "stdlib_module_names", set())) | {"foxswarm_core", "foxswarm_quota", "foxswarm_resume"}
+            for node in ast.walk(res_tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertIn(alias.name.split(".")[0], allowed_roots)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    self.assertIn(node.module.split(".")[0], allowed_roots)
+
+            def _run_cli(cli_args):
+                return subprocess.run(
+                    [sys.executable, resume_path, *cli_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=arena_core.NO_WINDOW_FLAGS,
+                )
+
+            help_proc = _run_cli(["--help"])
+            self.assertEqual(help_proc.returncode, 0, f"foxswarm_resume.py --help failed: {help_proc.stderr}")
+            help_txt = (help_proc.stdout or "") + "\n" + (help_proc.stderr or "")
+            self.assertTrue(len(help_txt.strip()) > 20)
+            self.assertFalse(arena_core.detect_long_dashes(help_txt)["found"])
+
+            runs_dir_flag = "--runs-dir" if "--runs-dir" in help_txt else None
+            run_id_flag = "--run-id" if "--run-id" in help_txt else None
+            has_json_flag = "--json" in help_txt
+            base_runs_args = [runs_dir_flag, tmp_runs] if runs_dir_flag else []
+
+            exercised_modes = 0
+
+            # 2a. List paused runs CLI mode
+            for list_tok in ("--list", "--list-paused", "list"):
+                if list_tok in help_txt:
+                    list_cmd = ([list_tok, *base_runs_args] if not list_tok.startswith("-") else [*base_runs_args, list_tok])
+                    if has_json_flag:
+                        list_cmd.append("--json")
+                    p_list = _run_cli(list_cmd)
+                    self.assertEqual(p_list.returncode, 0, f"{list_tok} failed: {p_list.stderr}")
+                    out_list = p_list.stdout or ""
+                    self.assertIn(paused_both_id, out_list)
+                    if remaining_done:
+                        self.assertNotIn(remaining_done[0], out_list, "Completed run must not appear in paused list")
+                    if has_json_flag:
+                        json.loads(out_list)
+                    exercised_modes += 1
+                    break
+
+            # 2b. Status / inspect CLI mode
+            for status_tok in ("--status", "--inspect", "--show", "--info", "--print-args", "--dry-run"):
+                if status_tok in help_txt and run_id_flag:
+                    st_cmd = [*base_runs_args, run_id_flag, paused_both_id, status_tok]
+                    if has_json_flag:
+                        st_cmd.append("--json")
+                    p_st = _run_cli(st_cmd)
+                    self.assertEqual(p_st.returncode, 0, f"{status_tok} failed: {p_st.stderr}")
+                    out_st = p_st.stdout or ""
+                    self.assertIn(paused_both_id, out_st)
+                    self.assertFalse(arena_core.detect_long_dashes(out_st)["found"])
+                    if has_json_flag:
+                        json.loads(out_st)
+                    exercised_modes += 1
+                    break
+
+            # 2c. Cancel CLI mode writes real cancel sentinel on disk
+            if "--cancel" in help_txt and run_id_flag:
+                self.assertFalse(fq.is_run_cancelled_sentinel(paused_ckpt_id, tmp_runs))
+                p_can = _run_cli([*base_runs_args, run_id_flag, paused_ckpt_id, "--cancel"])
+                self.assertEqual(p_can.returncode, 0, f"--cancel failed: {p_can.stderr}")
+                self.assertTrue(
+                    fq.is_run_cancelled_sentinel(paused_ckpt_id, tmp_runs),
+                    "foxswarm_resume.py --cancel must create the cancel sentinel file on disk",
+                )
+                exercised_modes += 1
+
+            self.assertGreaterEqual(
+                exercised_modes,
+                2,
+                f"Expected foxswarm_resume.py CLI to expose at least 2 operational flags (--list/--status/--cancel); help was:\n{help_txt}",
+            )
+
+            # 2d. Strict path-traversal rejection in CLI
+            traversal_ids = ("../../escape_quota", "..\\..\\escape_quota", "nested/bad_run")
+            action_probe = ["--cancel"] if "--cancel" in help_txt else (["--status"] if "--status" in help_txt else [])
+            for bad_id in traversal_ids:
+                args_bad = ([*base_runs_args, run_id_flag, bad_id, *action_probe] if run_id_flag else [*base_runs_args, bad_id])
+                p_bad = _run_cli(args_bad)
+                self.assertNotEqual(
+                    p_bad.returncode,
+                    0,
+                    f"foxswarm_resume.py must reject traversal run_id {bad_id!r} with non-zero exit code",
+                )
+
+            # 3. Preflight secret-scanner check on new quota modules + test suite itself
+            self_probes = arena_core.run_local_preflight_probes(
+                SCRIPTS_DIR,
+                files_touched=[
+                    os.path.join(SCRIPTS_DIR, "foxswarm_quota.py"),
+                    os.path.join(SCRIPTS_DIR, "foxswarm_resume.py"),
+                    os.path.join(SCRIPTS_DIR, "test_foxswarm.py"),
+                ],
+                rendered_artifacts=[],
+                active_studios=["code_strategy"],
+                apply_to_workspace=False,
+            )
+            self.assertEqual(self_probes["static_checks"]["secret_hits"], [])
+
+            # 4. Wiring check in foxswarm_workflow.py and foxswarm_core.py
+            wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+            with open(wf_path, encoding="utf-8") as f:
+                wf_src = f.read()
+            ast.parse(self._get_wrapped_workflow_source(wf_path))
+            for tok in ("foxswarm_quota", "paused_quota", "quota_paused", "verify_completed_tracks"):
+                self.assertIn(tok, wf_src, f"foxswarm_workflow.py missing quota resume wiring: {tok}")
+
+            with open(os.path.join(SCRIPTS_DIR, "foxswarm_core.py"), encoding="utf-8") as f:
+                core_src = f.read()
+            self.assertIn("paused_quota", core_src, "foxswarm_core.py must protect paused_quota runs in prune_old_runs")
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_68_quota_checkpoint_status_schema_backoff_and_cli_regressions(self):
+        fq = self._load_sibling_module("foxswarm_quota")
+        resume_path = os.path.join(SCRIPTS_DIR, "foxswarm_resume.py")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_q68_reg_")
+        try:
+            def _run_cli(cli_args):
+                return subprocess.run(
+                    [sys.executable, resume_path, *cli_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=arena_core.NO_WINDOW_FLAGS,
+                )
+
+            # 1. build_resume_checkpoint preserves non-paused status and quota_pause=None
+            rid_base = "20261222_060000_ckpt_status_reg"
+            for non_paused_st in ("running", "done", "cancelled", "failed"):
+                ck_q = fq.build_resume_checkpoint(
+                    run_id=rid_base,
+                    status=non_paused_st,
+                    paused_stage="stage_2_compete",
+                    pending_tracks=[{"index": 2, "name": "ModBeta", "owned_scope": "mod_b.py"}],
+                    completed_groups=[{"index": 3, "pass": 2, "file_path": "tracks/group_p2_g3.md"}],
+                )
+                self.assertEqual(ck_q["status"], non_paused_st)
+                self.assertIsNone(ck_q["quota_pause"])
+                self.assertEqual(ck_q["quota_reason"], "")
+                self.assertEqual(ck_q["pending_tracks"][0]["angle_name"], "ModBeta")
+                self.assertEqual(ck_q["completed_groups"][0]["group_idx"], 3)
+                self.assertEqual(ck_q["completed_groups"][0]["pass"], 2)
+
+                ck_core = arena_core.build_resume_checkpoint(
+                    run_id=rid_base,
+                    status=non_paused_st,
+                    paused_stage="stage_2_compete",
+                    pending_tracks=[{"index": 2, "name": "ModBeta", "owned_scope": "mod_b.py"}],
+                    completed_groups=[{"index": 4, "pass": 1, "file_path": "tracks/group_p1_g4.md"}],
+                )
+                self.assertEqual(ck_core["status"], non_paused_st)
+                self.assertIsNone(ck_core["quota_pause"])
+                self.assertEqual(ck_core["quota_reason"], "")
+                self.assertEqual(ck_core["pending_tracks"][0]["angle_name"], "ModBeta")
+                self.assertEqual(ck_core["completed_groups"][0]["group_idx"], 4)
+
+            # Explicit group_idx=0 must survive without falling back to index
+            ck_zero_grp = fq.build_resume_checkpoint(
+                run_id=rid_base,
+                completed_groups=[{"group_idx": 0, "index": 7, "pass": 1, "file_path": "tracks/g0.md"}],
+                auto_resume_enabled=False,
+            )
+            self.assertEqual(ck_zero_grp["status"], "paused_quota")
+            self.assertIsInstance(ck_zero_grp["quota_pause"], dict)
+            self.assertFalse(ck_zero_grp["quota_pause"]["auto_resume_enabled"])
+            self.assertEqual(ck_zero_grp["completed_groups"][0]["group_idx"], 0)
+
+            # 2. _is_protected_paused_quota_run & prune_old_runs never protect running/done/failed runs
+            now_ts = time.time()
+            stale_running_id = "20260101_000010_crashed_running"
+            stale_done_id = "20260101_000011_done_stale_ckpt"
+            stale_failed_id = "20260101_000012_failed_stale_ckpt"
+            real_paused_id = "20260101_000001_genuine_paused"
+            newest_ids = [f"20260102_00000{i}_newest_done_{i}" for i in range(1, 4)]
+
+            for st_rid, st_val in (
+                (stale_running_id, "running"),
+                (stale_done_id, "done"),
+                (stale_failed_id, "failed"),
+            ):
+                sdir = os.path.join(tmp_runs, st_rid)
+                os.makedirs(sdir, exist_ok=True)
+                with open(os.path.join(sdir, "arena_state.json"), "w", encoding="utf-8") as f:
+                    json.dump({"run_id": st_rid, "status": st_val}, f)
+                # Deliberately seed a stale paused_quota checkpoint to ensure arena_state takes precedence
+                stale_ck = fq.build_resume_checkpoint(run_id=st_rid, status="paused_quota")
+                fq.save_resume_checkpoint(st_rid, stale_ck, tmp_runs)
+                self.assertFalse(
+                    arena_core._is_protected_paused_quota_run(sdir),
+                    f"_is_protected_paused_quota_run must return False for status={st_val!r}",
+                )
+                # foxswarm_resume.py --status and --wait must reject with exit 1 & not_paused_quota
+                for mode_flag in ("--status", "--export-args", "--wait"):
+                    extra_flags = ["--poll-seconds", "0.02"] if mode_flag == "--wait" else []
+                    proc = _run_cli(["--runs-dir", tmp_runs, "--run-id", st_rid, mode_flag, *extra_flags])
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        f"Expected exit 1 for {mode_flag} on {st_val} run, got {proc.returncode}: {proc.stdout}",
+                    )
+                    out_obj = json.loads(proc.stdout)
+                    self.assertFalse(out_obj["ok"])
+                    self.assertEqual(out_obj["error"], "not_paused_quota")
+                    self.assertEqual(out_obj["status"], st_val)
+                old_t = now_ts - 40 * 86400
+                os.utime(sdir, (old_t, old_t))
+
+            # Checkpoint-only non-paused status must also be rejected with exit 1
+            ckpt_done_only_id = "20260101_000013_ckpt_done_only"
+            os.makedirs(os.path.join(tmp_runs, ckpt_done_only_id), exist_ok=True)
+            fq.save_resume_checkpoint(
+                ckpt_done_only_id,
+                fq.build_resume_checkpoint(run_id=ckpt_done_only_id, status="done"),
+                tmp_runs,
+            )
+            p_ckpt_done = _run_cli(["--runs-dir", tmp_runs, "--run-id", ckpt_done_only_id, "--status"])
+            self.assertEqual(p_ckpt_done.returncode, 1)
+            p_ckpt_done_obj = json.loads(p_ckpt_done.stdout)
+            self.assertEqual(p_ckpt_done_obj["error"], "not_paused_quota")
+            self.assertEqual(p_ckpt_done_obj["status"], "done")
+
+            # Seed genuine paused_quota run (oldest) + 3 newest done runs
+            p_real_dir = os.path.join(tmp_runs, real_paused_id)
+            os.makedirs(p_real_dir, exist_ok=True)
+            real_ck = fq.build_resume_checkpoint(run_id=real_paused_id, status="paused_quota", resume_after_s=60)
+            fq.save_resume_checkpoint(real_paused_id, real_ck, tmp_runs)
+            with open(os.path.join(p_real_dir, "arena_state.json"), "w", encoding="utf-8") as f:
+                json.dump(real_ck, f)
+            self.assertTrue(arena_core._is_protected_paused_quota_run(p_real_dir))
+            oldest_t = now_ts - 90 * 86400
+            os.utime(p_real_dir, (oldest_t, oldest_t))
+
+            for idx_n, n_rid in enumerate(newest_ids):
+                ndir = os.path.join(tmp_runs, n_rid)
+                os.makedirs(ndir, exist_ok=True)
+                with open(os.path.join(ndir, "arena_state.json"), "w", encoding="utf-8") as f:
+                    json.dump({"run_id": n_rid, "status": "done"}, f)
+                t_new = now_ts - (3 - idx_n) * 60
+                os.utime(ndir, (t_new, t_new))
+
+            arena_core.prune_old_runs(runs_dir=tmp_runs, max_runs=3)
+            self.assertTrue(os.path.isdir(p_real_dir), "Genuine paused_quota run must survive pruning")
+            self.assertFalse(os.path.isdir(os.path.join(tmp_runs, stale_running_id)), "Crashed running run must be pruned")
+            self.assertFalse(os.path.isdir(os.path.join(tmp_runs, stale_done_id)), "Old done run must be pruned")
+            self.assertFalse(os.path.isdir(os.path.join(tmp_runs, stale_failed_id)), "Old failed run must be pruned")
+
+            # 3. End-to-end workflow checks: normal done, graceful handoff, and inline multi-cycle backoff
+            tracks_2 = [
+                {"name": "ModAlpha", "strategy": "Build mod_a.py", "owned_scope": "mod_a.py", "deliverable_contract": "Ship mod_a.py."},
+                {"name": "ModBeta", "strategy": "Build mod_b.py", "owned_scope": "mod_b.py", "deliverable_contract": "Ship mod_b.py."},
+            ]
+            base_wf_args = {
+                **self._sharpened_fast_fields(),
+                "task": "Build ModAlpha and ModBeta",
+                "goal_title": "Quota Regression Verification",
+                "goal_subtitle": "Verify status, nested quota_pause, and backoff",
+                "studios": "code_strategy",
+                "apply_to_workspace": False,
+                "git_safety": False,
+                "save_memory": False,
+                "use_trajectory": False,
+                "judges_count": 1,
+                "max_rounds": 1,
+                "runs_dir": tmp_runs,
+                "tracks": tracks_2,
+            }
+
+            # 3a. Normal completed workflow writes status='done' & quota_pause=None to both JSON files
+            r_done = self._run_workflow_harness(base_wf_args, stub_overrides={"judge_scores": [96]})
+            done_rid = r_done["result"]["run_id"]
+            done_ckpt = fq.load_resume_checkpoint(done_rid, tmp_runs)
+            self.assertEqual(r_done["state"]["status"], "done")
+            self.assertIsNone(r_done["state"].get("quota_pause"))
+            self.assertEqual(done_ckpt["status"], "done")
+            self.assertIsNone(done_ckpt.get("quota_pause"))
+            self.assertEqual(done_ckpt.get("quota_reason"), "")
+            self.assertFalse(arena_core._is_protected_paused_quota_run(r_done["run_dir"]))
+            p_done_cli = _run_cli(["--runs-dir", tmp_runs, "--run-id", done_rid, "--status"])
+            self.assertEqual(p_done_cli.returncode, 1)
+            self.assertEqual(json.loads(p_done_cli.stdout)["error"], "not_paused_quota")
+
+            # 3b. Graceful handoff (quota_auto_resume=False) writes paused_quota + angle_name + auto_resume_enabled=False
+            async def _fail_beta_quota(agent_obj):
+                if "ModBeta" in (agent_obj.role or ""):
+                    raise RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded")
+
+            r_handoff = self._run_workflow_harness(
+                {**base_wf_args, "quota_auto_resume": False, "quota_default_wait_seconds": 120},
+                stub_overrides={"on_await": _fail_beta_quota},
+            )
+            ho_rid = r_handoff["result"]["run_id"]
+            ho_ckpt = fq.load_resume_checkpoint(ho_rid, tmp_runs)
+            self.assertEqual(r_handoff["result"]["status"], "paused_quota")
+            self.assertFalse(r_handoff["result"]["approved"])
+            self.assertEqual(r_handoff["state"]["status"], "paused_quota")
+            self.assertEqual(ho_ckpt["status"], "paused_quota")
+            self.assertIsInstance(r_handoff["state"].get("quota_pause"), dict)
+            self.assertIsInstance(ho_ckpt.get("quota_pause"), dict)
+            self.assertFalse(r_handoff["state"]["quota_pause"]["auto_resume_enabled"])
+            self.assertFalse(ho_ckpt["quota_pause"]["auto_resume_enabled"])
+            self.assertEqual(len(ho_ckpt["pending_tracks"]), 1)
+            self.assertEqual(ho_ckpt["pending_tracks"][0]["angle_name"], "ModBeta")
+            ho_qp_evs = [e for e in r_handoff["events"] if e.get("type") == "quota_paused"]
+            self.assertTrue(len(ho_qp_evs) >= 1)
+            self.assertIs(ho_qp_evs[-1]["data"].get("auto_resume_enabled"), False)
+            p_ho_cli = _run_cli(["--runs-dir", tmp_runs, "--run-id", ho_rid, "--status"])
+            self.assertEqual(p_ho_cli.returncode, 0, f"Expected exit 0 for genuine paused_quota run: {p_ho_cli.stdout}")
+
+            # 3c. Inline cooperative auto-resume across 2 cycles triggers exponential backoff & contracted event fields
+            beta_attempts = {"n": 0}
+
+            async def _fail_beta_twice(agent_obj):
+                if "ModBeta" in (agent_obj.role or ""):
+                    beta_attempts["n"] += 1
+                    if beta_attempts["n"] <= 2:
+                        raise RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded")
+
+            r_inline = self._run_workflow_harness(
+                {
+                    **base_wf_args,
+                    "quota_auto_resume": True,
+                    "quota_max_wait_cycles": 3,
+                    "quota_max_wait_minutes": 5,
+                    "quota_default_wait_seconds": 1,
+                    "quota_poll_seconds": 0.05,
+                },
+                stub_overrides={"on_await": _fail_beta_twice, "judge_scores": [96]},
+            )
+            in_rid = r_inline["result"]["run_id"]
+            in_ckpt = fq.load_resume_checkpoint(in_rid, tmp_runs)
+            qp_events = [e for e in r_inline["events"] if e.get("type") == "quota_paused"]
+            qr_events = [e for e in r_inline["events"] if e.get("type") == "quota_resumed"]
+            self.assertEqual(len(qp_events), 2, f"Expected 2 inline quota_paused cycles, got {len(qp_events)}")
+            self.assertEqual(len(qr_events), 2, f"Expected 2 quota_resumed events, got {len(qr_events)}")
+            for ev in qp_events:
+                self.assertIs(ev["data"].get("auto_resume_enabled"), True)
+            self.assertGreater(
+                qp_events[1]["data"]["resume_after_s"],
+                qp_events[0]["data"]["resume_after_s"],
+                f"Expected exponential backoff on cycle 2: {qp_events}",
+            )
+            for ev in qr_events:
+                self.assertIn("remaining_pending_tracks", ev["data"])
+                self.assertEqual(ev["data"]["remaining_pending_tracks"], 1)
+            self.assertEqual(r_inline["state"]["status"], "done")
+            self.assertIsNone(r_inline["state"].get("quota_pause"))
+            self.assertEqual(in_ckpt["status"], "done")
+            self.assertIsNone(in_ckpt.get("quota_pause"))
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
 
 
 if __name__ == "__main__":

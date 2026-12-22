@@ -8,6 +8,7 @@ rollback, clean cancellation handling, and portable cross-platform path auto-dis
 """
 
 import asyncio
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -103,7 +104,34 @@ def _load_sibling_module(module_name):
 # ---------------------------------------------------------------------------
 # STAGE 0: PORTABLE ECOSYSTEM AUTO-DISCOVERY & ADAPTIVE SWARM PLANNING
 # ---------------------------------------------------------------------------
+_quota_mod = _load_sibling_module("foxswarm_quota")
+runs_dir = args.get("runs_dir") or arena_core.RUNS_DIR_PATH
+resume_run_id = args.get("resume_run_id") or None
+
+_preloaded_resume_state = {}
+_preloaded_resume_ckpt = None
+if resume_run_id:
+    try:
+        _preloaded_resume_state = arena_core.load_checkpoint(resume_run_id, runs_dir=runs_dir)
+    except FileNotFoundError:
+        _preloaded_resume_state = {}
+    try:
+        _preloaded_resume_ckpt = arena_core.load_resume_checkpoint(resume_run_id, runs_dir=runs_dir)
+    except Exception:
+        _preloaded_resume_ckpt = None
+
 raw_task = (args.get("task") or "").strip()
+if not raw_task and resume_run_id:
+    _ckpt_args = (_preloaded_resume_ckpt.get("resume_args") or {}) if isinstance(_preloaded_resume_ckpt, dict) else {}
+    _st_args = (_preloaded_resume_state.get("resume_args") or {}) if isinstance(_preloaded_resume_state, dict) else {}
+    raw_task = str(
+        _preloaded_resume_state.get("raw_task")
+        or _st_args.get("task")
+        or (_preloaded_resume_ckpt.get("raw_task") if isinstance(_preloaded_resume_ckpt, dict) else "")
+        or (_preloaded_resume_ckpt.get("task") if isinstance(_preloaded_resume_ckpt, dict) else "")
+        or _ckpt_args.get("task")
+        or ""
+    ).strip()
 if not raw_task:
     raise ValueError("Missing required 'task' in workflow Args.")
 
@@ -112,7 +140,6 @@ telemetry = arena_core.TelemetryTracker()
 
 requested_studios = args.get("studios", "auto")
 studio_profiles_path = args.get("studio_profiles_path") or arena_core.STUDIO_PROFILES_PATH
-runs_dir = args.get("runs_dir") or arena_core.RUNS_DIR_PATH
 requested_profile = args.get("profile", "adaptive")  # Zero rigid tiers by default ("adaptive")
 
 free_ram_gb = arena_core.get_free_ram_gb()
@@ -291,7 +318,23 @@ else:
     )
 strict_world_benchmark = bool(args.get("strict_world_benchmark", True))
 checkpoint_enabled = bool(args.get("checkpoint_enabled", True))
-resume_run_id = args.get("resume_run_id") or None
+quota_auto_resume = bool(args.get("quota_auto_resume", True))
+try:
+    quota_max_wait_minutes = max(0.0, float(args.get("quota_max_wait_minutes", 330)))
+except (TypeError, ValueError):
+    quota_max_wait_minutes = 330.0
+try:
+    quota_max_wait_cycles = max(0, int(args.get("quota_max_wait_cycles", 3)))
+except (TypeError, ValueError):
+    quota_max_wait_cycles = 3
+try:
+    quota_poll_seconds = max(0.05, float(args.get("quota_poll_seconds", 5)))
+except (TypeError, ValueError):
+    quota_poll_seconds = 5.0
+try:
+    quota_default_wait_seconds = max(1, int(args.get("quota_default_wait_seconds", 900)))
+except (TypeError, ValueError):
+    quota_default_wait_seconds = 900
 requested_wave_size = args.get("wave_size")
 custom_angles = args.get("angles") or []
 
@@ -339,10 +382,105 @@ shared_context_block = (
 # ---------------------------------------------------------------------------
 state = {}
 if resume_run_id:
-    state = arena_core.load_checkpoint(resume_run_id, runs_dir=runs_dir)
+    state = dict(_preloaded_resume_state) if isinstance(_preloaded_resume_state, dict) else {}
+    if not state and not _preloaded_resume_ckpt:
+        state = arena_core.load_checkpoint(resume_run_id, runs_dir=runs_dir)
+    if isinstance(_preloaded_resume_ckpt, dict):
+        for _rk in ("completed_tracks", "pending_tracks", "completed_groups", "best_git_tree", "quota_wait_attempts", "resume_args"):
+            if not state.get(_rk) and _preloaded_resume_ckpt.get(_rk) is not None:
+                state[_rk] = _preloaded_resume_ckpt[_rk]
     run_id = resume_run_id
+    state["status"] = "running"
+    state["paused_stage"] = ""
+    state["quota_reason"] = ""
+    state["resume_after_s"] = 0
+    state["resume_at_iso"] = ""
+    state["quota_pause"] = None
 else:
     run_id = arena_core.create_run_id(raw_task)
+
+state.setdefault("raw_task", raw_task)
+quota_wait_cycles_session = 0
+quota_wait_attempts = int(state.get("quota_wait_attempts", 0) or 0)
+_completed_tracks_by_idx = {}
+_completed_candidates_by_idx = {}
+_completed_groups_records = list(state.get("completed_groups") or [])
+_current_stage_id = "stage_0"
+_current_round_num = int(state.get("stage_3_completed_rounds", 0) or 0)
+_active_angles_ref = []
+
+
+def _quota_exc_types():
+    types = []
+    for cand in (
+        getattr(arena_core, "QuotaExhaustedError", None),
+        getattr(_quota_mod, "QuotaExhaustedError", None) if _quota_mod is not None else None,
+        getattr(arena_core.get_quota_module(), "QuotaExhaustedError", None) if hasattr(arena_core, "get_quota_module") else None,
+    ):
+        if isinstance(cand, type) and issubclass(cand, BaseException) and cand not in types:
+            types.append(cand)
+    return tuple(types) or (RuntimeError,)
+
+
+def _is_quota_exc(exc):
+    if exc is None:
+        return False
+    return isinstance(exc, _quota_exc_types()) or type(exc).__name__ == "QuotaExhaustedError"
+
+
+def _quota_parse_bounds():
+    min_w = min(30, max(1, int(quota_default_wait_seconds)))
+    buf_s = 0 if int(quota_default_wait_seconds) < 30 else 30
+    return min_w, buf_s
+
+
+def _build_quota_error_from_exc(exc, stage_id, role, attempt=0):
+    raw_msg = str(getattr(exc, "raw_error", "") or exc or "")
+    min_w, buf_s = _quota_parse_bounds()
+    parsed = arena_core.parse_quota_reset_delay_s(
+        raw_msg,
+        default_wait_s=quota_default_wait_seconds,
+        min_wait_s=min_w,
+        max_wait_s=21600,
+        buffer_s=buf_s,
+        attempt=attempt,
+    )
+    if _is_quota_exc(exc):
+        clean_reason = arena_core.sanitize_quota_reason(getattr(exc, "reason", "") or raw_msg)
+        retry_after_s = int(getattr(exc, "retry_after_s", 0) or 0)
+        resume_at_iso = str(getattr(exc, "resume_at_iso", "") or "")
+        if retry_after_s <= 0:
+            retry_after_s = int(parsed.get("delay_s") or quota_default_wait_seconds)
+        if not resume_at_iso:
+            resume_at_iso = str(parsed.get("resume_at_iso") or "")
+        source = str(parsed.get("source") or "explicit")
+    else:
+        clean_reason = arena_core.sanitize_quota_reason(raw_msg)
+        retry_after_s = int(parsed.get("delay_s") or quota_default_wait_seconds)
+        resume_at_iso = str(parsed.get("resume_at_iso") or "")
+        source = str(parsed.get("source") or "default")
+    if not resume_at_iso:
+        resume_at_iso = datetime.datetime.fromtimestamp(
+            time.time() + max(1, retry_after_s), tz=datetime.timezone.utc
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+    q_cls = getattr(arena_core.get_quota_module(), "QuotaExhaustedError", None) if hasattr(arena_core, "get_quota_module") else None
+    q_cls = q_cls or arena_core.QuotaExhaustedError
+    q_err = q_cls(
+        reason=clean_reason,
+        raw_error=raw_msg[:500],
+        retry_after_s=retry_after_s,
+        resume_at_iso=resume_at_iso,
+        stage_id=str(stage_id or ""),
+        role=str(role or ""),
+    )
+    delay_info = {
+        "delay_s": int(retry_after_s),
+        "base_delay_s": int(parsed.get("base_delay_s") or retry_after_s),
+        "buffer_s": int(parsed.get("buffer_s") or 0),
+        "source": source,
+        "resume_at_iso": resume_at_iso,
+    }
+    return q_err, delay_info, clean_reason
 
 _agent_seq = 0
 
@@ -1034,6 +1172,55 @@ async def safe_run_agent(
                 )
                 active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
+            _is_long_quota = _is_quota_exc(exc) or (
+                arena_core.is_quota_or_rate_limit_error(last_err)
+                and not arena_core.is_transient_transport_error(exc)
+            )
+            if _is_long_quota:
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    exc, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                emit_live(
+                    "agent_finished",
+                    {
+                        "agent_key": agent_key,
+                        "stage_id": phase_name,
+                        "role": role,
+                        "model": chosen_model,
+                        "type_name": active_type,
+                        "workspace": active_workspace,
+                        "workspace_fallback": workspace_fallback_used,
+                        "studio_id": studio_id,
+                        "ok": False,
+                        "stalled": False,
+                        "quota_exhausted": True,
+                        "quota_reason": q_reason,
+                        "retry_after_s": q_delay["delay_s"],
+                        "resume_at_iso": q_delay["resume_at_iso"],
+                        "duration_s": round(time.monotonic() - overall_t0, 2),
+                        "conversation_id": last_conv_id,
+                        "error": last_err[:220],
+                    },
+                )
+                log(
+                    f"[QUOTA] Agent '{role}' intercepted quota limit "
+                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                )
+                return {
+                    "ok": False,
+                    "label": role,
+                    "stalled": False,
+                    "timed_out": False,
+                    "quota_exhausted": True,
+                    "quota_reason": q_reason,
+                    "retry_after_s": q_delay["delay_s"],
+                    "resume_at_iso": q_delay["resume_at_iso"],
+                    "quota_source": q_delay["source"],
+                    "quota_error": q_err,
+                    "error": last_err[:300],
+                    "workspace_used": active_workspace,
+                    "workspace_fallback": workspace_fallback_used,
+                }
             if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
                 backoff_s = 2.0 * (2 ** transient_attempt)
                 transient_attempt += 1
@@ -1046,6 +1233,51 @@ async def safe_run_agent(
                 )
                 await asyncio.sleep(backoff_s)
                 continue
+            if arena_core.is_quota_or_rate_limit_error(last_err):
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    exc, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                emit_live(
+                    "agent_finished",
+                    {
+                        "agent_key": agent_key,
+                        "stage_id": phase_name,
+                        "role": role,
+                        "model": chosen_model,
+                        "type_name": active_type,
+                        "workspace": active_workspace,
+                        "workspace_fallback": workspace_fallback_used,
+                        "studio_id": studio_id,
+                        "ok": False,
+                        "stalled": False,
+                        "quota_exhausted": True,
+                        "quota_reason": q_reason,
+                        "retry_after_s": q_delay["delay_s"],
+                        "resume_at_iso": q_delay["resume_at_iso"],
+                        "duration_s": round(time.monotonic() - overall_t0, 2),
+                        "conversation_id": last_conv_id,
+                        "error": last_err[:220],
+                    },
+                )
+                log(
+                    f"[QUOTA] Agent '{role}' hit persistent rate limit after retries "
+                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                )
+                return {
+                    "ok": False,
+                    "label": role,
+                    "stalled": False,
+                    "timed_out": False,
+                    "quota_exhausted": True,
+                    "quota_reason": q_reason,
+                    "retry_after_s": q_delay["delay_s"],
+                    "resume_at_iso": q_delay["resume_at_iso"],
+                    "quota_source": q_delay["source"],
+                    "quota_error": q_err,
+                    "error": last_err[:300],
+                    "workspace_used": active_workspace,
+                    "workspace_fallback": workspace_fallback_used,
+                }
             attempt += 1
             if attempt < attempts:
                 retry_seq += 1
@@ -1245,6 +1477,49 @@ async def safe_call_stateful_agent(
                 conversation_id=conv_id,
                 error=last_err,
             )
+            _is_long_quota = _is_quota_exc(exc) or (
+                arena_core.is_quota_or_rate_limit_error(last_err)
+                and not arena_core.is_transient_transport_error(exc)
+            )
+            if _is_long_quota:
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    exc, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                emit_live(
+                    "agent_finished",
+                    {
+                        "agent_key": agent_key,
+                        "stage_id": phase_name,
+                        "role": role,
+                        "model": model_label,
+                        "ok": False,
+                        "stalled": False,
+                        "quota_exhausted": True,
+                        "quota_reason": q_reason,
+                        "retry_after_s": q_delay["delay_s"],
+                        "resume_at_iso": q_delay["resume_at_iso"],
+                        "duration_s": round(time.monotonic() - overall_t0, 2),
+                        "conversation_id": last_conv_id,
+                        "error": last_err[:220],
+                    },
+                )
+                log(
+                    f"[QUOTA] Stateful agent '{role}' intercepted quota limit "
+                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                )
+                return {
+                    "ok": False,
+                    "label": role,
+                    "stalled": False,
+                    "timed_out": False,
+                    "quota_exhausted": True,
+                    "quota_reason": q_reason,
+                    "retry_after_s": q_delay["delay_s"],
+                    "resume_at_iso": q_delay["resume_at_iso"],
+                    "quota_source": q_delay["source"],
+                    "quota_error": q_err,
+                    "error": last_err[:300],
+                }
             if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
                 backoff_s = 2.0 * (2 ** transient_attempt)
                 transient_attempt += 1
@@ -1254,6 +1529,45 @@ async def safe_call_stateful_agent(
                 )
                 await asyncio.sleep(backoff_s)
                 continue
+            if arena_core.is_quota_or_rate_limit_error(last_err):
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    exc, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                emit_live(
+                    "agent_finished",
+                    {
+                        "agent_key": agent_key,
+                        "stage_id": phase_name,
+                        "role": role,
+                        "model": model_label,
+                        "ok": False,
+                        "stalled": False,
+                        "quota_exhausted": True,
+                        "quota_reason": q_reason,
+                        "retry_after_s": q_delay["delay_s"],
+                        "resume_at_iso": q_delay["resume_at_iso"],
+                        "duration_s": round(time.monotonic() - overall_t0, 2),
+                        "conversation_id": last_conv_id,
+                        "error": last_err[:220],
+                    },
+                )
+                log(
+                    f"[QUOTA] Stateful agent '{role}' hit persistent rate limit after retries "
+                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                )
+                return {
+                    "ok": False,
+                    "label": role,
+                    "stalled": False,
+                    "timed_out": False,
+                    "quota_exhausted": True,
+                    "quota_reason": q_reason,
+                    "retry_after_s": q_delay["delay_s"],
+                    "resume_at_iso": q_delay["resume_at_iso"],
+                    "quota_source": q_delay["source"],
+                    "quota_error": q_err,
+                    "error": last_err[:300],
+                }
             log(f"[ANTI-CRASH] Stateful agent '{role}' skipped: {arena_core.strip_long_dashes(last_err)[:160]}")
             break
 
@@ -1287,6 +1601,424 @@ def persist_state(run_id, state_dict):
         return arena_core.save_checkpoint(run_id, state_dict, runs_dir=runs_dir, max_runs=20)
     except Exception:
         return None
+
+
+def _build_resume_args():
+    ra = {
+        "task": raw_task,
+        "resume_run_id": run_id,
+        "profile": requested_profile,
+        "studios": requested_studios,
+        "execution_mode": requested_execution_mode,
+        "apply_to_workspace": apply_to_workspace,
+        "workspace_mode": workspace_mode,
+        "git_safety": git_safety,
+        "backup_safety": backup_safety,
+        "save_memory": save_memory,
+        "requires_concrete_proof": requires_concrete_proof,
+        "require_visual_proof": require_visual_proof,
+        "strict_world_benchmark": strict_world_benchmark,
+        "checkpoint_enabled": checkpoint_enabled,
+        "target_score": target_score,
+        "max_rounds": max_rounds,
+        "quota_auto_resume": quota_auto_resume,
+        "quota_max_wait_minutes": quota_max_wait_minutes,
+        "quota_max_wait_cycles": quota_max_wait_cycles,
+        "quota_poll_seconds": quota_poll_seconds,
+        "quota_default_wait_seconds": quota_default_wait_seconds,
+    }
+    if args.get("runs_dir"):
+        ra["runs_dir"] = runs_dir
+    if args.get("studio_profiles_path"):
+        ra["studio_profiles_path"] = studio_profiles_path
+    if args.get("brain_dir"):
+        ra["brain_dir"] = brain_dir
+    if explicit_agents_arg is not None:
+        ra["agents"] = explicit_agents_arg
+    if explicit_judges_arg is not None:
+        ra["judges_count"] = judges_count
+    if max_wall_minutes is not None:
+        ra["max_wall_minutes"] = max_wall_minutes
+    if requested_wave_size is not None:
+        ra["wave_size"] = requested_wave_size
+    if arg_goal_title:
+        ra["goal_title"] = arg_goal_title
+    if arg_goal_subtitle:
+        ra["goal_subtitle"] = arg_goal_subtitle
+    if preplanned_tracks and args.get("tracks"):
+        ra["tracks"] = args.get("tracks")
+    if custom_angles:
+        ra["angles"] = custom_angles
+    if model_tier and model_tier != "inherit":
+        ra["model"] = model_tier
+    if devil_model and devil_model != model_tier:
+        ra["devil_model"] = devil_model
+    if parent_conv_id:
+        ra["parent_conversation_id"] = parent_conv_id
+    return ra
+
+
+def _get_completed_tracks_list():
+    if _completed_tracks_by_idx:
+        return [dict(_completed_tracks_by_idx[k]) for k in sorted(_completed_tracks_by_idx.keys())]
+    return list(state.get("completed_tracks") or [])
+
+
+def _get_pending_tracks_list():
+    if state.get("champion_v1") or not _active_angles_ref:
+        return []
+    pending = []
+    for idx_i, ang_i in enumerate(_active_angles_ref, start=1):
+        if idx_i not in _completed_tracks_by_idx:
+            ang_name = arena_core._strip_raw_md_symbols(
+                ((ang_i.get("angle_name") or ang_i.get("name")) if isinstance(ang_i, dict) else "")
+                or f"Track {idx_i}"
+            )
+            pending.append({
+                "index": idx_i,
+                "track_id": f"track_{idx_i}",
+                "angle_name": ang_name,
+                "name": ang_name,
+                "owned_scope": arena_core._strip_raw_md_symbols((ang_i.get("owned_scope") if isinstance(ang_i, dict) else "") or ""),
+            })
+    return pending
+
+
+def _persist_resume_checkpoint(
+    status="running",
+    *,
+    paused_stage="",
+    quota_reason="",
+    resume_after_s=0,
+    resume_at_iso="",
+    auto_resume_enabled=None,
+    force_write=False,
+):
+    status_val = str(status or "running").strip().lower() or "running"
+    is_paused = status_val == "paused_quota"
+    completed_list = _get_completed_tracks_list()
+    pending_list = _get_pending_tracks_list()
+    groups_list = list(_completed_groups_records)
+    cur_round = int(_current_round_num or 0)
+    r_args = _build_resume_args()
+    eff_auto_resume = bool(quota_auto_resume) if auto_resume_enabled is None else bool(auto_resume_enabled)
+    eff_paused_stage = str(paused_stage or _current_stage_id or "unknown") if is_paused else str(_current_stage_id or "")
+    eff_quota_reason = str(quota_reason or "") if is_paused else ""
+    eff_resume_after_s = max(0, int(round(float(resume_after_s or 0)))) if is_paused else 0
+    eff_resume_at_iso = str(resume_at_iso or "") if is_paused else ""
+
+    ckpt = arena_core.build_resume_checkpoint(
+        run_id=run_id,
+        status=status_val,
+        raw_task=raw_task,
+        workspace_cwd=cwd,
+        paused_stage=eff_paused_stage,
+        quota_reason=eff_quota_reason,
+        resume_after_s=eff_resume_after_s,
+        resume_at_iso=eff_resume_at_iso,
+        quota_wait_attempts=int(quota_wait_attempts),
+        completed_tracks=completed_list,
+        pending_tracks=pending_list,
+        completed_groups=groups_list,
+        current_round=cur_round,
+        best_git_tree=best_git_tree,
+        resume_args=r_args,
+        auto_resume_enabled=eff_auto_resume,
+        run_dir=run_dir,
+        execution_mode=execution_mode,
+        profile=profile_name,
+        active_studios=active_studios,
+        goal_title=effective_goal_title,
+        goal_subtitle=effective_goal_subtitle,
+    )
+
+    state["status"] = status_val
+    state["completed_tracks"] = completed_list
+    state["pending_tracks"] = pending_list
+    state["completed_groups"] = groups_list
+    state["current_round"] = cur_round
+    state["quota_wait_attempts"] = int(quota_wait_attempts)
+    state["quota_auto_resume"] = bool(quota_auto_resume)
+    state["resume_args"] = r_args
+    if best_git_tree:
+        state["best_git_tree"] = best_git_tree
+        state["best_git_files"] = sorted(best_git_files) if best_git_files else []
+    if is_paused:
+        state["paused_stage"] = eff_paused_stage
+        state["quota_reason"] = str(ckpt.get("quota_reason") or eff_quota_reason)
+        state["resume_after_s"] = int(ckpt.get("resume_after_s") or eff_resume_after_s)
+        state["resume_at_iso"] = str(ckpt.get("resume_at_iso") or eff_resume_at_iso)
+        state["quota_pause"] = ckpt.get("quota_pause")
+    else:
+        state["paused_stage"] = ""
+        state["quota_reason"] = ""
+        state["resume_after_s"] = 0
+        state["resume_at_iso"] = ""
+        state["quota_pause"] = None
+
+    if checkpoint_enabled or force_write:
+        try:
+            arena_core.save_checkpoint(run_id, state, runs_dir=runs_dir, max_runs=20)
+        except Exception:
+            pass
+        try:
+            arena_core.save_resume_checkpoint(run_id, ckpt, runs_dir=runs_dir)
+        except Exception:
+            pass
+    return ckpt
+
+
+def _extract_quota_error_from_outcomes(outcomes, fallback_stage_id):
+    best_q = None
+    best_delay = -1
+    for out in outcomes or []:
+        q_cand = None
+        if isinstance(out, dict) and out.get("quota_exhausted"):
+            q_cand = out.get("quota_error")
+            if q_cand is None:
+                q_cand, _, _ = _build_quota_error_from_exc(
+                    RuntimeError(out.get("quota_reason") or out.get("error") or "Quota limit reached"),
+                    fallback_stage_id,
+                    out.get("label") or fallback_stage_id,
+                    attempt=quota_wait_cycles_session,
+                )
+        elif isinstance(out, BaseException) and (_is_quota_exc(out) or arena_core.is_quota_or_rate_limit_error(str(out))):
+            q_cand, _, _ = _build_quota_error_from_exc(
+                out, fallback_stage_id, fallback_stage_id, attempt=quota_wait_cycles_session
+            )
+        if q_cand is not None:
+            d_s = int(getattr(q_cand, "retry_after_s", 0) or 0)
+            if best_q is None or d_s > best_delay:
+                best_q = q_cand
+                best_delay = d_s
+    return best_q
+
+
+async def handle_quota_pause_or_wait(q_err, paused_stage):
+    """Wave-coordinated 0-token cancellable quota wait, or clean QuotaExhaustedError handoff."""
+    global quota_wait_cycles_session, quota_wait_attempts, _current_stage_id
+    _current_stage_id = str(paused_stage or _current_stage_id or "unknown")
+    clean_reason = arena_core.sanitize_quota_reason(getattr(q_err, "reason", "") or str(q_err))
+    raw_err = str(getattr(q_err, "raw_error", "") or str(q_err) or clean_reason)
+    min_w, buf_s = _quota_parse_bounds()
+    parsed = arena_core.parse_quota_reset_delay_s(
+        raw_err,
+        default_wait_s=quota_default_wait_seconds,
+        min_wait_s=min_w,
+        max_wait_s=21600,
+        buffer_s=buf_s,
+        attempt=quota_wait_cycles_session,
+    )
+    delay_s = int(getattr(q_err, "retry_after_s", 0) or 0)
+    resume_at_iso = str(getattr(q_err, "resume_at_iso", "") or "")
+    if delay_s <= 0 or (
+        quota_wait_cycles_session > 0 and str(parsed.get("source") or "") in ("default", "fallback_backoff")
+    ):
+        delay_s = int(parsed.get("delay_s") or quota_default_wait_seconds)
+        resume_at_iso = str(parsed.get("resume_at_iso") or "")
+    if not resume_at_iso:
+        resume_at_iso = datetime.datetime.fromtimestamp(
+            time.time() + max(1, delay_s), tz=datetime.timezone.utc
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    q_err.reason = clean_reason
+    q_err.stage_id = _current_stage_id
+    q_err.retry_after_s = int(delay_s)
+    q_err.resume_at_iso = resume_at_iso
+
+    max_wait_s_limit = max(0.0, float(quota_max_wait_minutes) * 60.0)
+    can_wait_inline = bool(
+        quota_auto_resume
+        and quota_wait_cycles_session < quota_max_wait_cycles
+        and max_wait_s_limit > 0.0
+        and float(delay_s) <= max_wait_s_limit
+    )
+    if not can_wait_inline:
+        raise q_err
+
+    quota_wait_cycles_session += 1
+    quota_wait_attempts += 1
+    completed_cnt = len(_get_completed_tracks_list())
+    pending_cnt = len(_get_pending_tracks_list())
+
+    _persist_resume_checkpoint(
+        status="paused_quota",
+        paused_stage=_current_stage_id,
+        quota_reason=clean_reason,
+        resume_after_s=delay_s,
+        resume_at_iso=resume_at_iso,
+        auto_resume_enabled=True,
+        force_write=True,
+    )
+    arena_core.update_latest_run_pointer(
+        run_id,
+        "paused_quota",
+        raw_task=raw_task,
+        extra={
+            "profile": profile_name,
+            "active_studios": active_studios,
+            "execution_mode": execution_mode,
+            "fast_start": fast_start_enabled,
+            "paused_stage": _current_stage_id,
+            "quota_reason": clean_reason,
+            "resume_after_s": int(delay_s),
+            "resume_at_iso": resume_at_iso,
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "completed_tracks_count": completed_cnt,
+            "pending_tracks_count": pending_cnt,
+            **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+            **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+        },
+        runs_dir=runs_dir,
+    )
+    emit_live(
+        "quota_paused",
+        {
+            "status": "paused_quota",
+            "stage_id": _current_stage_id,
+            "paused_stage": _current_stage_id,
+            "quota_reason": clean_reason,
+            "reason": clean_reason,
+            "resume_after_s": int(delay_s),
+            "retry_after_s": int(delay_s),
+            "resume_at_iso": resume_at_iso,
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "wait_cycle": int(quota_wait_cycles_session),
+            "max_wait_cycles": int(quota_max_wait_cycles),
+            "auto_resume": True,
+            "auto_resume_enabled": True,
+            "handoff_ready": False,
+            "completed_tracks_count": completed_cnt,
+            "pending_tracks_count": pending_cnt,
+            "current_round": int(_current_round_num or 0),
+            "detail_fr": f"Quota limit reached; waiting {int(delay_s)}s (0 tokens) until {resume_at_iso}",
+        },
+    )
+    log(
+        f"[QUOTA-PAUSE] Stage '{_current_stage_id}' paused on quota "
+        f"(cycle {quota_wait_cycles_session}/{quota_max_wait_cycles}, wait={int(delay_s)}s, "
+        f"ETA={resume_at_iso}, completed={completed_cnt}, pending={pending_cnt}): {clean_reason[:140]}"
+    )
+
+    wait_t0 = time.monotonic()
+    last_eta_flush = wait_t0
+    last_steer_poll = wait_t0
+    eta_flush_interval = 0.0 if float(delay_s) <= 60.0 else 30.0
+    steer_poll_interval = 0.0 if float(quota_poll_seconds) < 2.0 else 15.0
+
+    def _flush_eta(remaining_s_val):
+        nonlocal last_eta_flush
+        now_m = time.monotonic()
+        if (now_m - last_eta_flush) < eta_flush_interval:
+            return
+        last_eta_flush = now_m
+        rem_int = max(0, int(round(float(remaining_s_val))))
+        _persist_resume_checkpoint(
+            status="paused_quota",
+            paused_stage=_current_stage_id,
+            quota_reason=clean_reason,
+            resume_after_s=rem_int,
+            resume_at_iso=resume_at_iso,
+            auto_resume_enabled=True,
+            force_write=True,
+        )
+        arena_core.update_latest_run_pointer(
+            run_id,
+            "paused_quota",
+            raw_task=raw_task,
+            extra={
+                "profile": profile_name,
+                "active_studios": active_studios,
+                "execution_mode": execution_mode,
+                "fast_start": fast_start_enabled,
+                "paused_stage": _current_stage_id,
+                "quota_reason": clean_reason,
+                "resume_after_s": rem_int,
+                "resume_at_iso": resume_at_iso,
+                "quota_wait_attempts": int(quota_wait_attempts),
+                "completed_tracks_count": len(_get_completed_tracks_list()),
+                "pending_tracks_count": len(_get_pending_tracks_list()),
+                **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+                **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+            },
+            runs_dir=runs_dir,
+        )
+
+    def _on_quota_tick(*tick_args, **tick_kwargs):
+        rem_val = None
+        if "remaining_s" in tick_kwargs:
+            rem_val = tick_kwargs["remaining_s"]
+        elif tick_args and isinstance(tick_args[0], dict) and "remaining_s" in tick_args[0]:
+            rem_val = tick_args[0]["remaining_s"]
+        if rem_val is None:
+            rem_val = max(0.0, float(delay_s) - (time.monotonic() - wait_t0))
+        _flush_eta(rem_val)
+
+    async def _quota_sleep_step(step_s):
+        nonlocal last_steer_poll
+        await asyncio.sleep(step_s)
+        if arena_core.is_run_cancelled_sentinel(run_id, runs_dir=runs_dir):
+            return
+        now_m = time.monotonic()
+        if (now_m - last_steer_poll) >= steer_poll_interval:
+            last_steer_poll = now_m
+            try:
+                await poll_live_followups(_current_stage_id)
+            except Exception:
+                pass
+        rem_now = max(0.0, float(delay_s) - (time.monotonic() - wait_t0))
+        _flush_eta(rem_now)
+
+    wait_res = await arena_core.wait_for_quota_reset_async(
+        delay_s,
+        poll_s=quota_poll_seconds,
+        cancel_check=lambda: arena_core.is_run_cancelled_sentinel(run_id, runs_dir=runs_dir),
+        on_tick=_on_quota_tick,
+        sleep_fn=_quota_sleep_step,
+    )
+    if isinstance(wait_res, dict) and wait_res.get("cancelled"):
+        log(f"[QUOTA-CANCEL] User cancel sentinel detected during quota wait in '{_current_stage_id}'.")
+        raise asyncio.CancelledError("Cancelled by user during quota wait")
+
+    waited_s = float((wait_res or {}).get("waited_s") or round(time.monotonic() - wait_t0, 2))
+    _persist_resume_checkpoint(status="running", force_write=True)
+    arena_core.update_latest_run_pointer(
+        run_id,
+        "running",
+        raw_task=raw_task,
+        extra={
+            "profile": profile_name,
+            "active_studios": active_studios,
+            "execution_mode": execution_mode,
+            "fast_start": fast_start_enabled,
+            "quota_wait_attempts": int(quota_wait_attempts),
+            **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+            **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+        },
+        runs_dir=runs_dir,
+    )
+    rem_pending_cnt = len(_get_pending_tracks_list())
+    emit_live(
+        "quota_resumed",
+        {
+            "status": "running",
+            "stage_id": _current_stage_id,
+            "paused_stage": _current_stage_id,
+            "waited_s": round(waited_s, 2),
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "wait_cycle": int(quota_wait_cycles_session),
+            "completed_tracks_count": len(_get_completed_tracks_list()),
+            "pending_tracks_count": rem_pending_cnt,
+            "remaining_pending_tracks": rem_pending_cnt,
+            "current_round": int(_current_round_num or 0),
+            "detail_fr": f"Quota wait finished after {int(round(waited_s))}s; resuming {_current_stage_id}",
+        },
+    )
+    log(
+        f"[QUOTA-RESUME] Resuming '{_current_stage_id}' after {waited_s:.1f}s "
+        f"(cycle {quota_wait_cycles_session}/{quota_max_wait_cycles})."
+    )
+    return "resumed"
 
 
 def _deliverable_text(candidate):
@@ -1362,6 +2094,7 @@ tech_judge_handle = None
 tech_judge_state = {"conv_id": None, "handle": None}
 effective_goal_title = arg_goal_title
 effective_goal_subtitle = arg_goal_subtitle
+_final_workflow_output = None
 
 try:
     if git_enabled:
@@ -1696,7 +2429,27 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 ),
             )
 
-        s1_results = (await parallel(stage1_jobs, run_stage1_job)) if stage1_jobs else []
+        _current_stage_id = "stage_1"
+        pending_s1_jobs = list(stage1_jobs)
+        completed_s1_map = {}
+        while pending_s1_jobs:
+            s1_batch = await parallel(pending_s1_jobs, run_stage1_job)
+            retry_s1_jobs = []
+            s1_quota_outs = []
+            for job_item, res_pair in zip(pending_s1_jobs, s1_batch):
+                out_obj = res_pair[1] if isinstance(res_pair, (tuple, list)) and len(res_pair) >= 2 else res_pair
+                if isinstance(out_obj, dict) and out_obj.get("quota_exhausted"):
+                    retry_s1_jobs.append(job_item)
+                    s1_quota_outs.append(out_obj)
+                else:
+                    completed_s1_map[job_item] = res_pair
+            if retry_s1_jobs:
+                s1_q_err = _extract_quota_error_from_outcomes(s1_quota_outs, "stage_1")
+                await handle_quota_pause_or_wait(s1_q_err, paused_stage="stage_1")
+                pending_s1_jobs = retry_s1_jobs
+                continue
+            break
+        s1_results = [completed_s1_map[j] for j in stage1_jobs if j in completed_s1_map]
         dir_res = next((r[1] for r in s1_results if r[0] == "director"), {"ok": False})
         grd_list = [r[1]["value"] for r in s1_results if r[0] == "grounder" and r[1]["ok"]]
 
@@ -1768,7 +2521,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         director_pack["shared_contracts"] = arena_core.normalize_shared_contracts(director_pack.get("shared_contracts"))
         state["director_pack"] = director_pack
         state["grounding_dossier"] = grounding_dossier
-        persist_state(run_id, state)
+        _persist_resume_checkpoint(status="running")
 
     task = director_pack["sharpened_task"] or raw_task
     raw_angles = list(director_pack.get("angles") or [])
@@ -1783,6 +2536,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         while len(angles) < competitors_count:
             idx = len(angles) + 1
             angles.append({"name": f"Track {idx}", "strategy": f"Independent specialist approach #{idx}"})
+    _active_angles_ref = list(angles)
     shared_contracts = arena_core.normalize_shared_contracts(director_pack.get("shared_contracts"))
     exec_plan = arena_core.resolve_execution_mode(
         raw_task,
@@ -2237,13 +2991,64 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     ab_visual_decision = state.get("ab_visual_decision")
     visual_ab_dir = os.path.join(runs_dir, run_id, "visual_ab")
 
+    def _resolve_saved_track_idx(entry):
+        if not isinstance(entry, dict):
+            return None
+        try:
+            raw_idx = entry.get("index")
+            if raw_idx is not None:
+                i_val = int(raw_idx)
+                if 1 <= i_val <= len(angles):
+                    return i_val
+        except (TypeError, ValueError):
+            pass
+        for field in (entry.get("track_id"), entry.get("rel_path"), entry.get("file_path")):
+            m = re.search(r"track_(\d+)", str(field or ""))
+            if m:
+                i_val = int(m.group(1))
+                if 1 <= i_val <= len(angles):
+                    return i_val
+        nm = arena_core.normalize_text(entry.get("angle_name") or entry.get("name") or "")
+        if nm:
+            for pos_i, ang_i in enumerate(angles, start=1):
+                if arena_core.normalize_text((ang_i.get("name") if isinstance(ang_i, dict) else "") or "") == nm:
+                    return pos_i
+        return None
+
+    _saved_completed_raw = list(state.get("completed_tracks") or [])
+    if _saved_completed_raw:
+        _ver_tracks, _corrupt_tracks = arena_core.verify_completed_tracks(_saved_completed_raw, run_dir=run_dir)
+        for _vt in _ver_tracks:
+            _t_idx = _resolve_saved_track_idx(_vt)
+            if _t_idx is None:
+                continue
+            _t_rec = dict(_vt)
+            _t_rec["index"] = _t_idx
+            _t_rec.setdefault("track_id", f"track_{_t_idx}")
+            _completed_tracks_by_idx[_t_idx] = _t_rec
+            _cand_rec = arena_core.read_track_output_candidate(_t_rec.get("file_path"), meta=_t_rec)
+            if is_focused_single and _t_idx == 1 and isinstance(state.get("focused_completed_candidate"), dict):
+                _fc = dict(state["focused_completed_candidate"])
+                for _fk in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+                    if _fk in _fc and _fc[_fk] is not None:
+                        _cand_rec[_fk] = _fc[_fk]
+                if _fc.get("solution"):
+                    _cand_rec["solution"] = _fc["solution"]
+            _completed_candidates_by_idx[_t_idx] = _cand_rec
+        if _corrupt_tracks:
+            log(
+                f"[RESUME] {len(_corrupt_tracks)} previously recorded track file(s) missing or SHA-256 invalid; "
+                "scheduling re-run."
+            )
+
     s2_resumed = bool(state.get("champion_v1"))
     if s2_resumed:
         best_champion = state["champion_v1"]
-        total_succeeded = state.get("competitors_succeeded", len(angles))
+        total_succeeded = state.get("competitors_succeeded", len(_completed_tracks_by_idx) or len(angles))
         waves_run = max(1, waves_run)
         log("Stage 2 resumed from checkpoint.")
     if not s2_resumed:
+        _current_stage_id = "stage_2_compete"
         visual_artifact_rule = (
             "MANDATORY VISUAL PROOF (100% SILENT): Because this is a visual studio modifying the workspace, "
             "you MUST render real visual proof files on disk silently (headless Playwright/Chrome DevTools, "
@@ -2341,12 +3146,54 @@ Constraints & Isolation
         pipelined_unbatched_entries = []
         pipelined_unbatched_candidates = []
         non_pipelined_wave_winners = []
-        _pipe_track_seq = [0]
-        _pipe_group_seq = [0]
+        _pipe_covered_paths = set()
+        _pipe_track_seq = [max(_completed_tracks_by_idx.keys(), default=0)]
+        _pipe_group_seq = [len(_completed_groups_records)]
         _pipe_semi_emitted = [False]
         _pipe_cand_by_path = {}
+        for _k_idx, _k_entry in _completed_tracks_by_idx.items():
+            if _k_entry.get("file_path") and _k_idx in _completed_candidates_by_idx:
+                _pipe_cand_by_path[_k_entry["file_path"]] = _completed_candidates_by_idx[_k_idx]
 
-        def _write_one_pipeline_track(cand):
+        def _record_completed_track(track_idx, ang_obj, cand_val):
+            idx_i = max(1, int(track_idx))
+            if idx_i in _completed_tracks_by_idx and idx_i in _completed_candidates_by_idx:
+                return _completed_tracks_by_idx[idx_i]
+            entry = arena_core.write_single_track_entry(
+                run_id,
+                cand_val,
+                idx_i,
+                prefix="track",
+                runs_dir=runs_dir,
+            )
+            sha256_hex, size_bytes = arena_core.compute_file_sha256(entry["file_path"])
+            try:
+                rel_p = os.path.relpath(entry["file_path"], run_dir).replace("\\", "/")
+            except ValueError:
+                rel_p = f"tracks/track_{idx_i}.md"
+            ang_name = entry.get("angle_name") or ((ang_obj.get("name") if isinstance(ang_obj, dict) else "") or f"Track {idx_i}")
+            track_rec = {
+                **entry,
+                "index": idx_i,
+                "track_id": f"track_{idx_i}",
+                "name": ang_name,
+                "owned_scope": arena_core._strip_raw_md_symbols((ang_obj.get("owned_scope") if isinstance(ang_obj, dict) else "") or ""),
+                "rel_path": rel_p,
+                "sha256": sha256_hex,
+                "size_bytes": int(size_bytes),
+                "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            }
+            _completed_tracks_by_idx[idx_i] = track_rec
+            _completed_candidates_by_idx[idx_i] = cand_val
+            _pipe_cand_by_path[track_rec["file_path"]] = cand_val
+            if is_focused_single and idx_i == 1 and isinstance(cand_val, dict):
+                state["focused_completed_candidate"] = arena_core.sanitize_payload_dashes(cand_val)
+            _persist_resume_checkpoint(status="running")
+            return track_rec
+
+        def _write_one_pipeline_track(cand, track_idx=None, ang_obj=None):
+            if track_idx is not None:
+                return _record_completed_track(track_idx, ang_obj, cand)
             _pipe_track_seq[0] += 1
             entry = arena_core.write_single_track_entry(
                 run_id,
@@ -2358,20 +3205,44 @@ Constraints & Isolation
             _pipe_cand_by_path[entry["file_path"]] = cand
             return entry
 
-        pending_angles = list(angles)
-        waves_run = 0
-        while pending_angles:
+        pending_indexed_angles = [
+            (idx_i, ang_i)
+            for idx_i, ang_i in enumerate(angles, start=1)
+            if idx_i not in _completed_tracks_by_idx
+        ]
+        if _completed_tracks_by_idx:
+            total_succeeded = len(_completed_tracks_by_idx)
+            log(
+                f"[RESUME] Verified {len(_completed_tracks_by_idx)}/{len(angles)} completed Stage 2 track(s) on disk; "
+                f"skipping verified tracks ({len(pending_indexed_angles)} remaining)."
+            )
+            emit_live(
+                "tracks_resumed",
+                {
+                    "stage_id": "stage_2_compete",
+                    "verified_count": len(_completed_tracks_by_idx),
+                    "pending_count": len(pending_indexed_angles),
+                    "verified_indices": sorted(_completed_tracks_by_idx.keys()),
+                    "pending_indices": [i for i, _ in pending_indexed_angles],
+                },
+            )
+        elif pending_indexed_angles:
+            _persist_resume_checkpoint(status="running")
+
+        while pending_indexed_angles:
             waves_run += 1
             w_idx = waves_run
+            stage2_followup_block = arena_core.format_live_followup_block(live_followups)
             if requested_wave_size is not None and str(requested_wave_size).strip() != "":
-                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, free_ram_gb, override=requested_wave_size, studio_ram_profile=studio_blend["studio_ram_profile"])
-            elif len(pending_angles) >= 20:
+                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_indexed_angles), heavy_local, free_ram_gb, override=requested_wave_size, studio_ram_profile=studio_blend["studio_ram_profile"])
+            elif len(pending_indexed_angles) >= 20:
                 cur_ram = free_ram_gb if w_idx == 1 else arena_core.get_free_ram_gb()
-                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_angles), heavy_local, cur_ram, override=None, studio_ram_profile=studio_blend["studio_ram_profile"])
+                cur_wsz = arena_core.compute_optimal_wave_size(len(pending_indexed_angles), heavy_local, cur_ram, override=None, studio_ram_profile=studio_blend["studio_ram_profile"])
             else:
-                cur_wsz = len(pending_angles)
-            wave_angles, pending_angles = pending_angles[:cur_wsz], pending_angles[cur_wsz:]
-            est_waves = w_idx + ((len(pending_angles) + max(1, cur_wsz) - 1) // max(1, cur_wsz))
+                cur_wsz = len(pending_indexed_angles)
+            wave_indexed, remaining_indexed = pending_indexed_angles[:cur_wsz], pending_indexed_angles[cur_wsz:]
+            wave_angles = [ang_item for _, ang_item in wave_indexed]
+            est_waves = w_idx + ((len(remaining_indexed) + max(1, cur_wsz) - 1) // max(1, cur_wsz))
             log(f"Wave {w_idx}/{est_waves}: launching {len(wave_angles)} agents in parallel...")
             emit_live(
                 "wave_progress",
@@ -2393,12 +3264,38 @@ Constraints & Isolation
                 can_apply=apply_to_workspace,
             )
             word_cap_hint = "600 words" if direct_disjoint_write else ("1,400 words" if is_focused_single else ("2,200 words" if is_parallel_builders else "1,200 words"))
+            wave_quota_state = {"hit": False, "error": None, "delay_s": -1}
 
-            async def run_comp(indexed_angle):
-                idx, a = indexed_angle
-                stagger_s = arena_core.compute_wave_stagger_delay(idx, total_in_wave=len(wave_angles))
+            def _record_wave_quota(q_err_obj):
+                if q_err_obj is None:
+                    return
+                wave_quota_state["hit"] = True
+                d_s = int(getattr(q_err_obj, "retry_after_s", 0) or 0)
+                if wave_quota_state["error"] is None or d_s > wave_quota_state["delay_s"]:
+                    wave_quota_state["error"] = q_err_obj
+                    wave_quota_state["delay_s"] = d_s
+
+            async def run_comp(indexed_item):
+                pos_idx, pair_or_ang = indexed_item
+                if isinstance(pair_or_ang, (tuple, list)) and len(pair_or_ang) == 2 and isinstance(pair_or_ang[0], int):
+                    track_idx, a = pair_or_ang
+                else:
+                    track_idx, a = pos_idx + 1, pair_or_ang
+                stagger_s = arena_core.compute_wave_stagger_delay(pos_idx, total_in_wave=len(wave_angles))
                 if stagger_s > 0.0:
                     await asyncio.sleep(stagger_s)
+                if wave_quota_state["hit"]:
+                    return {
+                        "ok": False,
+                        "label": a.get("name") or f"Track {track_idx}",
+                        "stalled": False,
+                        "timed_out": False,
+                        "quota_exhausted": True,
+                        "quota_deferred": True,
+                        "quota_error": wave_quota_state["error"],
+                        "retry_after_s": max(0, wave_quota_state["delay_s"]),
+                        "error": "Deferred because sibling agent in wave hit quota limit",
+                    }
                 owned_scope = arena_core._strip_raw_md_symbols(a.get("owned_scope") or a.get("name") or "")
                 do_not_touch = arena_core._strip_raw_md_symbols(
                     a.get("do_not_touch") or "Shared workspace files outside your assigned track boundaries"
@@ -2459,7 +3356,7 @@ Constraints & Isolation
                     if is_focused_single
                     else "BECAUSE concise diffs prevent context truncation during synthesis."
                 )
-                return await safe_run_agent(
+                res = await safe_run_agent(
                     "stage_2_compete",
                     f"""{worker_header}
 {worker_top_block}
@@ -2499,6 +3396,11 @@ Working Rules
                         )
                     ),
                 )
+                if isinstance(res, dict) and res.get("ok") and "value" in res:
+                    _record_completed_track(track_idx, a, res["value"])
+                elif isinstance(res, dict) and res.get("quota_exhausted"):
+                    _record_wave_quota(res.get("quota_error"))
+                return res
 
             _use_pipeline = bool(
                 not is_focused_single
@@ -2508,22 +3410,26 @@ Working Rules
             )
             wave_pipelined_used = False
             if _use_pipeline:
-                _angle_idx_by_id = {id(a): i for i, a in enumerate(wave_angles)}
+                _wave_meta_by_id = {id(ang_a): (pos_i, t_idx_i, ang_a) for pos_i, (t_idx_i, ang_a) in enumerate(wave_indexed)}
 
                 async def _pipeline_run_comp(*fn_args):
                     if len(fn_args) == 2:
-                        idx_a, ang_a = fn_args[0], fn_args[1]
+                        slot_i, ang_a = fn_args[0], fn_args[1]
                     elif (
                         len(fn_args) == 1
                         and isinstance(fn_args[0], (tuple, list))
                         and len(fn_args[0]) == 2
                         and isinstance(fn_args[0][0], int)
                     ):
-                        idx_a, ang_a = fn_args[0]
+                        slot_i, ang_a = fn_args[0]
                     else:
                         ang_a = fn_args[0]
-                        idx_a = _angle_idx_by_id.get(id(ang_a), 0)
-                    return await run_comp((idx_a, ang_a))
+                        slot_i = _wave_meta_by_id.get(id(ang_a), (0, 1, ang_a))[0]
+                    if 0 <= slot_i < len(wave_indexed):
+                        t_idx_i, ang_pair = wave_indexed[slot_i]
+                    else:
+                        _, t_idx_i, ang_pair = _wave_meta_by_id.get(id(ang_a), (slot_i, slot_i + 1, ang_a))
+                    return await run_comp((slot_i, (t_idx_i, ang_pair)))
 
                 def _unwrap_pipe_cand(obj):
                     if isinstance(obj, dict) and obj.get("ok") is True and isinstance(obj.get("value"), dict):
@@ -2534,14 +3440,21 @@ Working Rules
                     if len(fn_args) == 1 and isinstance(fn_args[0], list):
                         return [_write_one_pipeline_track(_unwrap_pipe_cand(c)) for c in fn_args[0]]
                     cand = fn_kwargs.get("candidate")
+                    slot_hint = None
+                    ang_hint = None
                     if cand is None:
                         if len(fn_args) >= 3:
-                            cand = fn_args[2]
+                            slot_hint, ang_hint, cand = fn_args[0], fn_args[1], fn_args[2]
                         elif len(fn_args) == 2:
-                            cand = fn_args[1]
+                            ang_hint, cand = fn_args[0], fn_args[1]
                         elif fn_args:
                             cand = fn_args[0]
-                    return _write_one_pipeline_track(_unwrap_pipe_cand(cand))
+                    t_idx_hint = None
+                    if isinstance(slot_hint, int) and 0 <= slot_hint < len(wave_indexed):
+                        t_idx_hint, ang_hint = wave_indexed[slot_hint]
+                    elif ang_hint is not None and id(ang_hint) in _wave_meta_by_id:
+                        _, t_idx_hint, ang_hint = _wave_meta_by_id[id(ang_hint)]
+                    return _write_one_pipeline_track(_unwrap_pipe_cand(cand), track_idx=t_idx_hint, ang_obj=ang_hint)
 
                 async def _pipeline_run_group(*fn_args):
                     if len(fn_args) == 2:
@@ -2581,7 +3494,14 @@ Working Rules
                                 ),
                             },
                         )
-                    return await _run_group_synth_for_pass(1, g_idx_p, g_entries_p)
+                    g_res = await _run_group_synth_for_pass(1, g_idx_p, g_entries_p)
+                    if isinstance(g_res, dict) and g_res.get("quota_exhausted"):
+                        _record_wave_quota(g_res.get("quota_error"))
+                    elif isinstance(g_res, dict) and g_res.get("ok"):
+                        for ge in g_entries_p:
+                            if isinstance(ge, dict) and ge.get("file_path"):
+                                _pipe_covered_paths.add(ge["file_path"])
+                    return g_res
 
                 pipe_res = await _pipeline_fn(
                     wave_angles,
@@ -2593,7 +3513,16 @@ Working Rules
                     enable_pipelining=True,
                 )
                 outcomes = [
-                    o if isinstance(o, dict) else {"ok": False, "error": repr(o)}
+                    o if isinstance(o, dict) else (
+                        {
+                            "ok": False,
+                            "quota_exhausted": True,
+                            "quota_error": _build_quota_error_from_exc(o, "stage_2_compete", "stage_2_compete", attempt=quota_wait_cycles_session)[0],
+                            "error": str(o)[:300],
+                        }
+                        if (isinstance(o, BaseException) and (_is_quota_exc(o) or arena_core.is_quota_or_rate_limit_error(str(o))))
+                        else {"ok": False, "error": repr(o)}
+                    )
                     for o in ((pipe_res or {}).get("outcomes") or [])
                 ]
                 wave_pipelined_used = bool((pipe_res or {}).get("pipelined_used"))
@@ -2610,55 +3539,87 @@ Working Rules
                         )
                         if pg_out.get("ok") and isinstance(pg_out.get("value"), dict):
                             pipelined_group_candidates.append(pg_out["value"])
+                            for raw_e in pg_entries:
+                                if isinstance(raw_e, dict) and raw_e.get("file_path"):
+                                    _pipe_covered_paths.add(raw_e["file_path"])
                         elif "ok" not in pg_out and ("solution" in pg_out or "summary" in pg_out):
                             pipelined_group_candidates.append(pg_out)
+                            for raw_e in pg_entries:
+                                if isinstance(raw_e, dict) and raw_e.get("file_path"):
+                                    _pipe_covered_paths.add(raw_e["file_path"])
                         else:
+                            if pg_out.get("quota_exhausted"):
+                                _record_wave_quota(pg_out.get("quota_error"))
                             for raw_e in pg_entries:
                                 if isinstance(raw_e, dict) and raw_e.get("file_path"):
                                     pipelined_unbatched_entries.append(raw_e)
                                     pipelined_unbatched_candidates.append(
                                         _pipe_cand_by_path.get(raw_e["file_path"], raw_e)
                                     )
-                            g_names = ", ".join(
-                                str(e.get("angle_name") or f"Track {e.get('index', '?')}")
-                                for e in pg_entries[:6]
-                                if isinstance(e, dict)
-                            )
-                            g_files = ", ".join(
-                                str(e.get("file_path") or "")
-                                for e in pg_entries[:6]
-                                if isinstance(e, dict) and e.get("file_path")
-                            )
-                            stalled_or_failed_tracks.append({
-                                "name": f"Pipelined Group W{w_idx} G{pg_i}" + (f" ({len(pg_entries)} tracks: {g_names})" if pg_entries else ""),
-                                "owned_scope": g_files,
-                                "deliverable_contract": "Inspect listed track files via read_file and integrate their changes directly.",
-                                "stalled": bool(pg_out.get("stalled")),
-                                "reason": arena_core.truncate_clean_boundary(
-                                    str(pg_out.get("error") or "pipelined group synthesis failed"), 160
-                                ),
-                            })
+                                    _pipe_covered_paths.add(raw_e["file_path"])
+                            if not pg_out.get("quota_exhausted"):
+                                g_names = ", ".join(
+                                    str(e.get("angle_name") or f"Track {e.get('index', '?')}")
+                                    for e in pg_entries[:6]
+                                    if isinstance(e, dict)
+                                )
+                                g_files = ", ".join(
+                                    str(e.get("file_path") or "")
+                                    for e in pg_entries[:6]
+                                    if isinstance(e, dict) and e.get("file_path")
+                                )
+                                stalled_or_failed_tracks.append({
+                                    "name": f"Pipelined Group W{w_idx} G{pg_i}" + (f" ({len(pg_entries)} tracks: {g_names})" if pg_entries else ""),
+                                    "owned_scope": g_files,
+                                    "deliverable_contract": "Inspect listed track files via read_file and integrate their changes directly.",
+                                    "stalled": bool(pg_out.get("stalled")),
+                                    "reason": arena_core.truncate_clean_boundary(
+                                        str(pg_out.get("error") or "pipelined group synthesis failed"), 160
+                                    ),
+                                })
                     for ub in (pipe_res or {}).get("unbatched_entries") or []:
                         if isinstance(ub, dict) and ub.get("file_path"):
                             pipelined_unbatched_entries.append(ub)
                             pipelined_unbatched_candidates.append(_pipe_cand_by_path.get(ub["file_path"], ub))
+                            _pipe_covered_paths.add(ub["file_path"])
                         elif isinstance(ub, dict):
                             ub_entry = _write_one_pipeline_track(ub)
                             pipelined_unbatched_entries.append(ub_entry)
                             pipelined_unbatched_candidates.append(ub)
+                            if ub_entry.get("file_path"):
+                                _pipe_covered_paths.add(ub_entry["file_path"])
             else:
-                outcomes = await parallel(list(enumerate(wave_angles)), run_comp)
+                outcomes = await parallel(list(enumerate(wave_indexed)), run_comp)
 
             outcomes = [
-                o if isinstance(o, dict) else {"ok": False, "error": repr(o)}
+                o if isinstance(o, dict) else (
+                    {
+                        "ok": False,
+                        "quota_exhausted": True,
+                        "quota_error": _build_quota_error_from_exc(o, "stage_2_compete", "stage_2_compete", attempt=quota_wait_cycles_session)[0],
+                        "error": str(o)[:300],
+                    }
+                    if (isinstance(o, BaseException) and (_is_quota_exc(o) or arena_core.is_quota_or_rate_limit_error(str(o))))
+                    else {"ok": False, "error": repr(o)}
+                )
                 for o in (outcomes or [])
             ]
             if comp_workspace != "inherit" and any(isinstance(o, dict) and o.get("workspace_fallback") for o in outcomes):
                 log("[WORKSPACE-FALLBACK] Downgrading remaining waves to workspace='inherit'.")
                 comp_workspace = "inherit"
-            winners = [o["value"] for o in outcomes if isinstance(o, dict) and o.get("ok") and "value" in o]
-            for ang, out_item in zip(wave_angles, outcomes):
-                if not (isinstance(out_item, dict) and out_item.get("ok")):
+
+            winners = []
+            quota_retry_indexed = []
+            wave_non_quota_failed = 0
+            for (t_idx_item, ang), out_item in zip(wave_indexed, outcomes):
+                if isinstance(out_item, dict) and out_item.get("ok") and "value" in out_item:
+                    _record_completed_track(t_idx_item, ang, out_item["value"])
+                    winners.append(out_item["value"])
+                elif isinstance(out_item, dict) and out_item.get("quota_exhausted"):
+                    quota_retry_indexed.append((t_idx_item, ang))
+                    _record_wave_quota(out_item.get("quota_error"))
+                else:
+                    wave_non_quota_failed += 1
                     stalled_or_failed_tracks.append({
                         "name": arena_core._strip_raw_md_symbols(ang.get("name") or (out_item.get("label") if isinstance(out_item, dict) else "") or "Track"),
                         "owned_scope": arena_core._strip_raw_md_symbols(ang.get("owned_scope") or ""),
@@ -2669,8 +3630,9 @@ Working Rules
                             160,
                         ),
                     })
-            total_succeeded += len(winners)
-            total_failed += len(outcomes) - len(winners)
+            total_succeeded = len(_completed_tracks_by_idx)
+            total_failed += wave_non_quota_failed
+            pending_indexed_angles = quota_retry_indexed + remaining_indexed
             emit_live(
                 "wave_progress",
                 {
@@ -2679,15 +3641,28 @@ Working Rules
                     "completed": len(outcomes),
                     "total": len(wave_angles),
                     "succeeded": len(winners),
-                    "failed": len(outcomes) - len(winners),
+                    "failed": wave_non_quota_failed,
+                    **({"quota_deferred": len(quota_retry_indexed)} if quota_retry_indexed else {}),
                 },
             )
             if winners:
                 all_candidates.extend(winners)
                 if not wave_pipelined_used:
                     non_pipelined_wave_winners.extend(winners)
+            _persist_resume_checkpoint(status="running")
+            if quota_retry_indexed or wave_quota_state["hit"]:
+                wave_q_err = wave_quota_state["error"] or _extract_quota_error_from_outcomes(outcomes, "stage_2_compete")
+                if wave_q_err is None:
+                    wave_q_err, _, _ = _build_quota_error_from_exc(
+                        RuntimeError("Quota limit reached during Stage 2 wave"),
+                        "stage_2_compete",
+                        "stage_2_compete",
+                        attempt=quota_wait_cycles_session,
+                    )
+                await handle_quota_pause_or_wait(wave_q_err, paused_stage="stage_2_compete")
 
-        if not all_candidates:
+        ordered_completed_indices = sorted(_completed_tracks_by_idx.keys())
+        if not ordered_completed_indices:
             if git_enabled and pre_run_git_tree:
                 arena_core.restore_git_tree(git_root, temp_git_index, pre_run_git_tree, pre_run_git_files)
                 workspace_dirty_unverified = False
@@ -2703,31 +3678,42 @@ Working Rules
             raise RuntimeError("All competitors failed.")
 
         if not is_focused_single and any_pipelined_used and pipelined_group_candidates:
-            for extra_w in non_pipelined_wave_winners:
-                extra_entry = _write_one_pipeline_track(extra_w)
-                pipelined_unbatched_entries.append(extra_entry)
-                pipelined_unbatched_candidates.append(extra_w)
+            for c_idx in ordered_completed_indices:
+                c_entry = _completed_tracks_by_idx[c_idx]
+                c_path = c_entry.get("file_path")
+                if c_path and c_path not in _pipe_covered_paths:
+                    pipelined_unbatched_entries.append(c_entry)
+                    pipelined_unbatched_candidates.append(_completed_candidates_by_idx[c_idx])
+                    _pipe_covered_paths.add(c_path)
             group_track_entries = arena_core.write_all_track_files(
                 run_id,
                 pipelined_group_candidates,
                 prefix="group_p1_g",
                 runs_dir=runs_dir,
             )
+            for g_pos, g_ent in enumerate(group_track_entries, start=1):
+                g_sha, g_sz = arena_core.compute_file_sha256(g_ent["file_path"])
+                g_idx_val = int(g_ent.get("index") if g_ent.get("index") is not None else g_pos)
+                _completed_groups_records.append({
+                    **g_ent,
+                    "pass": 1,
+                    "group_idx": g_idx_val,
+                    "sha256": g_sha,
+                    "size_bytes": int(g_sz),
+                })
             all_candidates = list(pipelined_group_candidates) + list(pipelined_unbatched_candidates)
             current_track_entries = list(group_track_entries) + list(pipelined_unbatched_entries)
             synth_pass = 1
+            _persist_resume_checkpoint(status="running")
             log(
                 f"[PIPELINE] Concurrent Pass 1 condensed wave into {len(pipelined_group_candidates)} group(s) "
                 f"+ {len(pipelined_unbatched_entries)} unbatched track(s)."
             )
         else:
-            current_track_entries = arena_core.write_all_track_files(
-                run_id,
-                all_candidates,
-                prefix="track",
-                runs_dir=runs_dir,
-            )
+            all_candidates = [_completed_candidates_by_idx[i] for i in ordered_completed_indices]
+            current_track_entries = [_completed_tracks_by_idx[i] for i in ordered_completed_indices]
             synth_pass = 0
+        total_succeeded = len(ordered_completed_indices)
         if is_focused_single:
             spec_val = arena_core.sanitize_payload_dashes(all_candidates[0])
             spec_name = spec_val.get("angle_name") or angles[0].get("name") or "Focused Specialist"
@@ -2790,7 +3776,43 @@ Working Rules
                 g_idx, g_entries = indexed_group
                 return await _run_group_synth_for_pass(synth_pass, g_idx, g_entries)
 
-            group_outcomes = await parallel(list(enumerate(groups, start=1)), run_group_synth)
+            _current_stage_id = "stage_2_semi"
+            pending_groups = list(enumerate(groups, start=1))
+            settled_groups_map = {}
+            while pending_groups:
+                batch_g_outcomes = await parallel(pending_groups, run_group_synth)
+                retry_groups = []
+                quota_g_outs = []
+                for (g_idx_item, g_entries_item), g_out in zip(pending_groups, batch_g_outcomes):
+                    if isinstance(g_out, dict) and g_out.get("quota_exhausted"):
+                        retry_groups.append((g_idx_item, g_entries_item))
+                        quota_g_outs.append(g_out)
+                    else:
+                        settled_groups_map[g_idx_item] = g_out
+                        if isinstance(g_out, dict) and g_out.get("ok") and "value" in g_out:
+                            g_ent = arena_core.write_single_track_entry(
+                                run_id,
+                                g_out["value"],
+                                g_idx_item,
+                                prefix=f"group_p{synth_pass}_g",
+                                runs_dir=runs_dir,
+                            )
+                            g_sha, g_sz = arena_core.compute_file_sha256(g_ent["file_path"])
+                            _completed_groups_records.append({
+                                **g_ent,
+                                "pass": int(synth_pass),
+                                "group_idx": int(g_idx_item),
+                                "sha256": g_sha,
+                                "size_bytes": int(g_sz),
+                            })
+                            _persist_resume_checkpoint(status="running")
+                if retry_groups:
+                    g_q_err = _extract_quota_error_from_outcomes(quota_g_outs, "stage_2_semi")
+                    await handle_quota_pause_or_wait(g_q_err, paused_stage="stage_2_semi")
+                    pending_groups = retry_groups
+                    continue
+                break
+            group_outcomes = [settled_groups_map[g_i] for g_i in range(1, len(groups) + 1)]
             reduced = []
             for g_idx, (g_entries, o) in enumerate(zip(groups, group_outcomes), start=1):
                 if o["ok"]:
@@ -2949,9 +3971,12 @@ Working Rules
 
         video_fast_line = f"- Video keyframes-first: {video_fast_rule}" if video_fast_rule else ""
         track_files_heading = "Parallel Module Patch Files" if is_parallel_builders else "Specialist Track Files"
-        synth_res = await safe_run_agent(
-            "stage_2_synth",
-            f"""{synth_header}
+        _current_stage_id = "stage_2_synth"
+        while True:
+            synth_followup_block = arena_core.format_live_followup_block(live_followups)
+            synth_res = await safe_run_agent(
+                "stage_2_synth",
+                f"""{synth_header}
 {contract_drift_block}{synth_followup_block}{synth_jury_notes_block}
 Execution Mandate
 {synth_action}
@@ -2973,17 +3998,24 @@ Constraints & Isolation
 - DON'T rely on summaries, loop builds mid-patch, or spawn visible windows. INSTEAD batch-read track files above, honor follow-ups, integrate cleanly, and run tests, builds, and silent captures ONCE at the end. BECAUSE single-pass silent QA cuts wall time.
 - DON'T claim unverified proofs or ship em-dashes/en-dashes or personal user paths. INSTEAD list exact files_touched, visually inspect every PNG in rendered_artifacts via read_file, and keep 0 long dashes and portable paths. BECAUSE deterministic preflight probes cap missing proofs at 80/100 and anti-patterns at 75/100.
 """,
-            champion_schema,
-            role="Lead Integrator (Champion v1)" if is_parallel_builders else "Lead Synthesizer (Champion v1)",
-            workspace="inherit",
-            model=model_tier,
-            retries=1,
-            detail_fr=(
-                "Integrates parallel module patches and runs unified verification"
-                if is_parallel_builders
-                else "Merges the strongest breakthroughs and implements Champion v1"
-            ),
-        )
+                champion_schema,
+                role="Lead Integrator (Champion v1)" if is_parallel_builders else "Lead Synthesizer (Champion v1)",
+                workspace="inherit",
+                model=model_tier,
+                retries=1,
+                detail_fr=(
+                    "Integrates parallel module patches and runs unified verification"
+                    if is_parallel_builders
+                    else "Merges the strongest breakthroughs and implements Champion v1"
+                ),
+            )
+            if isinstance(synth_res, dict) and synth_res.get("quota_exhausted"):
+                await handle_quota_pause_or_wait(
+                    synth_res.get("quota_error") or _extract_quota_error_from_outcomes([synth_res], "stage_2_synth"),
+                    paused_stage="stage_2_synth",
+                )
+                continue
+            break
 
         if synth_res["ok"]:
             best_champion = arena_core.sanitize_payload_dashes(synth_res["value"])
@@ -3062,9 +4094,11 @@ Constraints & Isolation
                         for v in ab_check["verified"]
                     )
                 ab_bench_line = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
-                ab_res = await safe_run_agent(
-                    "stage_2_visual_ab",
-                    f"""Role: Real-Pixel Visual A/B Art Director
+                _current_stage_id = "stage_2_visual_ab"
+                while True:
+                    ab_res = await safe_run_agent(
+                        "stage_2_visual_ab",
+                        f"""Role: Real-Pixel Visual A/B Art Director
 
 Mandatory: Open EVERY verified artifact image below with read_file and compare them strictly on REAL PIXELS (hierarchy, optical balance, current flagship studio craft, legibility, contrast, alignment) against the Goal and Look-Dev bar below (or optional brief.md if needed).
 
@@ -3080,13 +4114,20 @@ Verified A/B Variants on Disk
 Decision
 Choose the strongest pixel direction (return only its variant ID, such as A or B, in winner_label when variants use anonymized IDs) and list up to 3 micro-details worth borrowing from the runner-up. Zero em-dashes or en-dashes.
 """,
-                    ab_schema,
-                    role="Visual A/B Selector (Real Pixels)",
-                    workspace="inherit",
-                    model=devil_model,
-                    retries=0,
-                    detail_fr="Comparing 2 rendered PNG variants to select the stronger direction",
-                )
+                        ab_schema,
+                        role="Visual A/B Selector (Real Pixels)",
+                        workspace="inherit",
+                        model=devil_model,
+                        retries=0,
+                        detail_fr="Comparing 2 rendered PNG variants to select the stronger direction",
+                    )
+                    if isinstance(ab_res, dict) and ab_res.get("quota_exhausted"):
+                        await handle_quota_pause_or_wait(
+                            ab_res.get("quota_error") or _extract_quota_error_from_outcomes([ab_res], "stage_2_visual_ab"),
+                            paused_stage="stage_2_visual_ab",
+                        )
+                        continue
+                    break
                 if ab_res["ok"]:
                     ab_visual_decision = arena_core.sanitize_payload_dashes(ab_res["value"])
                     if _use_blind_ab and _ab_id_to_lbl:
@@ -3137,7 +4178,7 @@ Choose the strongest pixel direction (return only its variant ID, such as A or B
         state["competitors_succeeded"] = total_succeeded
         state["waves_run"] = waves_run
         state["pipelined_group_synthesis_used"] = any_pipelined_used
-        persist_state(run_id, state)
+        _persist_resume_checkpoint(status="running")
         log(
             f"Champion v1 ready directly from focused specialist '{best_champion['merged_from'][0]}' (skipped Group Synthesis & Lead Integrator merge)."
             if is_focused_single
@@ -3210,37 +4251,62 @@ Constraints & Isolation
 """
     if judges_count >= 2:
         _tagged_tech_sys = arena_core.attach_arena_tag(tech_judge_system_prompt, run_id, "stage_3_tech_judge")
-        try:
-            tech_judge_handle = agent(
-                _tagged_tech_sys,
-                schema=judge_schema,
-                role="Engineering & Proof Judge",
-                type_name="self",
-                workspace="inherit",
-                model=model_tier,
-            )
-        except Exception as exc:
-            if arena_core.is_unsupported_agent_type_error(exc):
-                try:
-                    tech_judge_handle = agent(
-                        _tagged_tech_sys,
-                        schema=judge_schema,
-                        role="Engineering & Proof Judge",
-                        workspace="inherit",
-                        model=model_tier,
+        for _tj_try in range(2):
+            try:
+                tech_judge_handle = agent(
+                    _tagged_tech_sys,
+                    schema=judge_schema,
+                    role="Engineering & Proof Judge",
+                    type_name="self",
+                    workspace="inherit",
+                    model=model_tier,
+                )
+                break
+            except Exception as exc:
+                if _is_quota_exc(exc) or (
+                    arena_core.is_quota_or_rate_limit_error(str(exc))
+                    and not arena_core.is_transient_transport_error(exc)
+                ):
+                    _tj_q_err, _, _ = _build_quota_error_from_exc(
+                        exc, "stage_3_judge", "Engineering & Proof Judge", attempt=quota_wait_cycles_session
                     )
-                except Exception as exc2:
+                    await handle_quota_pause_or_wait(_tj_q_err, paused_stage="stage_3_judge")
+                    if _tj_try == 0:
+                        continue
+                    tech_judge_handle = None
+                    break
+                if arena_core.is_unsupported_agent_type_error(exc):
+                    try:
+                        tech_judge_handle = agent(
+                            _tagged_tech_sys,
+                            schema=judge_schema,
+                            role="Engineering & Proof Judge",
+                            workspace="inherit",
+                            model=model_tier,
+                        )
+                    except Exception as exc2:
+                        if _is_quota_exc(exc2) or (
+                            arena_core.is_quota_or_rate_limit_error(str(exc2))
+                            and not arena_core.is_transient_transport_error(exc2)
+                        ):
+                            _tj_q_err2, _, _ = _build_quota_error_from_exc(
+                                exc2, "stage_3_judge", "Engineering & Proof Judge", attempt=quota_wait_cycles_session
+                            )
+                            await handle_quota_pause_or_wait(_tj_q_err2, paused_stage="stage_3_judge")
+                            if _tj_try == 0:
+                                continue
+                        log(
+                            "[ANTI-CRASH] Stateful Engineering & Proof Judge handle unavailable "
+                            f"({arena_core.strip_long_dashes(str(exc2))[:120]}); falling back to stateless per-round judge."
+                        )
+                        tech_judge_handle = None
+                else:
                     log(
                         "[ANTI-CRASH] Stateful Engineering & Proof Judge handle unavailable "
-                        f"({arena_core.strip_long_dashes(str(exc2))[:120]}); falling back to stateless per-round judge."
+                        f"({arena_core.strip_long_dashes(str(exc))[:120]}); falling back to stateless per-round judge."
                     )
                     tech_judge_handle = None
-            else:
-                log(
-                    "[ANTI-CRASH] Stateful Engineering & Proof Judge handle unavailable "
-                    f"({arena_core.strip_long_dashes(str(exc))[:120]}); falling back to stateless per-round judge."
-                )
-                tech_judge_handle = None
+                break
         tech_judge_state["handle"] = tech_judge_handle
 
     start_round = 1
@@ -3287,6 +4353,8 @@ Constraints & Isolation
     round_idx = start_round
     bench_standards_bullet = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
     while round_idx <= effective_max_rounds:
+        _current_round_num = round_idx
+        _current_stage_id = f"stage_3_r{round_idx}_judge"
         base_pct = 72 if round_idx == 1 else (86 if round_idx == 2 else 94)
         emit_live(
             "phase_started",
@@ -3362,16 +4430,26 @@ Constraints
 - Run 1 fast silent syntax/verification check on the modified files, keep existing files_touched and rendered_artifacts intact, and call finish immediately.
 - Zero em-dashes or en-dashes. Zero personal user paths.
 """
-                pre_fix_res = await safe_run_agent(
-                    "stage_3_pre_jury_fix",
-                    _pre_fix_prompt,
-                    champion_schema,
-                    role="Pre-Jury Mechanical Fix",
-                    workspace="inherit",
-                    model=model_tier,
-                    retries=0,
-                    detail_fr="Fixing deterministic mechanical preflight blockers before Round 1 Jury",
-                )
+                _current_stage_id = "stage_3_pre_jury_fix"
+                while True:
+                    pre_fix_res = await safe_run_agent(
+                        "stage_3_pre_jury_fix",
+                        _pre_fix_prompt,
+                        champion_schema,
+                        role="Pre-Jury Mechanical Fix",
+                        workspace="inherit",
+                        model=model_tier,
+                        retries=0,
+                        detail_fr="Fixing deterministic mechanical preflight blockers before Round 1 Jury",
+                    )
+                    if isinstance(pre_fix_res, dict) and pre_fix_res.get("quota_exhausted"):
+                        await handle_quota_pause_or_wait(
+                            pre_fix_res.get("quota_error") or _extract_quota_error_from_outcomes([pre_fix_res], "stage_3_pre_jury_fix"),
+                            paused_stage="stage_3_pre_jury_fix",
+                        )
+                        continue
+                    break
+                _current_stage_id = f"stage_3_r{round_idx}_judge"
                 if pre_fix_res["ok"] and isinstance(pre_fix_res.get("value"), dict):
                     _prev_cand = current_candidate if isinstance(current_candidate, dict) else {}
                     _fixed_cand = arena_core.sanitize_payload_dashes(pre_fix_res["value"])
@@ -3510,8 +4588,8 @@ Scoring Rules & Constraints
 - DON'T penalize invisible internal code comments, private naming style, or formatting nitpicks when user-facing output, tests, and code quality are clean. INSTEAD score strictly on correctness, verified proofs, security boundaries, and real visual/UX craft, returning minor_polish_issues: [] when nothing improves user experience. BECAUSE nitpick deductions unfairly fail clean builds.
 - DON'T misuse blocking_issues or anti_patterns_triggered for minor polish. INSTEAD reserve them for real critical/in-scope defects and put genuine user-visible polish tweaks in minor_polish_issues (-1 pt each, max -3, never triggers a hard cap). BECAUSE fair calibration avoids wasted revision loops. Zero em-dashes or en-dashes.
 """
-            j_outcomes = [
-                await safe_run_agent(
+            while True:
+                j_single = await safe_run_agent(
                     f"stage_3_r{round_idx}_judge",
                     combined_prompt,
                     judge_schema,
@@ -3521,7 +4599,14 @@ Scoring Rules & Constraints
                     retries=0,
                     detail_fr="Auditing engineering proofs, design craft, and world benchmark",
                 )
-            ]
+                if isinstance(j_single, dict) and j_single.get("quota_exhausted"):
+                    await handle_quota_pause_or_wait(
+                        j_single.get("quota_error") or _extract_quota_error_from_outcomes([j_single], f"stage_3_r{round_idx}_judge"),
+                        paused_stage=f"stage_3_r{round_idx}_judge",
+                    )
+                    continue
+                j_outcomes = [j_single]
+                break
         else:
             delta_note = (
                 "First evaluation round: verify every requirement, skill rule, and test proof thoroughly."
@@ -3586,6 +4671,8 @@ Scoring Rules & Constraints
                             return res_t
                         tech_judge_state["handle"] = None
                         tech_judge_state["conv_id"] = None
+                        if res_t.get("quota_exhausted"):
+                            return res_t
                         if res_t.get("stalled") and recover_on_stall:
                             log(
                                 f"[ANTI-HANG] Stateful Engineering Judge stalled in Round {round_idx}; "
@@ -3634,7 +4721,26 @@ Scoring Rules & Constraints
                     ),
                 )
 
-            j_outcomes = await parallel(["tech", "bench"] + [f"extra_{k}" for k in range(3, judges_count + 1)], run_dual_judge)
+            all_judge_slots = ["tech", "bench"] + [f"extra_{k}" for k in range(3, judges_count + 1)]
+            pending_judge_slots = list(all_judge_slots)
+            settled_judge_map = {}
+            while pending_judge_slots:
+                batch_j_out = await parallel(pending_judge_slots, run_dual_judge)
+                retry_judge_slots = []
+                quota_j_outs = []
+                for slot_k, out_j in zip(pending_judge_slots, batch_j_out):
+                    if isinstance(out_j, dict) and out_j.get("quota_exhausted"):
+                        retry_judge_slots.append(slot_k)
+                        quota_j_outs.append(out_j)
+                    else:
+                        settled_judge_map[slot_k] = out_j
+                if retry_judge_slots:
+                    j_q_err = _extract_quota_error_from_outcomes(quota_j_outs, f"stage_3_r{round_idx}_judge")
+                    await handle_quota_pause_or_wait(j_q_err, paused_stage=f"stage_3_r{round_idx}_judge")
+                    pending_judge_slots = retry_judge_slots
+                    continue
+                break
+            j_outcomes = [settled_judge_map[s] for s in all_judge_slots]
 
         raw_verdicts = []
         for o in j_outcomes:
@@ -3813,7 +4919,7 @@ Scoring Rules & Constraints
         state["pre_jury_fix_used"] = pre_jury_fix_used
         state["prev_round_visual_snapshots"] = prev_round_visual_snapshots
         state["prev_visual_round_idx"] = prev_visual_round_idx
-        persist_state(run_id, state)
+        _persist_resume_checkpoint(status="running")
 
         post_judge_notes = arena_core.load_jury_notes(run_dir)
         unseen_queued_notes = [n for n in post_judge_notes if n.get("status") == "queued"]
@@ -4070,16 +5176,29 @@ Constraints & Execution Rule
         if apply_to_workspace:
             workspace_dirty_unverified = True
             workspace_touched_by_run = True
-        imp_res = await safe_run_agent(
-            f"stage_3_r{round_idx}_improve",
-            imp_prompt,
-            champion_schema,
-            role=f"R{round_idx + 1} · Vision-First Improver",
-            workspace="inherit",
-            model=model_tier,
-            retries=0,
-            detail_fr="Fixing every Jury note and re-verifying silently",
-        )
+        _current_stage_id = f"stage_3_r{round_idx}_improve"
+        _imp_base_followups = len(live_followups)
+        while True:
+            _imp_prompt_cur = imp_prompt
+            if len(live_followups) > _imp_base_followups:
+                _imp_prompt_cur = imp_prompt + "\n" + arena_core.format_live_followup_block(live_followups[_imp_base_followups:])
+            imp_res = await safe_run_agent(
+                f"stage_3_r{round_idx}_improve",
+                _imp_prompt_cur,
+                champion_schema,
+                role=f"R{round_idx + 1} · Vision-First Improver",
+                workspace="inherit",
+                model=model_tier,
+                retries=0,
+                detail_fr="Fixing every Jury note and re-verifying silently",
+            )
+            if isinstance(imp_res, dict) and imp_res.get("quota_exhausted"):
+                await handle_quota_pause_or_wait(
+                    imp_res.get("quota_error") or _extract_quota_error_from_outcomes([imp_res], f"stage_3_r{round_idx}_improve"),
+                    paused_stage=f"stage_3_r{round_idx}_improve",
+                )
+                continue
+            break
         if not imp_res["ok"]:
             if apply_to_workspace:
                 preflight_probe_cache.clear()
@@ -4114,7 +5233,7 @@ Constraints & Execution Rule
         pending_jury_fix_round = bool(active_imp_notes or new_midround_followups)
         maybe_emit_final_render_ready(current_candidate, f"stage_3_r{round_idx}_improve", round_idx + 1)
         state["next_candidate"] = current_candidate
-        persist_state(run_id, state)
+        _persist_resume_checkpoint(status="running")
         round_idx += 1
 
     if tech_judge_handle is not None:
@@ -4281,11 +5400,13 @@ Constraints & Execution Rule
         "best_verdicts": best_verdicts,
         "blind_audit": blind_audit,
         "best_champion": best_champion,
+        "quota_wait_attempts": int(quota_wait_attempts),
         **({"run_ledger": _run_ledger.summary()} if _run_ledger is not None else {}),
         **({"diversity_check": _diversity_check} if isinstance(_diversity_check, dict) else {}),
         "telemetry": telemetry_summary,
     }
     state["phase_completed"] = "done"
+    state["status"] = "done"
     state["execution_mode"] = execution_mode
     state["effective_workspace"] = comp_workspace
     state["telemetry"] = telemetry_summary
@@ -4298,7 +5419,7 @@ Constraints & Execution Rule
         "total_agents_spawned": telemetry_summary["total_agents_spawned"],
         "total_wall_s": telemetry_summary["total_wall_s"],
     }
-    persist_state(run_id, state)
+    _persist_resume_checkpoint(status="done")
     emit_live(
         "run_finished",
         {
@@ -4329,7 +5450,138 @@ Constraints & Execution Rule
         },
         runs_dir=runs_dir,
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    _final_workflow_output = result
+except _quota_exc_types() as q_exc:
+    if _git_snap_task is not None and not _git_snap_task.done():
+        try:
+            pre_run_git_tree, pre_run_git_files = await asyncio.wait_for(asyncio.shield(_git_snap_task), timeout=2.0)
+            _git_snap_task = None
+            if not best_git_tree:
+                best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
+            state["pre_run_git_tree"] = pre_run_git_tree
+            state["pre_run_git_files"] = sorted(pre_run_git_files)
+        except BaseException:
+            pass
+    # Rollback-safe graceful paused_quota exit: NEVER roll back completed tracks or workspace progress.
+    paused_stage = str(getattr(q_exc, "stage_id", "") or _current_stage_id or "unknown")
+    clean_reason = arena_core.sanitize_quota_reason(getattr(q_exc, "reason", "") or str(q_exc))
+    resume_after_s = max(1, int(getattr(q_exc, "retry_after_s", 0) or quota_default_wait_seconds))
+    resume_at_iso = str(getattr(q_exc, "resume_at_iso", "") or "")
+    if not resume_at_iso:
+        resume_at_iso = datetime.datetime.fromtimestamp(
+            time.time() + resume_after_s, tz=datetime.timezone.utc
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+    state["execution_mode"] = execution_mode
+    state["effective_workspace"] = comp_workspace if "comp_workspace" in locals() else workspace_mode
+    state["telemetry"] = telemetry.summary()
+    paused_ckpt = _persist_resume_checkpoint(
+        status="paused_quota",
+        paused_stage=paused_stage,
+        quota_reason=clean_reason,
+        resume_after_s=resume_after_s,
+        resume_at_iso=resume_at_iso,
+        auto_resume_enabled=False,
+        force_write=True,
+    )
+    handoff = arena_core.build_paused_quota_handoff(
+        run_id,
+        paused_ckpt,
+        workflow_script_path="skills/foxswarm/scripts/foxswarm_workflow.py",
+    )
+    if not isinstance(handoff, dict):
+        handoff = {}
+    r_args_final = dict(paused_ckpt.get("resume_args") or _build_resume_args())
+    r_args_final["resume_run_id"] = str(run_id)
+    handoff["status"] = "paused_quota"
+    handoff["approved"] = False
+    handoff["run_id"] = str(run_id)
+    handoff["resume_run_id"] = str(run_id)
+    handoff.setdefault("paused_stage", paused_stage)
+    handoff.setdefault("quota_reason", clean_reason)
+    handoff.setdefault("resume_after_s", int(resume_after_s))
+    handoff.setdefault("resume_at_iso", resume_at_iso)
+    handoff.setdefault("quota_wait_attempts", int(quota_wait_attempts))
+    handoff.setdefault("completed_tracks", _get_completed_tracks_list())
+    handoff.setdefault("pending_tracks", _get_pending_tracks_list())
+    handoff.setdefault("completed_groups", list(_completed_groups_records))
+    handoff.setdefault("current_round", int(_current_round_num or 0))
+    handoff.setdefault("best_git_tree", best_git_tree)
+    handoff.setdefault("resume_args", r_args_final)
+    if not isinstance(handoff.get("schedule_tool_call"), dict) or not handoff["schedule_tool_call"].get("Prompt"):
+        handoff["schedule_tool_call"] = {
+            "DurationSeconds": int(resume_after_s),
+            "Prompt": (
+                f"Resume FoxSwarm run {run_id} after quota reset by calling run_workflow with "
+                f"ScriptPath=skills/foxswarm/scripts/foxswarm_workflow.py and resume_run_id={run_id}."
+            ),
+        }
+    handoff.setdefault("resume_cli_command", f"python skills/foxswarm/scripts/foxswarm_resume.py --run-id {run_id}")
+    emit_live(
+        "quota_paused",
+        {
+            "status": "paused_quota",
+            "stage_id": paused_stage,
+            "paused_stage": paused_stage,
+            "quota_reason": clean_reason,
+            "reason": clean_reason,
+            "resume_after_s": int(resume_after_s),
+            "retry_after_s": int(resume_after_s),
+            "resume_at_iso": resume_at_iso,
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "auto_resume": False,
+            "auto_resume_enabled": False,
+            "handoff_ready": True,
+            "completed_tracks_count": len(handoff["completed_tracks"]),
+            "pending_tracks_count": len(handoff["pending_tracks"]),
+            "current_round": int(handoff["current_round"]),
+            "schedule_tool_call": handoff["schedule_tool_call"],
+            "detail_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
+        },
+    )
+    emit_live(
+        "run_finished",
+        {
+            "status": "paused_quota",
+            "approved": False,
+            "run_id": str(run_id),
+            "resume_run_id": str(run_id),
+            "paused_stage": paused_stage,
+            "quota_reason": clean_reason,
+            "resume_at_iso": resume_at_iso,
+            "resume_after_s": int(resume_after_s),
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "completed_tracks_count": len(handoff["completed_tracks"]),
+            "pending_tracks_count": len(handoff["pending_tracks"]),
+            "summary_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
+        },
+    )
+    arena_core.update_latest_run_pointer(
+        run_id,
+        "paused_quota",
+        raw_task=raw_task,
+        extra={
+            "profile": profile_name,
+            "active_studios": active_studios,
+            "execution_mode": execution_mode,
+            "fast_start": fast_start_enabled,
+            "paused_stage": paused_stage,
+            "quota_reason": clean_reason,
+            "resume_after_s": int(resume_after_s),
+            "resume_at_iso": resume_at_iso,
+            "quota_wait_attempts": int(quota_wait_attempts),
+            "completed_tracks_count": len(handoff["completed_tracks"]),
+            "pending_tracks_count": len(handoff["pending_tracks"]),
+            **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+            **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+        },
+        runs_dir=runs_dir,
+    )
+    log(
+        f"[QUOTA-HANDOFF] Run {run_id} paused cleanly at '{paused_stage}' "
+        f"(0 rollback, {len(handoff['completed_tracks'])} completed track(s) preserved, "
+        f"{len(handoff['pending_tracks'])} pending, ETA {resume_at_iso})."
+    )
+    _final_workflow_output = handoff
 except BaseException as exc:
     if _git_snap_task is not None and not _git_snap_task.done():
         _git_snap_task.cancel()
@@ -4372,7 +5624,7 @@ except BaseException as exc:
         state["status"] = term_status
         state["error"] = err_msg
         state["rollback_action"] = rollback_action
-        persist_state(run_id, state)
+        _persist_resume_checkpoint(status=term_status)
         emit_live(
             "run_finished",
             {
@@ -4417,3 +5669,6 @@ finally:
     tech_judge_state["handle"] = None
     if temp_git_dir and os.path.exists(temp_git_dir):
         shutil.rmtree(temp_git_dir, ignore_errors=True)
+
+if _final_workflow_output is not None:
+    print(json.dumps(_final_workflow_output, indent=2, ensure_ascii=False))

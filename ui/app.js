@@ -705,7 +705,8 @@
 
   function shortHeadline(snap) {
     if (snap?.status === 'cancelled') return 'Run cancelled';
-    const raw = String(snap?.live_bar?.headline_fr || '').trim();
+    if (snap?.status === 'paused_quota') return 'Paused for quota reset';
+    const raw = String(snap?.live_bar?.headline_fr || snap?.live_headline_fr || '').trim();
     if (!raw) return snap?.status === 'running' ? 'Running…' : snap?.status === 'done' ? 'Run completed' : 'Idle';
     return raw.replace(/\s*\([^)]{8,}\)\s*$/g, '').trim();
   }
@@ -896,12 +897,12 @@
 
   function isAgentNeedsUser(ag, snap) {
     if (!ag || typeof ag !== 'object') return false;
-    if (snap?.status === 'cancelled') return false;
+    if (snap?.status === 'cancelled' || snap?.status === 'paused_quota') return false;
     return Boolean(ag.needs_user);
   }
 
   function getNeedsUserCount(snap) {
-    if (!snap || typeof snap !== 'object' || snap.status === 'cancelled') return 0;
+    if (!snap || typeof snap !== 'object' || snap.status === 'cancelled' || snap.status === 'paused_quota') return 0;
     const agents = Array.isArray(snap.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
     const counted = agents.filter((a) => Boolean(a.needs_user)).length;
     const reported = Number(snap.needs_user_count || 0);
@@ -921,20 +922,29 @@
 
   function isAgentActivelyRunning(ag, snap) {
     if (!ag) return false;
-    if (snap?.status === 'cancelled') return false;
+    if (snap?.status === 'cancelled' || snap?.status === 'paused_quota') return false;
     return ag.status === 'running';
   }
 
   // An agent is awake ONLY while actively running or waiting on user input; finished, paused, cancelled, or waiting agents sleep cozily!
   function isAgentSleeping(ag, snap) {
-    if (snap?.status !== 'cancelled' && Boolean(ag?.needs_user)) return false;
+    const needsUser =
+      typeof isAgentNeedsUser === 'function'
+        ? isAgentNeedsUser(ag, snap)
+        : Boolean(ag && ag.needs_user && snap?.status !== 'cancelled' && snap?.status !== 'paused_quota');
+    if (needsUser) return false;
     return !isAgentActivelyRunning(ag, snap);
   }
 
   function classifyMemberStatus(ag, snap) {
     if (!ag || typeof ag !== 'object') return 'pending';
-    if (isAgentActivelyRunning(ag, snap) || (snap?.status !== 'cancelled' && Boolean(ag.needs_user))) return 'active';
+    const needsUser =
+      typeof isAgentNeedsUser === 'function'
+        ? isAgentNeedsUser(ag, snap)
+        : Boolean(ag && ag.needs_user && snap?.status !== 'cancelled' && snap?.status !== 'paused_quota');
+    if (isAgentActivelyRunning(ag, snap) || needsUser) return 'active';
     if (Boolean(ag.is_historical)) return 'inactive';
+    if (snap?.status === 'paused_quota' && (ag.status === 'paused' || ag.status === 'running')) return 'pending';
     if (ag.status !== 'pending') return 'done';
     return 'pending';
   }
@@ -1204,7 +1214,9 @@
             : 'Isolated error'
           : state.snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
             ? 'Cancelled'
-            : memberStatus === 'inactive'
+            : state.snap.status === 'paused_quota' && (ag.status === 'paused' || ag.status === 'running')
+              ? 'Quota paused'
+              : memberStatus === 'inactive'
               ? 'Inactive'
               : ag.status === 'paused'
                 ? 'Idle'
@@ -1671,6 +1683,164 @@
     }
   }
 
+  function sanitizeQuotaUiReason(raw, fallback = 'Provider quota limit reached') {
+    const firstLine =
+      String(raw || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0) || '';
+    const cleaned = stripLongDashes(firstLine)
+      .replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}\b/gi, 'Bearer [redacted]')
+      .replace(/\bAIza[0-9A-Za-z_\-]{12,}\b/g, '[redacted]')
+      .replace(/\bsk-[A-Za-z0-9_\-]{12,}\b/g, '[redacted]')
+      .replace(/\s*\([^()]*?(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/)[^()]*\)/gi, '')
+      .replace(/[`"']?[A-Za-z]:\\[^\s`"')\]>,;]+[`"']?/g, '')
+      .replace(/(?:^|(?<=[\s(`"']))\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/[^\s`"')\]>,;]+[`"']?/g, '')
+      .replace(/\s+/g, ' ')
+      .replace(/^[\s:;,\-|·]+|[\s:;,|·]+$/g, '')
+      .trim();
+    const out = cleaned || stripLongDashes(String(fallback || 'Provider quota limit reached')).trim();
+    if (out.length <= 160) return out;
+    const slice = out.slice(0, 159);
+    const sp = slice.lastIndexOf(' ');
+    const cut = sp >= 84 ? slice.slice(0, sp) : slice;
+    return `${cut.replace(/[\s,;:\-(["']+$/, '')}…`;
+  }
+
+  function normalizeUiQuotaPause(snap) {
+    if (!snap || typeof snap !== 'object' || snap.status !== 'paused_quota') return null;
+    const qp = snap.quota_pause && typeof snap.quota_pause === 'object' ? snap.quota_pause : {};
+    const pickInt = (...vals) => {
+      for (const v of vals) {
+        if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue;
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) return Math.round(n);
+      }
+      return null;
+    };
+    const pausedStage = stripLongDashes(String(qp.paused_stage ?? snap.paused_stage ?? '').trim()).slice(0, 64);
+    const quotaReason = sanitizeQuotaUiReason(qp.quota_reason ?? snap.quota_reason ?? '', 'Provider quota limit reached');
+    const resumeAtIso = String(qp.resume_at_iso ?? snap.resume_at_iso ?? '').trim();
+    const pausedAtIso = String(qp.paused_at_iso ?? snap.paused_at_iso ?? snap.live_bar?.updated_at ?? '').trim();
+    const resumeAfterS = pickInt(qp.resume_after_s, snap.resume_after_s);
+    const quotaWaitAttempts = pickInt(qp.quota_wait_attempts, snap.quota_wait_attempts) ?? 0;
+    const completedTracksCount =
+      pickInt(
+        qp.completed_tracks_count,
+        snap.completed_tracks_count,
+        Array.isArray(snap.completed_tracks) ? snap.completed_tracks.length : null
+      ) ?? 0;
+    const pendingTracksCount =
+      pickInt(
+        qp.pending_tracks_count,
+        snap.pending_tracks_count,
+        Array.isArray(snap.pending_tracks) ? snap.pending_tracks.length : null
+      ) ?? 0;
+    const autoResumeEnabled =
+      typeof qp.auto_resume_enabled === 'boolean'
+        ? qp.auto_resume_enabled
+        : typeof snap.auto_resume_enabled === 'boolean'
+          ? snap.auto_resume_enabled
+          : Boolean(resumeAtIso || (resumeAfterS !== null && resumeAfterS > 0));
+    return {
+      paused_stage: pausedStage,
+      quota_reason: quotaReason,
+      resume_at_iso: resumeAtIso,
+      resume_after_s: resumeAfterS,
+      quota_wait_attempts: quotaWaitAttempts,
+      completed_tracks_count: completedTracksCount,
+      pending_tracks_count: pendingTracksCount,
+      auto_resume_enabled: autoResumeEnabled,
+      paused_at_iso: pausedAtIso,
+    };
+  }
+
+  function formatQuotaStageLabel(rawStage) {
+    const s = String(rawStage || '').trim().toLowerCase();
+    if (!s) return 'Checkpoint saved';
+    if (s.includes('stage_0') || s === 's0_init' || s === 'init') return 'Init';
+    if (s.includes('stage_1') || s.includes('director') || s.includes('ground') || s === 'prep') return 'Prep';
+    if (s.includes('stage_2_semi') || s.includes('semi') || s.includes('group')) return 'Groups';
+    if (s.includes('stage_2_synth') || s.includes('synth') || s.includes('champion') || s.includes('finale') || s.includes('visual_ab')) return 'Champion';
+    if (s.includes('stage_2') || s.includes('compete') || s.includes('tournoi') || s.includes('track')) return 'Tracks';
+    if (s.includes('improve') || s.includes('revision')) return 'Revision';
+    if (s.includes('stage_3') || s.includes('jury') || s.includes('judge')) return 'Jury';
+    const pretty = stripLongDashes(s.replace(/[_-]+/g, ' ')).trim();
+    return pretty ? pretty.charAt(0).toUpperCase() + pretty.slice(1) : 'Checkpoint saved';
+  }
+
+  function formatQuotaResumeEta(quotaPause, nowMs = Date.now()) {
+    if (!quotaPause || typeof quotaPause !== 'object') {
+      return { shortLabel: '', clockLabel: 'Waiting for quota reset', remainingS: null, targetClock: '' };
+    }
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const resumeMs = quotaPause.resume_at_iso ? Date.parse(quotaPause.resume_at_iso) : NaN;
+    const pausedMs = quotaPause.paused_at_iso ? Date.parse(quotaPause.paused_at_iso) : NaN;
+    const rawAfterS =
+      quotaPause.resume_after_s !== null &&
+      quotaPause.resume_after_s !== undefined &&
+      quotaPause.resume_after_s !== ''
+        ? Number(quotaPause.resume_after_s)
+        : NaN;
+
+    let targetMs = NaN;
+    let remainingS = null;
+    if (Number.isFinite(resumeMs)) {
+      targetMs = resumeMs;
+      remainingS = Math.max(0, Math.ceil((resumeMs - now) / 1000));
+    } else if (Number.isFinite(rawAfterS) && rawAfterS >= 0) {
+      if (Number.isFinite(pausedMs)) {
+        targetMs = pausedMs + rawAfterS * 1000;
+        remainingS = Math.max(0, Math.ceil((targetMs - now) / 1000));
+      } else {
+        remainingS = Math.round(rawAfterS);
+      }
+    }
+
+    const targetClock = Number.isFinite(targetMs) ? formatClockHHMM(targetMs) : '';
+    const autoResume = quotaPause.auto_resume_enabled !== false;
+
+    if (remainingS === null) {
+      const pausedClk = Number.isFinite(pausedMs) ? formatClockHHMM(pausedMs) : '';
+      return {
+        shortLabel: '',
+        clockLabel: pausedClk ? `${pausedClk} · Waiting for quota reset` : 'Waiting for quota reset',
+        remainingS: null,
+        targetClock: '',
+      };
+    }
+
+    if (remainingS <= 0) {
+      return {
+        shortLabel: autoResume ? 'Soon' : 'Ready',
+        clockLabel: autoResume ? 'Resuming soon' : 'Quota window reached · Ready to resume',
+        remainingS: 0,
+        targetClock,
+      };
+    }
+
+    let durText = '';
+    if (remainingS >= 3600) {
+      const h = Math.floor(remainingS / 3600);
+      const m = Math.floor((remainingS % 3600) / 60);
+      durText = m > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${h}h`;
+    } else if (remainingS >= 60) {
+      const m = Math.floor(remainingS / 60);
+      const s = remainingS % 60;
+      durText = `${m}m ${String(s).padStart(2, '0')}s`;
+    } else {
+      durText = `${remainingS}s`;
+    }
+
+    const prefix = autoResume ? 'Resumes in' : 'Resets in';
+    return {
+      shortLabel: durText,
+      clockLabel: targetClock ? `${prefix} ${durText} · ${targetClock}` : `${prefix} ${durText}`,
+      remainingS,
+      targetClock,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // 1A: SINGLE-SURFACE APPLE DYNAMIC ISLAND BELOW TABS
   // Single elevated capsule morphs on hover/focus with instant 0ms collapse
@@ -1697,6 +1867,90 @@
       const cut = sp >= Math.floor(maxLen * 0.55) ? slice.slice(0, sp) : slice;
       return `${cut.replace(/[\s,;:\-(["']+$/, '')}…`;
     };
+
+    const pausedQuota = snap?.status === 'paused_quota';
+    const quotaPause = pausedQuota ? normalizeUiQuotaPause(snap) : null;
+    if (pausedQuota && quotaPause) {
+      const nowMs = opts && Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+      const eta = formatQuotaResumeEta(quotaPause, nowMs);
+      const stageLabel = formatQuotaStageLabel(quotaPause.paused_stage);
+      const completedCount = quotaPause.completed_tracks_count;
+      const pendingCount = quotaPause.pending_tracks_count;
+      const trackParts = [];
+      if (completedCount > 0 || pendingCount > 0) {
+        trackParts.push(`${completedCount} done`);
+        trackParts.push(`${pendingCount} pending`);
+      }
+      const metaParts = [stageLabel];
+      if (trackParts.length > 0) metaParts.push(trackParts.join(' · '));
+      if (quotaPause.quota_wait_attempts > 1) metaParts.push(`Attempt ${quotaPause.quota_wait_attempts}`);
+      const finalMeta = metaParts.join(' · ');
+
+      const cleanReason = quotaPause.quota_reason || 'Provider quota limit reached';
+      const hasSavedMention = /\b(?:checkpoint|saved|preserved|resume)\b/i.test(cleanReason);
+      const finalDetail = cleanCopy(
+        hasSavedMention
+          ? cleanReason
+          : `${cleanReason.replace(/\.+$/, '')}. Checkpoint saved; completed tracks stay intact.`,
+        180
+      );
+
+      const mascot =
+        typeof packMascot === 'function'
+          ? packMascot('directeur', 'var(--ar-tile-sleep)', 'Orchestrator', true)
+          : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-sleep)', shortRole: 'Orchestrator' };
+      const mediaSig = `${mascot.videoSrc || mascot.src || ''}|${mascot.key || ''}|${mascot.tile || ''}`;
+      const cueText = quotaPause.auto_resume_enabled === false ? 'Manual resume' : 'Auto-resume';
+      const actionTitle = 'Paused for quota reset';
+      const compactLabel = 'Quota paused';
+      const ariaLabel = `${actionTitle}. ${eta.clockLabel}`;
+      const signature = [
+        '1',
+        'paused_quota',
+        quotaPause.paused_stage,
+        cleanReason,
+        quotaPause.resume_at_iso,
+        String(quotaPause.resume_after_s ?? ''),
+        String(quotaPause.quota_wait_attempts),
+        String(completedCount),
+        String(pendingCount),
+        quotaPause.auto_resume_enabled ? '1' : '0',
+        mediaSig,
+        finalMeta,
+        finalDetail,
+      ].join('|');
+
+      return {
+        isLive: true,
+        pausedQuota: true,
+        quotaPause,
+        needsUser: false,
+        needsUserCount: 0,
+        needsUserReason: '',
+        renderReady: false,
+        renderRevision: '',
+        agent: null,
+        agentId: '',
+        agentKey: 'quota_pause',
+        role: 'Orchestrator',
+        stage: stageLabel,
+        mascot,
+        mediaSig,
+        compactLabel,
+        actionLabel: '',
+        activeCount: 0,
+        compactCountText: eta.shortLabel,
+        activeBadgeText: eta.shortLabel ? `· ${eta.shortLabel}` : '· Quota paused',
+        actionTitle,
+        title: actionTitle,
+        meta: finalMeta,
+        detail: finalDetail,
+        clock: eta.clockLabel,
+        cueText,
+        ariaLabel,
+        signature,
+      };
+    }
 
     const looksRawPathOrCmd = (s) =>
       /^[A-Za-z]:\\/.test(s) ||
@@ -2035,6 +2289,8 @@
 
     return {
       isLive,
+      pausedQuota: false,
+      quotaPause: null,
       needsUser,
       needsUserCount,
       needsUserReason,
@@ -2557,7 +2813,7 @@
         cancelFocusEnterTimer();
         state.focusPointerInside = false;
         state.focusViaPointer = false;
-        island.classList.remove('is-needs-you', 'is-render-ready');
+        island.classList.remove('is-needs-you', 'is-render-ready', 'is-paused-quota');
         setFocusIslandExpanded(false, { instantTitle: true });
         if (document.activeElement === island || (document.activeElement && island.contains(document.activeElement))) {
           island.blur();
@@ -2580,10 +2836,67 @@
     $('appShell')?.classList.remove('hidden');
     const runningAgents = (state.snap.agents || []).filter((a) => a && !a.is_planned && a.status === 'running');
     const needsUserCount = getNeedsUserCount(state.snap);
+    const isPausedQuota = state.snap.status === 'paused_quota';
     const isLiveNow =
       state.snap.status !== 'cancelled' &&
-      (needsUserCount > 0 || state.snap.status === 'running' || runningAgents.length > 0);
+      (isPausedQuota || needsUserCount > 0 || state.snap.status === 'running' || runningAgents.length > 0);
     setFocusIslandOpen(isLiveNow);
+    syncQuotaEtaTimer();
+  }
+
+  let quotaEtaTimerId = 0;
+
+  function stopQuotaEtaTimer() {
+    if (quotaEtaTimerId) {
+      clearInterval(quotaEtaTimerId);
+      quotaEtaTimerId = 0;
+    }
+  }
+
+  function updateQuotaEtaDisplay() {
+    if (!state.snap || state.snap.status !== 'paused_quota') {
+      stopQuotaEtaTimer();
+      return;
+    }
+    const qp = normalizeUiQuotaPause(state.snap);
+    if (!qp) return;
+    const eta = formatQuotaResumeEta(qp, Date.now());
+    const clkEl = $('focusClock');
+    if (clkEl && clkEl.textContent !== eta.clockLabel) {
+      clkEl.textContent = eta.clockLabel;
+    }
+    const badgeEl = $('focusActiveBadge');
+    if (badgeEl) {
+      const nextBadge = eta.shortLabel || '';
+      if (badgeEl.textContent !== nextBadge) {
+        badgeEl.textContent = nextBadge;
+        badgeEl.classList.toggle('hidden', !nextBadge);
+        badgeEl.setAttribute('aria-hidden', String(!nextBadge));
+      }
+    }
+    if (state.displayedFocusPayload && state.displayedFocusPayload.pausedQuota) {
+      state.displayedFocusPayload = {
+        ...state.displayedFocusPayload,
+        clock: eta.clockLabel,
+        compactCountText: eta.shortLabel,
+      };
+    }
+  }
+
+  function syncQuotaEtaTimer() {
+    const qp = state.snap?.status === 'paused_quota' ? normalizeUiQuotaPause(state.snap) : null;
+    const hasTarget = Boolean(
+      qp &&
+        ((qp.resume_at_iso && Number.isFinite(Date.parse(qp.resume_at_iso))) ||
+          (qp.resume_after_s !== null && qp.paused_at_iso && Number.isFinite(Date.parse(qp.paused_at_iso))))
+    );
+    if (!hasTarget || isHidden()) {
+      stopQuotaEtaTimer();
+      return;
+    }
+    if (!quotaEtaTimerId) {
+      quotaEtaTimerId = setInterval(updateQuotaEtaDisplay, 1000);
+    }
   }
 
   function commitFocusIslandPayload(payload, meta = {}) {
@@ -2596,8 +2909,9 @@
     if (islandEl) {
       islandEl.removeAttribute('title');
       islandEl.setAttribute('aria-label', payload.ariaLabel);
-      islandEl.classList.toggle('is-needs-you', Boolean(payload.needsUser));
-      islandEl.classList.toggle('is-render-ready', Boolean(payload.renderReady && !payload.needsUser));
+      islandEl.classList.toggle('is-needs-you', Boolean(payload.needsUser && !payload.pausedQuota));
+      islandEl.classList.toggle('is-render-ready', Boolean(payload.renderReady && !payload.needsUser && !payload.pausedQuota));
+      islandEl.classList.toggle('is-paused-quota', Boolean(payload.pausedQuota));
       if (payload.agentId) islandEl.dataset.agentId = payload.agentId;
       else delete islandEl.dataset.agentId;
     }
@@ -2647,19 +2961,25 @@
     }
     const cueEl = $('focusNeedsCue');
     if (cueEl) {
-      const cueText = payload.needsUser
-        ? 'Open chat'
-        : payload.renderReady
-          ? 'Open Jury'
-          : '';
+      const isNavCue = Boolean(!payload.pausedQuota && (payload.needsUser || payload.renderReady));
+      const cueText = payload.pausedQuota
+        ? payload.cueText || (payload.quotaPause?.auto_resume_enabled === false ? 'Manual resume' : 'Auto-resume')
+        : payload.needsUser
+          ? 'Open chat'
+          : payload.renderReady
+            ? 'Open Jury'
+            : '';
+      const cueSig = cueText ? `${isNavCue ? 'nav' : 'info'}:${cueText}` : '';
       if (!cueText) {
         if (cueEl.dataset.cueText || cueEl.innerHTML) {
           cueEl.innerHTML = '';
           delete cueEl.dataset.cueText;
         }
-      } else if (cueEl.dataset.cueText !== cueText) {
-        cueEl.dataset.cueText = cueText;
-        cueEl.innerHTML = `<span>${esc(cueText)}</span><svg class="focus-action-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M6 3.5L10.5 8L6 12.5"/></svg>`;
+      } else if (cueEl.dataset.cueText !== cueSig) {
+        cueEl.dataset.cueText = cueSig;
+        cueEl.innerHTML = isNavCue
+          ? `<span>${esc(cueText)}</span><svg class="focus-action-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M6 3.5L10.5 8L6 12.5"/></svg>`
+          : `<span>${esc(cueText)}</span>`;
       }
     }
 
@@ -2686,6 +3006,15 @@
       if (clkEl && clkEl.textContent !== payload.clock) {
         clkEl.textContent = payload.clock;
       }
+      const badgeEl = $('focusActiveBadge');
+      if (badgeEl) {
+        const badgeText = payload.compactCountText || '';
+        if (badgeEl.textContent !== badgeText) {
+          badgeEl.textContent = badgeText;
+          badgeEl.classList.toggle('hidden', !badgeText);
+          badgeEl.setAttribute('aria-hidden', String(!badgeText));
+        }
+      }
     }
 
     const urgentNeedsTransition = Boolean(
@@ -2695,10 +3024,13 @@
     const renderReadyTransition =
       Boolean(payload.renderReady) !== Boolean(schedState.committedPayload?.renderReady) ||
       Boolean(payload.renderReady && schedState.committedPayload?.renderRevision !== payload.renderRevision);
+    const pausedQuotaTransition =
+      Boolean(payload.pausedQuota) !== Boolean(schedState.committedPayload?.pausedQuota);
     focusScheduler.push(
       payload,
-      urgentNeedsTransition || renderReadyTransition ? { force: true } : undefined
+      urgentNeedsTransition || renderReadyTransition || pausedQuotaTransition ? { force: true } : undefined
     );
+    syncQuotaEtaTimer();
   }
 
   function openFocusIslandAgent() {
@@ -2707,6 +3039,15 @@
       (typeof focusScheduler !== 'undefined' && focusScheduler?.getState
         ? focusScheduler.getState().committedPayload
         : null);
+    if (activePayload?.pausedQuota) {
+      if (state.tab !== 'overview') {
+        setTab('overview');
+        setFocusIslandExpanded(false);
+      } else {
+        setFocusIslandExpanded(!state.focusExpanded);
+      }
+      return;
+    }
     if (activePayload?.renderReady && !activePayload?.needsUser) {
       if (activePayload.renderRevision) {
         state.seenFinalRenderRev = activePayload.renderRevision;
@@ -2795,10 +3136,11 @@
 
     const normalizeStatus = (s) => String(s || '').trim().toLowerCase();
     const isCompletedStatus = (snap, st) =>
-      st === 'done' || st === 'approved' || (st !== 'running' && st !== 'cancelled' && Boolean(snap?.approved));
+      st === 'done' || st === 'approved' || (st !== 'running' && st !== 'cancelled' && st !== 'paused_quota' && Boolean(snap?.approved));
     const agentNeedKey = (ag) => String(ag?.id || ag?.conversation_id || ag?.role || '').trim();
     const extractNeedsAgents = (snap) => {
-      if (!snap || typeof snap !== 'object' || normalizeStatus(snap.status) === 'cancelled') return [];
+      const st = normalizeStatus(snap?.status);
+      if (!snap || typeof snap !== 'object' || st === 'cancelled' || st === 'paused_quota') return [];
       const list = Array.isArray(snap.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
       return list.filter((a) => Boolean(a.needs_user));
     };
@@ -2992,9 +3334,19 @@
     const stEl = $('liveStatus');
     const st = snap.status || '';
     stEl.classList.toggle('is-running', st === 'running');
+    stEl.classList.toggle('is-paused-quota', st === 'paused_quota');
     stEl.classList.toggle('is-done', st === 'done');
     stEl.classList.toggle('is-cancelled', st === 'cancelled');
-    const nextLiveLbl = st === 'running' ? 'Live' : st === 'done' ? 'Done' : st === 'cancelled' ? 'Cancelled' : 'Idle';
+    const nextLiveLbl =
+      st === 'running'
+        ? 'Live'
+        : st === 'paused_quota'
+          ? 'Quota paused'
+          : st === 'done'
+            ? 'Done'
+            : st === 'cancelled'
+              ? 'Cancelled'
+              : 'Idle';
     const liveLblEl = $('liveLabel');
     if (liveLblEl && liveLblEl.textContent !== nextLiveLbl) liveLblEl.textContent = nextLiveLbl;
 
@@ -3753,7 +4105,9 @@
           ? '<span class="row-time">Pending</span>'
           : !isWorking && !needsUser && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running') && !clk
             ? '<span class="row-time">Cancelled</span>'
-            : clk
+            : !isWorking && !needsUser && snap.status === 'paused_quota' && (ag.status === 'paused' || ag.status === 'running') && !clk
+              ? '<span class="row-time">Paused</span>'
+              : clk
               ? `<span class="row-time tnum">${esc(clk)}</span>`
               : ag.duration_s
                 ? `<span class="card-sub tnum">${Math.round(ag.duration_s)}s</span>`
@@ -4018,7 +4372,9 @@
               ? '<span class="row-time">Pending</span>'
               : !needsUser && snap.status === 'cancelled' && (ag.status === 'paused' || ag.status === 'running')
                 ? '<span class="row-time">Cancelled</span>'
-                : clk
+                : !needsUser && snap.status === 'paused_quota' && (ag.status === 'paused' || ag.status === 'running')
+                  ? '<span class="row-time">Paused</span>'
+                  : clk
                   ? `<span class="row-time tnum">${esc(clk)}</span>`
                   : ag.duration_s
                     ? `<span class="row-time tnum">${Math.round(ag.duration_s)}s</span>`
@@ -4206,7 +4562,9 @@
       const waitMsg =
         snap.status === 'cancelled'
           ? 'Run cancelled. Start a new request to launch agents again.'
-          : 'No active sub-agents right now. They will appear here live as soon as they launch.';
+          : snap.status === 'paused_quota'
+            ? 'Paused for quota reset. Saved tracks stay intact and execution will resume cleanly.'
+            : 'No active sub-agents right now. They will appear here live as soon as they launch.';
       parts.push(`
         <section class="group-block" data-group="empty-subagents">
           <h3 class="group-label"><span>Active agents</span><em class="tnum">0</em></h3>
@@ -5470,7 +5828,7 @@
 
   function isJuryChatCurrentlyOpen(snap) {
     if (!snap || typeof snap !== 'object') return false;
-    if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled') return false;
+    if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled' || snap.status === 'paused_quota') return false;
     return snap.jury_chat_open === true && snap.final_render?.ready === true;
   }
 
@@ -5971,7 +6329,11 @@
         snap.current_run_jury_done === false ||
         snap.best_min_score == null);
     const pendingLabel =
-      snap.status === 'running' ? 'Pending' : 'No jury yet';
+      snap.status === 'running'
+        ? 'Pending'
+        : snap.status === 'paused_quota'
+          ? 'Quota paused'
+          : 'No jury yet';
 
     const curveModel = computeJuryQualityModel(
       exps,
@@ -6028,6 +6390,7 @@
           .map((ag) => {
             const isWorking = isAgentActivelyRunning(ag, snap);
             const isCancelledJudge = snap.status === 'cancelled' && !isWorking && ag.status !== 'done';
+            const isPausedQuotaJudge = snap.status === 'paused_quota' && !isWorking && ag.status !== 'done';
             const roleLow = String(ag.role || '').toLowerCase();
             const partial = livePartials.find((p) => {
               const pLow = String(p.judge || '').toLowerCase();
@@ -6041,9 +6404,11 @@
                 ? explainAgentMessage(ag, snap)
                 : isCancelledJudge
                   ? 'Stopped when run was cancelled.'
-                  : ag.status === 'done'
-                    ? 'Evaluation submitted; waiting for peer judge to finalize round.'
-                    : 'Waiting for the Champion build before starting evaluation.';
+                  : isPausedQuotaJudge
+                    ? 'Paused for quota reset; will continue after resume.'
+                    : ag.status === 'done'
+                      ? 'Evaluation submitted; waiting for peer judge to finalize round.'
+                      : 'Waiting for the Champion build before starting evaluation.';
             const partialTone = partial ? verdictTone(partial, target) : '';
             const rightBadge = partial
               ? `<span class="row-score ${partialTone} tnum">${esc(partial.score)}/100</span>`
@@ -6051,9 +6416,11 @@
                 ? '<span class="row-state-live">Live</span>'
                 : isCancelledJudge
                   ? '<span class="row-time">Cancelled</span>'
-                  : ag.status === 'done'
-                    ? '<span class="row-time">Done</span>'
-                    : '<span class="row-time">Pending</span>';
+                  : isPausedQuotaJudge
+                    ? '<span class="row-time">Paused</span>'
+                    : ag.status === 'done'
+                      ? '<span class="row-time">Done</span>'
+                      : '<span class="row-time">Pending</span>';
             const dotCls = partial ? partialTone : isWorking || ag.status === 'done' ? 'ok' : '';
             return `
               <article class="tl-item">
@@ -6080,9 +6447,11 @@
         tlHtml =
           snap.status === 'cancelled'
             ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run cancelled before Jury evaluation.</div>'
-            : snap.status === 'done' && snap.current_run_jury_done === false
-              ? '<div id="juryEmptyState" class="wait-card jury-empty-state">No Jury evaluation ran for this request.</div>'
-              : '<div id="juryEmptyState" class="wait-card jury-empty-state">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
+            : snap.status === 'paused_quota'
+              ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run paused for quota reset. Jury evaluation will continue automatically after resume.</div>'
+              : snap.status === 'done' && snap.current_run_jury_done === false
+                ? '<div id="juryEmptyState" class="wait-card jury-empty-state">No Jury evaluation ran for this request.</div>'
+                : '<div id="juryEmptyState" class="wait-card jury-empty-state">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
       }
     } else {
       tlHtml = verdicts
@@ -6181,6 +6550,7 @@
       skel.setAttribute('aria-busy', 'false');
     }
     closeRenderLightbox(false);
+    stopQuotaEtaTimer();
     setFocusIslandOpen(false);
     setGoalCardOpen(false, { instant: true });
     setHeroCardOpen(false, { instant: true });
@@ -6891,6 +7261,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       cancelFocusEnterTimer();
+      stopQuotaEtaTimer();
       state.focusPointerInside = false;
       if (state.focusExpanded) setFocusIslandExpanded(false);
       scheduleAdaptivePoll(false);
@@ -6899,6 +7270,8 @@
     bgNotifier.onFocus();
     refresh(false);
     syncVisibleVideos();
+    updateQuotaEtaDisplay();
+    syncQuotaEtaTimer();
     scheduleAdaptivePoll(true);
   });
 
@@ -6989,6 +7362,7 @@
           pollTimerId = 0;
         }
         stopSseSubscription();
+        stopQuotaEtaTimer();
         cancelFocusEnterTimer();
         focusScheduler.cancel();
         if (graphCtrl?.destroy) graphCtrl.destroy();
@@ -7033,6 +7407,7 @@
     resolveOverviewHeroScore,
     canShowOverviewHero,
     buildFocusIslandPayload,
+    formatQuotaResumeEta,
     createFocusCrossfadeScheduler,
     applyFocusCrossfade,
     createBackgroundNotifier,

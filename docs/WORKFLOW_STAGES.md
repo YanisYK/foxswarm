@@ -1,6 +1,6 @@
 # FoxSwarm Workflow Stages
 
-This guide documents the end-to-end execution lifecycle of `skills/foxswarm/scripts/foxswarm_workflow.py` and `skills/foxswarm/scripts/foxswarm_core.py`, covering every stage from Stage 0 ecosystem auto-discovery through Stage 3 independent Jury verification, all 7 built-in studio profiles, and every supported `run_workflow` argument.
+This guide documents the end-to-end execution lifecycle of `skills/foxswarm/scripts/foxswarm_workflow.py`, `skills/foxswarm/scripts/foxswarm_core.py`, `skills/foxswarm/scripts/foxswarm_quota.py`, and `skills/foxswarm/scripts/foxswarm_resume.py`, covering every stage from Stage 0 ecosystem auto-discovery through Stage 3 independent Jury verification, Quota-Wait Auto-Resume and checkpointing, all 7 built-in studio profiles, and every supported `run_workflow` argument.
 
 ---
 
@@ -48,8 +48,8 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | Stage 0 | Deterministic Python engine (`0` LLM tokens) | None | Pre-run Git tree snapshot (overlapped with Stage 1) | `run_started` |
 | Stage 1 | Creative Director + per-studio Grounders | `inherit` (Director), `flash` (Grounders) | `phase_completed: "stage_1"` | `phase_started`, `goal_updated`, `plan_ready` |
-| Stage 2 | Focused 1-Specialist (direct to Stage 3) or Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `ab_decision` |
-| Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `final_render_ready`, `preflight_done`, `round_judged`, `run_finished` (+ `jury_notes.jsonl` injection) |
+| Stage 2 | Focused 1-Specialist (direct to Stage 3) or Parallel Builders/Specialists -> Group Synth -> Lead Integrator -> optional Visual A/B | `inherit` (`research` type on `stage_2_semi`) | `phase_completed: "stage_2"` + incremental track checkpoints | `wave_progress`, `agent_started`/`finished`, `followup_injected`, `quota_paused`/`quota_resumed`, `ab_decision` |
+| Stage 3 | 0-Token Probes -> 1 to N Independent Judges -> Vision-First Improver | `inherit` (Tech Judge / Improver), `devil_model` (Benchmark Judges) | `phase_completed: "stage_3_round_<n>"` | `final_render_ready`, `preflight_done`, `round_judged`, `quota_paused`/`quota_resumed`, `run_finished` (+ `jury_notes.jsonl` injection) |
 
 ---
 
@@ -283,6 +283,64 @@ After Stage 3 exits and `final_approved` is evaluated (so unapproved or failed r
 
 ---
 
+## Quota-Wait Auto-Resume & Checkpointing
+
+Long multi-agent runs can hit Antigravity's 5-hour usage/quota window mid-execution. FoxSwarm handles quota exhaustion using pure Python 3 stdlib logic (`skills/foxswarm/scripts/foxswarm_quota.py` and `skills/foxswarm/scripts/foxswarm_resume.py`) with zero undocumented local ports, zero quota-bypass tricks, and zero wasted rework on resume.
+
+### 1. Quota Error Classification and Reset Delay Parsing
+
+- **Strict Classification (`is_quota_or_rate_limit_error`)**: Accurately identifies `RESOURCE_EXHAUSTED`, HTTP `429`, `"quota"`, `"usage limit"`, `"rate limit"`, `"resets in"`, `"try again in"`, and `"too many requests"` while rejecting ordinary syntax errors, runtime exceptions, and unit-test tracebacks.
+- **Reset Window Parsing (`parse_quota_reset_delay_s`)**: Parses RFC 9110 `Retry-After` headers, relative durations (`"2h 15m"`, `"45m"`, `"300s"`), ISO-8601 timestamps, and clock reset times, appends a `30s` safety buffer (`buffer_s=30`), clamps between `30s` and `21600s` (6 hours), and falls back gracefully to bounded backoff (`default_wait_s=900`) when no explicit reset time is reported.
+- **Reason Hygiene (`sanitize_quota_reason`)**: Scrubs secrets, PII, personal paths, and long dashes (max `240` chars) before persisting checkpoints or emitting live telemetry.
+
+### 2. Atomic Checkpointing, SHA-256 Verification, and Exact Resume
+
+Whenever a stage or track pauses for quota (and incrementally as Stage 2 tracks finish), FoxSwarm writes atomic checkpoints (temp file + `os.replace`, UTF-8 without BOM) to both `<run_dir>/arena_state.json` and `<run_dir>/resume_checkpoint.json`:
+
+| Field | Purpose |
+| --- | --- |
+| `status` | Set to `"paused_quota"` while awaiting quota reset (restored to `"running"` on resume and `"done"` on finish). |
+| `paused_stage` / `current_round` | Exact stage (`stage_1`, `stage_2`, `stage_3`) and Stage 3 round index to resume from. |
+| `completed_tracks` | Verified completed track records (`index`, `angle_name`, `file_path`, `sha256`, `size_bytes`, `summary`) computed via `compute_file_sha256()`. |
+| `pending_tracks` | Unfinished tracks (`index`, `angle_name`, `owned_scope`) scheduled to execute on resume. |
+| `completed_groups` | Verified intermediate 8-10 synthesis groups (`pass`, `group_idx`, `file_path`, `sha256`, `size_bytes`). |
+| `best_git_tree` | Preserved Git tree snapshot hash so kept Stage 2/3 workspace progress is never lost. |
+| `quota_reason`, `resume_at_iso`, `resume_after_s`, `quota_wait_attempts` | Sanitized pause reason, UTC ISO-8601 target resume timestamp, wait duration, and cycle counter (also mirrored inside nested `quota_pause` metadata). |
+| `resume_args` | Ready-to-invoke `run_workflow` `Args` dictionary containing `resume_run_id` and `task`. |
+
+Key safety guarantees on pause and resume:
+- **Zero Duplicate Work (`resume_run_id`)**: Restores the Stage 1 brief, validates every recorded `tracks/track_X.md` file on disk via `verify_completed_tracks()` (SHA-256 + size check), skips all verified completed tracks, and dispatches ONLY `pending_tracks` from the exact `paused_stage` / `current_round`.
+- **Lease-Preserving Rollback Isolation**: `QuotaExhaustedError` pauses never trigger destructive workspace rollback (`restore_git_tree` / `restore_workspace_files`), keeping verified edits and `best_git_tree` intact on disk.
+- **Run Pruning Protection**: `prune_old_runs()` protects `paused_quota` run directories from automatic eviction while waiting for quota reset.
+
+### 3. Wave-Coordinated 0-Token Waiting and Live Monitor State
+
+- **Cooperative 0-Token Wait (`wait_for_quota_reset_async`)**: With default `quota_auto_resume=True`, `quota_max_wait_minutes=330` (5.5 hours covering Antigravity's full 5-hour quota window), `quota_max_wait_cycles=3`, and `quota_poll_seconds=5`, FoxSwarm sleeps silently in cancellable `5s` `asyncio.sleep` slices consuming `0` LLM tokens. Concurrent quota failures across a parallel Stage 2 wave coordinate into one shared wait cycle instead of redundant per-agent sleeps.
+- **Cancel Sentinel & Live Telemetry**: Every `5s` slice checks `is_run_cancelled_sentinel()` and live user steering, updates remaining ETA in `arena_state.json`, and streams `quota_paused` and `quota_resumed` events to `live_events.jsonl` (updating `latest_run.json` status cleanly across `running -> paused_quota -> running -> done`).
+- **Sidecar & MCP App Observability**: `shared/backend_core.mjs` (`extractQuotaPauseInfo`) preserves `status: "paused_quota"` (immune to anti-zombie failure downgrade) and surfaces `quota_pause` metadata so `#liveStatus` (`.live-pill.is-paused-quota`, `"Quota paused"`) and the monochrome Option C Dynamic Island (`#focusIsland.is-paused-quota`, semantic `--warn` dot + live `tabular-nums` ETA countdown from `resume_at_iso`) render cleanly in both dark and light themes.
+
+### 4. Graceful Handoff and Native Antigravity `schedule` Tool
+
+When `quota_auto_resume=False` or when `quota_max_wait_minutes` / `quota_max_wait_cycles` is exceeded, `foxswarm_workflow.py` preserves all verified tracks and workspace progress (no rollback), emits `run_finished` with `data.status="paused_quota"` (`approved: False`), and prints the structured JSON payload produced by `build_paused_quota_handoff()`:
+- Top-level fields: `status` (`"paused_quota"`), `approved` (`False`), `run_id`, `resume_run_id`, `paused_stage`, `quota_reason`, `resume_after_s`, `resume_at_iso`, `quota_wait_attempts`, `completed_tracks`, `pending_tracks`, `completed_groups`, `current_round`, `best_git_tree`, `resume_args`, `schedule_tool_call` (`{"DurationSeconds": <int>, "Prompt": "<resume prompt>"}`), and `resume_cli_command`.
+- The parent Antigravity orchestrator can pass `schedule_tool_call` directly into Antigravity's native `schedule(DurationSeconds=..., Prompt=...)` tool so the conversation wakes automatically after quota reset and invokes `run_workflow` with `resume_args`.
+
+### 5. Standalone Zero-Token Resume CLI (`foxswarm_resume.py`)
+
+`skills/foxswarm/scripts/foxswarm_resume.py` is a hardened pure-stdlib CLI (`argparse`, zero `shell=True`/`eval`/`exec`, strict `^[A-Za-z0-9_.-]{3,160}$` `run_id` validation, and path-traversal/symlink rejection):
+
+| Flag | Behavior |
+| --- | --- |
+| `--list-paused` | Lists all `paused_quota` runs in `--runs-dir` with resume ETA and track counts. |
+| `--status --run-id <id>` | Validates `resume_checkpoint.json`, verifies completed track SHA-256 digests, and runs optional read-only `git cat-file -t` verification (`shell=False`, `CREATE_NO_WINDOW`). |
+| `--export-args --run-id <id>` | Prints exact `resume_args` and `schedule_tool_call` JSON for `run_workflow` / native `schedule`. |
+| `--wait --run-id <id> [--poll-seconds 5]` | Waits silently at `0` tokens until `resume_at_iso` or cancel sentinel, re-validates checkpoint integrity, and outputs ready-to-run resume JSON. |
+| `--runs-dir <dir>`, `--poll-seconds <float>`, `--json` | Custom runs directory override, polling interval (default `5.0`, min `0.02`), and machine-readable stdout JSON. |
+
+Exit codes: `0` (ready / ok), `1` (error / corrupt checkpoint), `2` (cancelled via sentinel).
+
+---
+
 ## Studio Profiles Reference
 
 All 7 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.json` (`schema_version: "5.5"`, validated by `validate_studio_profiles()`). Global invariants enforce `zero_long_dashes_fr: true` and `silent_verification_only: true`.
@@ -403,13 +461,23 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 | `agent_watchdog_poll_s` | `float \| None` | `10.0` | Overrides transcript progress polling interval (seconds). |
 | `recover_on_stall` | `bool` | `True` | Launches 1 focused recovery retry (`0.75x` timeouts) when a worker hits `AgentStallError`. |
 
+### Quota-Wait Auto-Resume Controls
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `quota_auto_resume` | `bool` | `True` | Enables cooperative 0-token in-workflow waiting (`asyncio.sleep`) on Antigravity quota/rate-limit errors (`RESOURCE_EXHAUSTED`, HTTP `429`), resuming pending work automatically once quota resets. When `False`, exits cleanly with `status: "paused_quota"` and a native `schedule` handoff payload. |
+| `quota_max_wait_minutes` | `float` | `330` | Maximum in-workflow wait duration in minutes (`330` = 5.5 hours, covering Antigravity's full 5-hour quota window) before handing off cleanly with `status: "paused_quota"`. |
+| `quota_max_wait_cycles` | `int` | `3` | Maximum consecutive quota wait cycles allowed in one workflow invocation before exiting with a structured `paused_quota` handoff. |
+| `quota_poll_seconds` | `float` | `5` | Cancellable sleep slice interval in seconds used to check the cancel sentinel, poll live user steering, and refresh remaining ETA at 0 token cost. |
+| `quota_default_wait_seconds` | `int` | `900` | Fallback base wait duration in seconds (bounded backoff) when a quota error omits an explicit reset duration or timestamp. |
+
 ### Persistence, Resume, and Path Overrides
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `save_memory` | `bool` | `True` | On approved runs (`final_approved`), appends up to 3 verdict-leakage-checked durable Jury lessons into `~/.gemini/foxswarm/memory/lessons_learned.md` and records attribution events (`LESSON_ATTRIBUTION_MODE=auto`). |
-| `checkpoint_enabled` | `bool` | `True` | Persists atomic `arena_state.json` checkpoints after Stage 1, Stage 2, and each Stage 3 round. |
-| `resume_run_id` | `string \| None` | `None` | Resumes a prior run from its last saved `arena_state.json` checkpoint. |
+| `checkpoint_enabled` | `bool` | `True` | Persists atomic `arena_state.json` and `resume_checkpoint.json` checkpoints across Stage 1, incremental Stage 2 tracks, Stage 2 completion, and each Stage 3 round. |
+| `resume_run_id` | `string \| None` | `None` | Resumes a prior run from its saved `arena_state.json` and `resume_checkpoint.json`, restoring the Stage 1 brief, verifying SHA-256 digests on completed `tracks/track_X.md` files to skip finished work, and executing only pending tracks from the exact paused stage/round. |
 | `runs_dir` | `string` | `FOXSWARM_RUNS_DIR` | Custom directory for run checkpoints, events, briefs, tracks, and backups. |
 | `studio_profiles_path` | `string` | `studios/studio_profiles.json` | Custom studio profiles JSON file path. |
 | `foxswarm_core_path` (alias `arena_core_path`) | `string` | Auto-discovered | Explicit filesystem path to `foxswarm_core.py`. |
@@ -487,4 +555,31 @@ run_workflow(
         "model": "inherit",
     },
 )
+```
+
+### Resume a Quota-Paused Run (Workflow and Standalone CLI)
+
+```python
+run_workflow(
+    ScriptPath="<plugin-root>/skills/foxswarm/scripts/foxswarm_workflow.py",
+    Description="FoxSwarm: Resume quota-paused run",
+    Args={
+        "task": "<original task>",
+        "resume_run_id": "<paused_run_id>",
+        "quota_auto_resume": True,
+        "quota_max_wait_minutes": 330,
+        "quota_max_wait_cycles": 3,
+        "apply_to_workspace": True,
+        "git_safety": True,
+        "model": "inherit",
+    },
+)
+```
+
+```bash
+# List paused runs, inspect SHA-256 track integrity, export resume Args, or wait at 0 tokens
+python skills/foxswarm/scripts/foxswarm_resume.py --list-paused
+python skills/foxswarm/scripts/foxswarm_resume.py --status --run-id <paused_run_id>
+python skills/foxswarm/scripts/foxswarm_resume.py --export-args --run-id <paused_run_id>
+python skills/foxswarm/scripts/foxswarm_resume.py --wait --run-id <paused_run_id> --poll-seconds 5
 ```

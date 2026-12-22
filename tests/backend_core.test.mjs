@@ -10542,3 +10542,572 @@ describe('PR #35 Jury micro-finitions regressions', () => {
     }
   });
 });
+
+describe('FoxSwarm Issue #39: paused_quota backend, Dynamic Island & CSS/UI parity', () => {
+  const eq = assert.strictEqual;
+  const neq = assert.notStrictEqual;
+  const deq = assert.deepStrictEqual;
+  const ok = assert.ok;
+  const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+
+  const scanBalanced = (src, openIdx, openCh = '{', closeCh = '}') => {
+    let depth = 0, i = openIdx, quote = null, lc = false, bc = false, inRe = false, inCls = false, prev = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (lc) { if (ch === '\n') lc = false; i++; continue; }
+      if (bc) { if (ch === '*' && nx === '/') { bc = false; i += 2; continue; } i++; continue; }
+      if (inRe) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '[') inCls = true;
+        else if (ch === ']') inCls = false;
+        else if (ch === '/' && !inCls) { inRe = false; prev = '/'; }
+        i++; continue;
+      }
+      if (quote) { if (ch === '\\') { i += 2; continue; } if (ch === quote) { quote = null; prev = ch; } i++; continue; }
+      if (ch === '/' && nx === '/') { lc = true; i += 2; continue; }
+      if (ch === '/' && nx === '*') { bc = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prev)) { inRe = true; inCls = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i++; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) { depth--; if (depth === 0) return i + 1; }
+      if (!/\s/.test(ch)) prev = ch;
+      i++;
+    }
+    return -1;
+  };
+
+  const extractAppBundle = (appJs, roots) => {
+    const pick = (name) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(appJs);
+      if (!m) return null;
+      const pEnd = scanBalanced(appJs, m.index + m[0].length - 1, '(', ')');
+      const ob = pEnd > -1 ? appJs.indexOf('{', pEnd) : -1;
+      const end = ob > -1 ? scanBalanced(appJs, ob, '{', '}') : -1;
+      return end > ob ? appJs.slice(m.index, end) : null;
+    };
+    const seen = new Map();
+    const q = [...roots];
+    while (q.length) {
+      const n = q.shift();
+      if (seen.has(n)) continue;
+      const code = pick(n);
+      if (!code) continue;
+      seen.set(n, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const c = m[1];
+        if (!seen.has(c) && c !== n && !/^(?:render|mount|bind|init|poll|fetch|open|setTab|schedule|apply|sync)/i.test(c)) {
+          q.push(c);
+        }
+      }
+    }
+    return [...seen.values()].join('\n');
+  };
+
+  const parseCssRules = (cssText) => {
+    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+    const out = [];
+    const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+    for (let m; (m = ruleRe.exec(clean)); ) {
+      out.push({ selector: m[1].trim(), body: m[2] });
+    }
+    return out;
+  };
+
+  const extractCssRuleBodies = (css, selectorRe) => {
+    const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const out = [];
+    for (let m; (m = selectorRe.exec(clean)); ) {
+      const ob = m.index + m[0].length - 1;
+      let d = 1, i = ob + 1;
+      while (i < clean.length && d > 0) { if (clean[i] === '{') d++; else if (clean[i] === '}') d--; i++; }
+      out.push(clean.slice(ob + 1, i - 1));
+    }
+    return out.join('\n');
+  };
+
+  const makeQuotaPauseObj = (resumeAtIso, pausedAtIso, overrides = {}) => ({
+    paused_stage: 'stage_2_compete',
+    quota_reason: 'HTTP 429 quota exceeded. Waiting for quota reset.',
+    resume_at_iso: resumeAtIso,
+    resume_after_s: 900,
+    quota_wait_attempts: 1,
+    completed_tracks_count: 2,
+    pending_tracks_count: 1,
+    auto_resume_enabled: true,
+    paused_at_iso: pausedAtIso,
+    ...overrides,
+  });
+
+  const makeCanonicalCheckpoint = (runId, resumeAtIso, pausedAtIso, extra = {}) => {
+    const qp = makeQuotaPauseObj(resumeAtIso, pausedAtIso, extra.quota_pause || {});
+    return {
+      status: 'paused_quota',
+      run_id: runId,
+      paused_stage: qp.paused_stage,
+      completed_tracks: [
+        { index: 1, angle_name: 'Core', file_path: 'tracks/track_1.md', sha256: 'a'.repeat(64), size_bytes: 128, summary: 'Core complete' },
+        { index: 2, angle_name: 'Backend', file_path: 'tracks/track_2.md', sha256: 'b'.repeat(64), size_bytes: 164, summary: 'Backend complete' },
+      ],
+      pending_tracks: [{ index: 3, angle_name: 'UI', owned_scope: 'ui/app.js' }],
+      completed_groups: [],
+      current_round: 0,
+      best_git_tree: null,
+      quota_reason: qp.quota_reason,
+      resume_at_iso: qp.resume_at_iso,
+      resume_after_s: qp.resume_after_s,
+      quota_wait_attempts: qp.quota_wait_attempts,
+      resume_args: { resume_run_id: runId, task: 'Implement quota auto-resume' },
+      quota_pause: qp,
+      ...extra,
+    };
+  };
+
+  it('(a) parses paused_quota across extractQuotaPauseInfo, listRuns, buildRunSnapshot/getRunSnapshot, protects anti-zombie, and honors quota_resumed/run_finished precedence', () => {
+    eq(typeof core.extractQuotaPauseInfo, 'function', 'shared/backend_core.mjs must export extractQuotaPauseInfo');
+
+    const nowMs = Date.now();
+    const isoAt = (offsetSec) => new Date(nowMs + offsetSec * 1000).toISOString();
+    const resumeIso = isoAt(900);
+    const pausedIso = isoAt(-15);
+
+    // 1. Direct extractQuotaPauseInfo checks: non-paused -> null, active state, checkpoint-only runDir, quota_paused event
+    eq(core.extractQuotaPauseInfo({ status: 'running' }, [], null), null, 'running state with no quota info must return null');
+    eq(core.extractQuotaPauseInfo({ status: 'done' }, [], null), null, 'done state must return null');
+
+    const activeRunId = '20261222_050010_quota_active_a1';
+    const activeConvId = 'a3900001-1111-4222-8333-444455550001';
+    const activeDir = join(fakeRunsDir, activeRunId);
+    mkdirSync(activeDir, { recursive: true });
+    const ckpt = makeCanonicalCheckpoint(activeRunId, resumeIso, pausedIso, {
+      parent_conversation_id: activeConvId,
+      raw_task: 'Implement quota auto-resume cleanly',
+      created_at: isoAt(-60),
+      updated_at: pausedIso,
+    });
+    writeFileSync(join(activeDir, 'arena_state.json'), JSON.stringify(ckpt), 'utf8');
+    writeFileSync(join(activeDir, 'resume_checkpoint.json'), JSON.stringify(ckpt), 'utf8');
+
+    const directFromState = core.extractQuotaPauseInfo(ckpt, [], activeDir);
+    ok(directFromState, 'extractQuotaPauseInfo must extract metadata from paused_quota state');
+    eq(directFromState.paused_stage, 'stage_2_compete');
+    eq(directFromState.resume_at_iso, resumeIso);
+    eq(directFromState.completed_tracks_count, 2);
+    eq(directFromState.pending_tracks_count, 1);
+
+    const directFromDiskOnly = core.extractQuotaPauseInfo({}, [], activeDir);
+    ok(directFromDiskOnly, 'extractQuotaPauseInfo must fall back to resume_checkpoint.json in runDir');
+    eq(directFromDiskOnly.resume_at_iso, resumeIso);
+
+    const directFromEventOnly = core.extractQuotaPauseInfo(
+      { status: 'running' },
+      [{ ts: pausedIso, type: 'quota_paused', data: makeQuotaPauseObj(resumeIso, pausedIso) }],
+      null
+    );
+    ok(directFromEventOnly, 'extractQuotaPauseInfo must extract metadata from quota_paused event');
+    eq(directFromEventOnly.paused_stage, 'stage_2_compete');
+
+    const supersededDirect = core.extractQuotaPauseInfo(
+      { status: 'paused_quota' },
+      [
+        { ts: pausedIso, type: 'quota_paused', data: makeQuotaPauseObj(resumeIso, pausedIso) },
+        { ts: isoAt(5), type: 'quota_resumed', data: { paused_stage: 'stage_2_compete', waited_s: 20 } },
+      ],
+      null
+    );
+    eq(supersededDirect, null, 'extractQuotaPauseInfo must return null once superseded by newer quota_resumed');
+
+    // 2. listRuns() + getRunSnapshot() + buildRunSnapshot() for active paused_quota run
+    const evFile = join(activeDir, 'live_events.jsonl');
+    const pausedEvents = [
+      { ts: isoAt(-60), type: 'run_started', data: { parent_conversation_id: activeConvId, raw_task: 'Implement quota auto-resume cleanly', active_studios: ['code_strategy'], target_score: 93 } },
+      { ts: isoAt(-50), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Core' } },
+      { ts: isoAt(-30), type: 'agent_finished', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · Core', ok: true, duration_s: 20 } },
+      { ts: pausedIso, type: 'quota_paused', data: ckpt.quota_pause },
+    ];
+    writeFileSync(evFile, `${pausedEvents.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+
+    const listedActive = core.listRuns().find((r) => r.run_id === activeRunId);
+    ok(listedActive, 'listRuns() must include paused_quota run');
+    eq(listedActive.status, 'paused_quota');
+    ok(listedActive.quota_pause, 'listRuns() entry must expose quota_pause metadata');
+    eq(listedActive.quota_pause.resume_at_iso, resumeIso);
+
+    const snapActive = core.getRunSnapshot(activeRunId);
+    const snapshotsToVerify = [snapActive];
+    if (typeof core.buildRunSnapshot === 'function') {
+      const built = core.buildRunSnapshot(activeRunId);
+      if (built) snapshotsToVerify.push(built);
+    }
+
+    for (const s of snapshotsToVerify) {
+      eq(s.status, 'paused_quota', `snapshot ${s.run_id} must report status === paused_quota`);
+      ok(s.quota_pause, `snapshot ${s.run_id} must expose quota_pause metadata`);
+      eq(s.quota_pause.paused_stage, 'stage_2_compete');
+      eq(s.quota_pause.resume_at_iso, resumeIso);
+      eq(s.quota_pause.completed_tracks_count, 2);
+      eq(s.quota_pause.pending_tracks_count, 1);
+      const headline = s.live_headline_fr || s.live_bar?.live_headline_fr || s.live_bar?.headline_fr || '';
+      eq(headline, 'Paused for quota reset', 'paused_quota snapshot must emit live_headline_fr = Paused for quota reset');
+      eq(/[\u2013\u2014]/.test(String(s.quota_pause.quota_reason || '')), false);
+    }
+
+    // 3. Anti-zombie protection: 4-hour-old paused_quota run MUST stay paused_quota (never downgraded to failed/paused)
+    const staleRunId = '20261222_010000_quota_stale_protected';
+    const staleDir = join(fakeRunsDir, staleRunId);
+    mkdirSync(staleDir, { recursive: true });
+    const fourHoursAgoMs = nowMs - 4 * 3600 * 1000;
+    const staleIso = (sec) => new Date(fourHoursAgoMs + sec * 1000).toISOString();
+    const staleCkpt = makeCanonicalCheckpoint(staleRunId, isoAt(1800), staleIso(20), {
+      raw_task: 'Long quota reset overnight wait',
+      created_at: staleIso(0),
+      updated_at: staleIso(20),
+    });
+    const staleStatePath = join(staleDir, 'arena_state.json');
+    const staleCkptPath = join(staleDir, 'resume_checkpoint.json');
+    const staleEvPath = join(staleDir, 'live_events.jsonl');
+    writeFileSync(staleStatePath, JSON.stringify(staleCkpt), 'utf8');
+    writeFileSync(staleCkptPath, JSON.stringify(staleCkpt), 'utf8');
+    writeFileSync(
+      staleEvPath,
+      [
+        { ts: staleIso(0), type: 'run_started', data: { raw_task: 'Long quota reset overnight wait', active_studios: ['code_strategy'] } },
+        { ts: staleIso(5), type: 'agent_started', data: { agent_key: 's2_c1', stage_id: 'stage_2_compete_1', role: 'W1 · StaleGuard' } },
+        { ts: staleIso(20), type: 'quota_paused', data: staleCkpt.quota_pause },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    const staleDate = new Date(fourHoursAgoMs + 20_000);
+    for (const p of [staleStatePath, staleCkptPath, staleEvPath]) {
+      utimesSync(p, staleDate, staleDate);
+    }
+
+    const staleListed = core.listRuns().find((r) => r.run_id === staleRunId);
+    ok(staleListed, 'listRuns() must include stale paused_quota run');
+    eq(staleListed.status, 'paused_quota', 'anti-zombie must NOT downgrade stale paused_quota run in listRuns()');
+    const staleSnap = core.getRunSnapshot(staleRunId);
+    eq(staleSnap.status, 'paused_quota', 'anti-zombie must NOT downgrade stale paused_quota run in getRunSnapshot()');
+    const staleHeadline = staleSnap.live_headline_fr || staleSnap.live_bar?.live_headline_fr || staleSnap.live_bar?.headline_fr || '';
+    eq(staleHeadline, 'Paused for quota reset');
+
+    // 4. Newer quota_resumed supersedes earlier quota_paused (even if arena_state.json lags briefly) & invalidates ETag
+    const resumedIso = isoAt(5);
+    const resumedEvents = [
+      ...pausedEvents,
+      { ts: resumedIso, type: 'quota_resumed', data: { paused_stage: 'stage_2_compete', waited_s: 20, attempt: 1 } },
+      { ts: isoAt(6), type: 'agent_started', data: { agent_key: 's2_c3', stage_id: 'stage_2_compete_3', role: 'W3 · UI' } },
+    ];
+    writeFileSync(evFile, `${resumedEvents.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    const bumpDate = new Date(nowMs + 7000);
+    utimesSync(evFile, bumpDate, bumpDate);
+
+    const snapResumed = core.getRunSnapshot(activeRunId);
+    eq(snapResumed.status, 'running', 'newer quota_resumed event must supersede paused_quota and restore running status');
+    neq(snapResumed.etag, snapActive.etag, 'paused_quota -> running transition must invalidate snapshot ETag');
+    const listedResumed = core.listRuns().find((r) => r.run_id === activeRunId);
+    eq(listedResumed?.status, 'running', 'listRuns() must reflect quota_resumed transition to running');
+
+    const deltaResume = core.computeSnapshotDelta(snapActive, snapResumed);
+    ok(deltaResume && deltaResume.delta === true, 'delta must encode paused_quota -> running transition');
+    deq(core.applySnapshotDelta(snapActive, deltaResume), snapResumed);
+
+    // 5. Terminal events (done, cancelled, failed) and parent GOAL_CANCELLED strictly supersede paused_quota
+    const terminalCases = [
+      { id: '20261222_050020_quota_then_done', finishData: { best_min_score: 96 }, expected: 'done' },
+      { id: '20261222_050021_quota_then_cancel', finishData: { status: 'cancelled' }, expected: 'cancelled' },
+      { id: '20261222_050022_quota_then_fail', finishData: { status: 'failed', ok: false, error: 'Fatal error' }, expected: 'failed' },
+    ];
+    for (const tc of terminalCases) {
+      const dir = join(fakeRunsDir, tc.id);
+      mkdirSync(dir, { recursive: true });
+      const tcCkpt = makeCanonicalCheckpoint(tc.id, resumeIso, pausedIso);
+      writeFileSync(join(dir, 'arena_state.json'), JSON.stringify(tcCkpt), 'utf8');
+      writeFileSync(join(dir, 'resume_checkpoint.json'), JSON.stringify(tcCkpt), 'utf8');
+      writeFileSync(
+        join(dir, 'live_events.jsonl'),
+        [
+          { ts: isoAt(-40), type: 'run_started', data: { raw_task: `Precedence ${tc.expected}`, active_studios: ['code_strategy'] } },
+          { ts: pausedIso, type: 'quota_paused', data: tcCkpt.quota_pause },
+          { ts: isoAt(10), type: 'run_finished', data: tc.finishData },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n') + '\n',
+        'utf8'
+      );
+      eq(core.getRunSnapshot(tc.id).status, tc.expected, `run_finished (${tc.expected}) must supersede paused_quota`);
+      eq(core.listRuns().find((r) => r.run_id === tc.id)?.status, tc.expected, `listRuns() must honor terminal ${tc.expected} over paused_quota`);
+    }
+
+    // Parent transcript GOAL_CANCELLED must also supersede paused_quota
+    const cancelConv = 'a3900001-1111-4222-8333-444455550009';
+    const cancelQuotaId = '20261222_050025_quota_parent_cancel';
+    const cancelQuotaDir = join(fakeRunsDir, cancelQuotaId);
+    mkdirSync(cancelQuotaDir, { recursive: true });
+    const cancelCkpt = makeCanonicalCheckpoint(cancelQuotaId, resumeIso, pausedIso, {
+      parent_conversation_id: cancelConv,
+      created_at: isoAt(-40),
+      updated_at: pausedIso,
+    });
+    writeFileSync(join(cancelQuotaDir, 'arena_state.json'), JSON.stringify(cancelCkpt), 'utf8');
+    writeFileSync(join(cancelQuotaDir, 'resume_checkpoint.json'), JSON.stringify(cancelCkpt), 'utf8');
+    writeFileSync(
+      join(cancelQuotaDir, 'live_events.jsonl'),
+      [
+        { ts: isoAt(-40), type: 'run_started', data: { parent_conversation_id: cancelConv, raw_task: 'Parent cancelled while paused' } },
+        { ts: pausedIso, type: 'quota_paused', data: cancelCkpt.quota_pause },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+    writeTranscript(cancelConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: isoAt(-45), content: '<USER_REQUEST>Run FoxSwarm</USER_REQUEST>' },
+      { step_index: 2, type: 'GOAL_CANCELLED', created_at: isoAt(2), status: 'CANCELLED', content: 'Cancelled by user' },
+    ]);
+    eq(core.getRunSnapshot(cancelQuotaId).status, 'cancelled', 'parent transcript GOAL_CANCELLED must supersede paused_quota');
+  });
+
+  it('(b) outputs paused_quota state cleanly in buildFocusIslandPayload & commitFocusIslandPayload VM with countdown ETA and clean transitions', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const mkNode = () => {
+      const cls = new Set(), attrs = new Map();
+      return {
+        dataset: {}, style: {}, textContent: '', innerHTML: '',
+        classList: {
+          add: (...xs) => xs.forEach((c) => cls.add(c)),
+          remove: (...xs) => xs.forEach((c) => cls.delete(c)),
+          contains: (c) => cls.has(c),
+          toggle: (c, f = !cls.has(c)) => (f ? cls.add(c) : cls.delete(c), !!f),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        getAttribute: (k) => attrs.get(k) ?? null,
+      };
+    };
+    const dom = Object.fromEntries(
+      [
+        'focusIsland', 'focusTile', 'focusTitle', 'focusMeta', 'focusDetail',
+        'focusActiveBadge', 'focusActionLabelText', 'focusClock', 'focusNeedsCue',
+        'focusActionLink', 'liveStatus', 'liveLabel',
+      ].map((id) => [id, mkNode()])
+    );
+    const sb = {
+      $: (id) => dom[id] || null,
+      state: { seenFinalRenderRev: '', focusExpanded: false, tab: 'overview', activeTab: 'overview' },
+      window: {},
+      document: {},
+      console,
+      VALID_MASCOT_KEYS: new Set([
+        'directeur', 'studios', 'ancrage', 'codeur', 'designer', 'visuel_ab',
+        'fusionneur', 'juge_tech', 'juge_mondial', 'juge_design', 'avocat_diable', 'repos',
+      ]),
+      applyFocusCrossfade: () => {},
+      syncVisibleVideos: () => {},
+    };
+    const bundleSrc = extractAppBundle(appJs, [
+      'buildFocusIslandPayload',
+      'commitFocusIslandPayload',
+      'resolveFocusTitleText',
+      'mascotMediaHtml',
+    ]);
+    runInNewContext(
+      `${bundleSrc}\nObject.assign(this, { buildFocusIslandPayload, commitFocusIslandPayload });`,
+      sb,
+      { filename: 'ui/app.js#issue39-paused-quota' }
+    );
+
+    // Build a real backend snapshot for a paused_quota run (real backend -> real UI VM)
+    const runId = '20261222_051500_island_quota_vm';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const futureIso = new Date(Date.now() + 900 * 1000).toISOString();
+    const pausedIso = new Date(Date.now() - 10 * 1000).toISOString();
+    const ckpt = makeCanonicalCheckpoint(runId, futureIso, pausedIso);
+    writeFileSync(join(runDir, 'arena_state.json'), JSON.stringify(ckpt), 'utf8');
+    writeFileSync(join(runDir, 'resume_checkpoint.json'), JSON.stringify(ckpt), 'utf8');
+    writeFileSync(
+      join(runDir, 'live_events.jsonl'),
+      [
+        { ts: new Date(Date.now() - 30_000).toISOString(), type: 'run_started', data: { raw_task: 'Island quota countdown', active_studios: ['code_strategy'] } },
+        { ts: pausedIso, type: 'quota_paused', data: ckpt.quota_pause },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8'
+    );
+
+    const realPausedSnap = core.getRunSnapshot(runId);
+    eq(realPausedSnap.status, 'paused_quota');
+
+    const pPaused = sb.buildFocusIslandPayload(realPausedSnap);
+    eq(pPaused.isLive, true, 'paused_quota snapshot must keep Dynamic Island open');
+    eq(Boolean(pPaused.needsUser), false);
+    eq(Boolean(pPaused.renderReady), false);
+
+    sb.commitFocusIslandPayload(pPaused, { instant: true });
+    eq(dom.focusIsland.classList.contains('is-paused-quota'), true, '#focusIsland must gain .is-paused-quota while paused for quota');
+    eq(dom.focusIsland.classList.contains('is-needs-you'), false);
+    eq(dom.focusIsland.classList.contains('is-render-ready'), false);
+
+    const copy = [
+      pPaused.title, pPaused.actionTitle, pPaused.compactLabel, pPaused.detail, pPaused.meta, pPaused.clock,
+      dom.focusTitle.textContent, dom.focusDetail.textContent, dom.focusMeta.textContent, dom.focusClock.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    ok(/quota|paused|reset|resum/i.test(copy), `paused_quota island copy must communicate quota pause, got "${copy}"`);
+    ok(/\d+\s*[hms]|\d{1,2}:\d{2}|resum/i.test(copy), `paused_quota island copy must surface ETA countdown, got "${copy}"`);
+    eq(/NaN|undefined|\[object Object\]/.test(copy), false, `paused_quota copy must be clean, got "${copy}"`);
+    eq(/[\u2013\u2014]/.test(copy), false, 'paused_quota copy must contain 0 long dashes');
+
+    // Elapsed resume_at_iso must clamp cleanly with zero negative countdown or NaN
+    const elapsedSnap = {
+      ...realPausedSnap,
+      quota_pause: {
+        ...realPausedSnap.quota_pause,
+        resume_at_iso: new Date(Date.now() - 10_000).toISOString(),
+        resume_after_s: 0,
+      },
+    };
+    const pElapsed = sb.buildFocusIslandPayload(elapsedSnap);
+    eq(pElapsed.isLive, true);
+    const elapsedCopy = [pElapsed.title, pElapsed.actionTitle, pElapsed.compactLabel, pElapsed.detail, pElapsed.meta, pElapsed.clock]
+      .filter(Boolean)
+      .join(' ');
+    eq(/-\d+\s*[hms]|NaN|undefined/.test(elapsedCopy), false, `elapsed quota ETA must never render negative or NaN: "${elapsedCopy}"`);
+
+    // Transition back to normal running clears .is-paused-quota
+    const pRunning = sb.buildFocusIslandPayload({
+      run_id: runId,
+      status: 'running',
+      needs_user_count: 0,
+      agents: [{ id: 's2_c3', role: 'W3 · UI', status: 'running', live_action_fr: 'Building UI' }],
+    });
+    sb.commitFocusIslandPayload(pRunning, { instant: true });
+    eq(pRunning.isLive, true);
+    eq(dom.focusIsland.classList.contains('is-paused-quota'), false, 'running snapshot must clear .is-paused-quota');
+
+    // Terminal done/cancelled closes Dynamic Island
+    eq(sb.buildFocusIslandPayload({ ...realPausedSnap, status: 'done' }).isLive, false);
+    eq(sb.buildFocusIslandPayload({ ...realPausedSnap, status: 'cancelled' }).isLive, false);
+  });
+
+  it('(c) enforces Look-Dev monochrome CSS/UI/bundle parity for paused_quota across dark & light themes', () => {
+    const files = [
+      ['ui', 'styles.css'],
+      ['ui', 'app.js'],
+      ['shared', 'backend_core.mjs'],
+      ['ui', 'foxswarm.html'],
+      ['tests', 'backend_core.test.mjs'],
+    ];
+    const raws = files.map((rel) => readFileSync(join(pluginRoot, ...rel)));
+    const [css, appJs, backendMjs, bun, selfSrc] = raws.map((b) => b.toString('utf8'));
+    const bunCss = (bun.match(/<style>([\s\S]*?)<\/style>/i) || ['', ''])[1];
+    ok(bunCss.length > 1000, 'compiled ui/foxswarm.html must embed stylesheet');
+
+    // 1. Cross-file contract tokens in app.js, backend_core.mjs, and compiled bundle
+    for (const tok of ['paused_quota', 'is-paused-quota']) {
+      ok(appJs.includes(tok), `ui/app.js missing ${tok}`);
+      ok(bun.includes(tok), `compiled ui/foxswarm.html missing ${tok}`);
+    }
+    for (const tok of ['extractQuotaPauseInfo', 'paused_quota', 'Paused for quota reset', 'quota_paused', 'quota_resumed']) {
+      ok(backendMjs.includes(tok), `shared/backend_core.mjs missing ${tok}`);
+    }
+
+    // 2. CSS Look-Dev parity across ui/styles.css AND compiled ui/foxswarm.html <style>
+    const garishBgRe = /background(?:-color)?\s*:\s*[^;]*(?:var\(--warn\)|#[ef][0-9a-f]{2,5}\b|yellow|amber|orange)/i;
+    const garishBorderRe = /border(?:-color)?\s*:\s*[^;]*(?:var\(--warn\)|#[ef][0-9a-f]{2,5}\b|yellow|amber|orange)/i;
+    const coreIslandTokens = ['--ar-island-bg', '--ar-island-shadow', '--ar-fg', '--warn'];
+
+    for (const [label, sheet] of [['ui/styles.css', css], ['ui/foxswarm.html', bunCss]]) {
+      const rules = parseCssRules(sheet);
+      ok(sheet.includes('is-paused-quota'), `${label} missing .is-paused-quota styles`);
+      ok(/#focusIsland\.is-paused-quota|\.focus-island\.is-paused-quota/.test(sheet), `${label} missing #focusIsland.is-paused-quota selector`);
+      ok(/\.live-pill\.is-paused-quota/.test(sheet), `${label} missing .live-pill.is-paused-quota selector`);
+
+      // Semantic --warn status dot on Dynamic Island and header pill
+      const hasIslandWarnDot = rules.some(
+        (r) => /is-paused-quota/.test(r.selector) && /\.focus-live-dot/.test(r.selector) && /var\(--warn\)/.test(r.body)
+      );
+      ok(hasIslandWarnDot, `${label} must style .focus-live-dot with var(--warn) under .is-paused-quota`);
+
+      const hasPillWarnDot = rules.some(
+        (r) => /\.live-pill\.is-paused-quota/.test(r.selector) && /var\(--warn\)/.test(r.body)
+      );
+      ok(hasPillWarnDot, `${label} must style .live-pill.is-paused-quota status dot with var(--warn)`);
+
+      // Zero spinning halo or paw animations while paused
+      const disablesAnimWhenPaused = rules.some(
+        (r) => /is-paused-quota/.test(r.selector) && /animation(?:-name)?\s*:\s*none\b/i.test(r.body)
+      );
+      ok(disablesAnimWhenPaused, `${label} must disable spinning/pulsing animations under .is-paused-quota`);
+
+      // Preserve single-surface monochrome capsule & frameless header pill (zero garish yellow banners or extra boxes)
+      for (const r of rules) {
+        const sels = r.selector.split(',').map((s) => s.trim());
+        for (const sel of sels) {
+          if (/^(?:#focusIsland|\.focus-island)\.is-paused-quota(?::not\([^)]*\))?$/.test(sel)) {
+            eq(garishBgRe.test(r.body), false, `${label} ${sel} must keep monochrome capsule background (no yellow banner)`);
+            eq(garishBorderRe.test(r.body), false, `${label} ${sel} must keep monochrome capsule border`);
+          }
+          if (/^\.live-pill\.is-paused-quota$/.test(sel)) {
+            eq(garishBgRe.test(r.body), false, `${label} .live-pill.is-paused-quota must stay frameless (no yellow pill box)`);
+            eq(/border\s*:\s*[^;]*solid/i.test(r.body), false, `${label} .live-pill.is-paused-quota must not add extra box borders around #liveLabel`);
+          }
+        }
+      }
+
+      // Crisp tabular-nums ETA countdown support & zero transition: all
+      ok(/font-variant-numeric\s*:\s*tabular-nums/i.test(sheet), `${label} must support tabular-nums for ETA countdown`);
+      eq(/transition\s*:\s*all\b/i.test(sheet), false, `${label} must contain 0 transition: all`);
+
+      // Dark & Light theme token parity for monochrome island capsule + semantic --warn
+      const darkRoot = extractCssRuleBodies(sheet, /(?:^|[}\s]):root(?:\s*,\s*[^{]*dark[^{]*)?\s*\{/gi);
+      const lightRoot = [
+        extractCssRuleBodies(sheet, /(?:^|[}\s,])(?:html|:root)?\s*\[data-theme\s*=\s*["']light["']\](?:\s*,\s*(?:html|:root)?\s*\[data-theme\s*=\s*["']light["']\])*\s*\{/gi),
+        extractCssRuleBodies(sheet, /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{/gi),
+      ].join('\n');
+      for (const tok of coreIslandTokens) {
+        const declRe = new RegExp(`${tok}\\s*:`);
+        const ldRe = new RegExp(`${tok}\\s*:[^;]*light-dark\\s*\\(`);
+        ok(declRe.test(darkRoot), `${label} dark :root missing ${tok}`);
+        ok(declRe.test(lightRoot) || ldRe.test(darkRoot), `${label} light theme missing ${tok}`);
+      }
+    }
+
+    // 3. Bundle budget, embedded media invariants, zero BOM, zero long dashes, zero personal paths
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'ui/foxswarm.html must remain strictly < 4 MiB');
+    eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'compiled bundle must embed 23 WebP sprites');
+    eq((bun.match(/data:video\/webm/g) || []).length, 0, 'compiled bundle must embed 0 WebM payloads');
+
+    const texts = [css, appJs, backendMjs, bun, selfSrc];
+    files.forEach((rel, i) => {
+      const label = rel.join('/');
+      eq(raws[i].subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${label} must not have UTF-8 BOM`);
+      eq(/[\u2013\u2014]/.test(texts[i]), false, `${label} must contain 0 em/en dashes`);
+      if (label !== 'tests/backend_core.test.mjs') {
+        eq(personalPathRe.test(texts[i]), false, `${label} must contain 0 hardcoded personal paths`);
+      }
+    });
+  });
+
+  it('(d) returns null from extractQuotaPauseInfo for non-paused checkpoints and completed/running states', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'foxswarm-qreg-'));
+    try {
+      const runDir = join(tmpDir, '20261222_060500_non_paused');
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, 'resume_checkpoint.json'),
+        JSON.stringify({ status: 'done', run_id: '20261222_060500_non_paused', quota_pause: null }),
+        'utf8'
+      );
+      eq(core.extractQuotaPauseInfo({ status: 'completed' }, [], runDir), null);
+      eq(core.extractQuotaPauseInfo({ status: 'done' }, [], runDir), null);
+      eq(core.extractQuotaPauseInfo({ status: 'running' }, [], runDir), null);
+      eq(core.extractQuotaPauseInfo(null, [], runDir), null);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

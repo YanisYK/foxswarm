@@ -995,14 +995,34 @@ button { cursor: pointer; }
   margin-bottom: 14px;
 }
 
-/* Option C: native macOS monochrome separator + typographic expanded card for Needs-you & Final render ready */
+/* Option C: native macOS monochrome separator + typographic expanded card for Needs-you, Final render ready & Quota paused */
 #focusIsland.is-needs-you .focus-mascot-halo,
 #focusIsland.is-render-ready .focus-mascot-halo,
+#focusIsland.is-paused-quota .focus-mascot-halo,
 #focusIsland.is-needs-you .focus-paw-steps,
 #focusIsland.is-render-ready .focus-paw-steps,
+#focusIsland.is-paused-quota .focus-paw-steps,
 #focusIsland.is-needs-you .focus-active-badge,
 #focusIsland.is-render-ready .focus-active-badge {
   display: none;
+}
+
+#focusIsland.is-paused-quota .focus-action-link {
+  display: none;
+}
+
+#focusIsland.is-paused-quota .focus-active-badge {
+  font-variant-numeric: tabular-nums;
+  color: var(--ar-fg-2);
+  background: var(--ar-fill);
+  border-color: var(--ar-border);
+}
+
+#focusIsland.is-paused-quota .focus-rail-bar {
+  animation: none;
+  width: 100%;
+  transform: none;
+  background: color-mix(in srgb, var(--ar-fg) 16%, transparent);
 }
 
 #focusIsland.is-needs-you:not(.is-expanded) .focus-action-link,
@@ -1011,14 +1031,21 @@ button { cursor: pointer; }
 }
 
 #focusIsland.is-needs-you .focus-live-dot,
-#focusIsland.is-render-ready .focus-live-dot {
+#focusIsland.is-render-ready .focus-live-dot,
+#focusIsland.is-paused-quota .focus-live-dot {
   opacity: 1;
   transform: scale(1);
 }
 
-#focusIsland.is-needs-you .focus-live-dot {
+#focusIsland.is-needs-you .focus-live-dot,
+#focusIsland.is-paused-quota .focus-live-dot {
   background: var(--warn);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 34%, transparent);
+}
+
+:root[data-theme="light"] #focusIsland.is-paused-quota .focus-live-dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 42%, transparent);
 }
 
 #focusIsland.is-render-ready .focus-live-dot {
@@ -1027,7 +1054,8 @@ button { cursor: pointer; }
 }
 
 #focusIsland.is-needs-you:not(.is-expanded) .focus-live-dot,
-#focusIsland.is-render-ready:not(.is-expanded) .focus-live-dot {
+#focusIsland.is-render-ready:not(.is-expanded) .focus-live-dot,
+#focusIsland.is-paused-quota:not(.is-expanded) .focus-live-dot {
   width: 9px;
   height: 9px;
   right: -2px;
@@ -1035,8 +1063,14 @@ button { cursor: pointer; }
 }
 
 #focusIsland.is-needs-you .focus-needs-cue,
-#focusIsland.is-render-ready .focus-needs-cue {
+#focusIsland.is-render-ready .focus-needs-cue,
+#focusIsland.is-paused-quota .focus-needs-cue {
   color: var(--ar-fg);
+}
+
+#focusIsland.is-paused-quota .focus-clock {
+  font-variant-numeric: tabular-nums;
+  color: var(--ar-fg-2);
 }
 
 .row-tile video,
@@ -1115,6 +1149,20 @@ button { cursor: pointer; }
 }
 
 .live-pill.is-done .live-dot { background: var(--ok); }
+
+.live-pill.is-paused-quota {
+  color: var(--ar-fg);
+}
+
+.live-pill.is-paused-quota .live-dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 18%, transparent);
+}
+
+:root[data-theme="light"] .live-pill.is-paused-quota .live-dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 22%, transparent);
+}
 
 .live-pill.is-cancelled {
   color: var(--ar-muted);

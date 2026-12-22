@@ -24,7 +24,9 @@ import datetime
 import difflib
 import fnmatch
 import functools
+import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import pathlib
@@ -3859,6 +3861,79 @@ def write_all_track_files(run_id, candidates, prefix="track", runs_dir=RUNS_DIR_
     ]
 
 
+def read_track_output_candidate(file_path, meta=None):
+    """Reconstruct a lossless candidate dict from a verified runs/<run_id>/tracks/<slug>.md file."""
+    info = dict(meta) if isinstance(meta, dict) else {}
+    raw_text = ""
+    if file_path and os.path.isfile(file_path):
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read()
+        except OSError:
+            raw_text = ""
+
+    angle_name = str(info.get("angle_name") or info.get("name") or "").strip()
+    summary = str(info.get("summary") or "").strip()
+    key_decisions = list(info.get("key_decisions") or [])
+    strengths = list(info.get("strengths") or [])
+    solution = ""
+
+    if raw_text:
+        sol_marker = "\nFull Solution\n"
+        if sol_marker in raw_text:
+            head, solution = raw_text.split(sol_marker, 1)
+            solution = solution.strip()
+        elif raw_text.startswith("Full Solution\n"):
+            head, solution = "", raw_text[len("Full Solution\n"):].strip()
+        else:
+            head, solution = raw_text, raw_text.strip()
+
+        if head:
+            sec = None
+            parsed_decisions = []
+            parsed_strengths = []
+            for ln in head.splitlines():
+                st = ln.strip()
+                if not st:
+                    continue
+                if st.startswith("Track:") and not angle_name:
+                    angle_name = st[len("Track:"):].strip()
+                    sec = None
+                elif st.startswith("Summary:") and not summary:
+                    summary = st[len("Summary:"):].strip()
+                    sec = None
+                elif st == "Key Decisions":
+                    sec = "decisions"
+                elif st == "Strengths":
+                    sec = "strengths"
+                elif sec == "decisions" and st.startswith("- "):
+                    parsed_decisions.append(st[2:].strip())
+                elif sec == "strengths" and st.startswith("- "):
+                    parsed_strengths.append(st[2:].strip())
+            if not key_decisions and parsed_decisions:
+                key_decisions = parsed_decisions
+            if not strengths and parsed_strengths:
+                strengths = parsed_strengths
+
+    if not angle_name:
+        idx_val = info.get("index")
+        angle_name = f"Track {idx_val}" if idx_val else os.path.splitext(os.path.basename(str(file_path or "track")))[0]
+    if not solution:
+        solution = summary
+
+    cand = {
+        "angle_name": angle_name,
+        "summary": summary,
+        "key_decisions": key_decisions,
+        "strengths": strengths,
+        "solution": solution,
+    }
+    for extra_k in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+        if extra_k in info and info[extra_k] is not None:
+            cand[extra_k] = list(info[extra_k]) if isinstance(info[extra_k], (list, tuple)) else info[extra_k]
+    return cand
+
+
 def format_track_index_for_prompt(track_entries, heading_prefix="Track"):
     """Format persisted tracks as crisp 3 to 5 line plain-text entries + exact read_file pointer."""
     if not track_entries:
@@ -7277,8 +7352,37 @@ def update_latest_run_pointer(run_id, status, raw_task="", extra=None, runs_dir=
         return None
 
 
+def _is_protected_paused_quota_run(run_dir_path):
+    """Return True when a run directory is paused on quota and must be protected from pruning."""
+    state_path = os.path.join(run_dir_path, "arena_state.json")
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                st_data = json.load(f)
+            if isinstance(st_data, dict):
+                status = str(st_data.get("status") or "").strip().lower()
+                phase_done = str(st_data.get("phase_completed") or "").strip().lower()
+                if status == "paused_quota":
+                    return True
+                if phase_done == "done" or bool(status):
+                    return False
+        except (OSError, ValueError, TypeError):
+            pass
+    ckpt_path = os.path.join(run_dir_path, "resume_checkpoint.json")
+    if os.path.isfile(ckpt_path):
+        try:
+            with open(ckpt_path, "r", encoding="utf-8") as f:
+                ck_data = json.load(f)
+            if isinstance(ck_data, dict):
+                if str(ck_data.get("status") or "").strip().lower() == "paused_quota":
+                    return True
+        except (OSError, ValueError, TypeError):
+            pass
+    return False
+
+
 def prune_old_runs(runs_dir=RUNS_DIR_PATH, max_runs=20, keep_run_id=None):
-    """Keep at most max_runs newest checkpoint directories inside runs_dir."""
+    """Keep at most max_runs newest checkpoint directories inside runs_dir (protecting paused_quota runs)."""
     if not os.path.isdir(runs_dir):
         return 0
     entries = []
@@ -7296,6 +7400,8 @@ def prune_old_runs(runs_dir=RUNS_DIR_PATH, max_runs=20, keep_run_id=None):
         if idx < max_runs:
             continue
         if keep_run_id and name == keep_run_id:
+            continue
+        if _is_protected_paused_quota_run(full):
             continue
         shutil.rmtree(full, ignore_errors=True)
         removed += 1
@@ -7320,6 +7426,450 @@ def load_checkpoint(run_id, runs_dir=RUNS_DIR_PATH):
         raise FileNotFoundError(f"Checkpoint not found for run_id={run_id!r}: {path}")
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# QUOTA AUTO-RESUME & TRACK CHECKPOINTING RE-EXPORTS (VIA SIBLING LOADER)
+# ---------------------------------------------------------------------------
+class _FallbackQuotaExhaustedError(RuntimeError):
+    """Fallback QuotaExhaustedError matching foxswarm_quota.QuotaExhaustedError API."""
+
+    def __init__(self, reason, raw_error="", retry_after_s=0, resume_at_iso="", stage_id="", role=""):
+        clean = strip_long_dashes(str(reason or "Quota limit reached"))[:240]
+        super().__init__(clean)
+        self.reason = clean
+        self.raw_error = str(raw_error or "")
+        self.retry_after_s = max(0, int(retry_after_s or 0))
+        self.resume_at_iso = str(resume_at_iso or "")
+        self.stage_id = str(stage_id or "")
+        self.role = str(role or "")
+
+
+def get_quota_module():
+    """Load the sibling foxswarm_quota module via CWD-independent sibling loader."""
+    return load_sibling_module("foxswarm_quota")
+
+
+_initial_quota_mod = get_quota_module()
+QuotaExhaustedError = getattr(_initial_quota_mod, "QuotaExhaustedError", _FallbackQuotaExhaustedError)
+
+
+_FALLBACK_QUOTA_PATTERNS = (
+    "quota",
+    "resource_exhausted",
+    "http 429",
+    "code 429",
+    "status 429",
+    "429 too many requests",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "exhausted your capacity",
+    "model_capacity_exhausted",
+    "insufficient_quota",
+    "usage limit",
+    "daily limit",
+    "credit balance",
+)
+
+_FALLBACK_RESET_HM_RE = re.compile(
+    r"(?:after|in)\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?|s)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?|s)?)?)?",
+    re.IGNORECASE,
+)
+
+
+def is_quota_or_rate_limit_error(error_text):
+    """Return True when error_text represents a quota exhaustion or rate-limit failure."""
+    mod = get_quota_module()
+    fn = getattr(mod, "is_quota_or_rate_limit_error", None) if mod is not None else None
+    if callable(fn):
+        return bool(fn(error_text))
+    msg = str(error_text or "").lower()
+    if not msg:
+        return False
+    return any(tok in msg for tok in _FALLBACK_QUOTA_PATTERNS)
+
+
+def parse_quota_reset_delay_s(
+    error_text,
+    now_epoch=None,
+    default_wait_s=900,
+    min_wait_s=30,
+    max_wait_s=21600,
+    buffer_s=30,
+    attempt=0,
+):
+    """Parse quota reset delay and ISO ETA from an error message via foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "parse_quota_reset_delay_s", None) if mod is not None else None
+    if callable(fn):
+        return fn(
+            error_text,
+            now_epoch=now_epoch,
+            default_wait_s=default_wait_s,
+            min_wait_s=min_wait_s,
+            max_wait_s=max_wait_s,
+            buffer_s=buffer_s,
+            attempt=attempt,
+        )
+    now_ts = float(now_epoch) if now_epoch is not None else time.time()
+    min_w = max(1, int(min_wait_s))
+    max_w = max(min_w, int(max_wait_s))
+    buf_s = max(0, int(buffer_s))
+    att = max(0, int(attempt))
+    base_delay_s = max(min_w, int(default_wait_s)) * (2 ** min(att, 4))
+    source = "default"
+    text = str(error_text or "")
+    for m in _FALLBACK_RESET_HM_RE.finditer(text):
+        h_s, m_s, s_s = m.group(1), m.group(2), m.group(3)
+        if h_s or m_s or s_s:
+            cand_s = int(h_s or 0) * 3600 + int(m_s or 0) * 60 + int(s_s or 0)
+            if cand_s > 0:
+                base_delay_s = cand_s
+                source = "relative_duration"
+                break
+    delay_s = max(min_w, min(max_w, int(base_delay_s) + buf_s))
+    resume_at_iso = datetime.datetime.fromtimestamp(
+        now_ts + delay_s, tz=datetime.timezone.utc
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return {
+        "delay_s": int(delay_s),
+        "base_delay_s": int(base_delay_s),
+        "buffer_s": int(buf_s),
+        "source": source,
+        "resume_at_iso": resume_at_iso,
+    }
+
+
+def sanitize_quota_reason(error_text, max_chars=240):
+    """Sanitize a quota error string into a concise, dash-free reason."""
+    mod = get_quota_module()
+    fn = getattr(mod, "sanitize_quota_reason", None) if mod is not None else None
+    if callable(fn):
+        return str(fn(error_text, max_chars=max_chars) or "")
+    cleaned = re.sub(r"\s+", " ", strip_long_dashes(str(error_text or ""))).strip()
+    if not cleaned:
+        return "Quota limit reached"
+    return truncate_clean_boundary(cleaned, max(32, int(max_chars or 240)))
+
+
+def compute_file_sha256(file_path):
+    """Compute (sha256_hex, size_bytes) for a file on disk."""
+    mod = get_quota_module()
+    fn = getattr(mod, "compute_file_sha256", None) if mod is not None else None
+    if callable(fn):
+        return fn(file_path)
+    h = hashlib.sha256()
+    total = 0
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def get_resume_checkpoint_path(run_id, runs_dir=RUNS_DIR_PATH):
+    """Return runs/<run_id>/resume_checkpoint.json path via foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "get_resume_checkpoint_path", None) if mod is not None else None
+    if callable(fn):
+        return fn(run_id, runs_dir)
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(run_id))
+    return os.path.join(runs_dir, safe_id, "resume_checkpoint.json")
+
+
+def get_cancel_sentinel_path(run_id, runs_dir=RUNS_DIR_PATH):
+    """Return runs/<run_id> cancel sentinel file path via foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "get_cancel_sentinel_path", None) if mod is not None else None
+    if callable(fn):
+        return fn(run_id, runs_dir)
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(run_id))
+    return os.path.join(runs_dir, safe_id, "cancel.sentinel")
+
+
+def is_run_cancelled_sentinel(run_id, runs_dir=RUNS_DIR_PATH):
+    """Return True when the run cancel sentinel file exists on disk."""
+    mod = get_quota_module()
+    fn = getattr(mod, "is_run_cancelled_sentinel", None) if mod is not None else None
+    if callable(fn):
+        return bool(fn(run_id, runs_dir))
+    return os.path.isfile(get_cancel_sentinel_path(run_id, runs_dir=runs_dir))
+
+
+def build_resume_checkpoint(*args, **kwargs):
+    """Build a structured resume checkpoint dict via foxswarm_quota (signature-adaptive)."""
+    mod = get_quota_module()
+    fn = getattr(mod, "build_resume_checkpoint", None) if mod is not None else None
+    if callable(fn):
+        if args:
+            return fn(*args, **kwargs)
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw:
+                res = fn(**kwargs)
+            else:
+                aliases = {
+                    "task": ("raw_task", "task"),
+                    "raw_task": ("raw_task", "task"),
+                    "cwd": ("workspace_cwd", "cwd"),
+                    "workspace_cwd": ("workspace_cwd", "cwd"),
+                    "stage": ("paused_stage", "current_stage", "stage"),
+                    "paused_stage": ("paused_stage", "current_stage", "stage"),
+                    "current_stage": ("paused_stage", "current_stage", "stage"),
+                    "retry_after_s": ("resume_after_s", "retry_after_s"),
+                    "resume_after_s": ("resume_after_s", "retry_after_s"),
+                    "auto_resume_enabled": ("auto_resume_enabled", "auto_resume"),
+                }
+                matched = {}
+                for pname, param in params.items():
+                    if pname in kwargs:
+                        matched[pname] = kwargs[pname]
+                        continue
+                    for alt in aliases.get(pname, ()):
+                        if alt in kwargs:
+                            matched[pname] = kwargs[alt]
+                            break
+                res = fn(**matched)
+            if isinstance(res, dict):
+                out = dict(res)
+                for k, v in kwargs.items():
+                    if k not in out:
+                        out[k] = v
+                if "status" in kwargs and str(kwargs.get("status") or "").strip():
+                    explicit_st = str(kwargs["status"]).strip().lower()
+                    out["status"] = explicit_st
+                    if explicit_st != "paused_quota":
+                        out["quota_pause"] = None
+                        if not kwargs.get("quota_reason"):
+                            out["quota_reason"] = ""
+                return out
+            return res
+        except TypeError:
+            pass
+    payload = dict(kwargs)
+    status_val = str(payload.get("status") or "paused_quota").strip().lower() or "paused_quota"
+    payload["status"] = status_val
+    if status_val != "paused_quota":
+        payload["quota_pause"] = None
+    payload.setdefault("updated_at", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
+    payload.setdefault("completed_tracks", [])
+    payload.setdefault("pending_tracks", [])
+    payload.setdefault("completed_groups", [])
+    payload.setdefault("current_round", 0)
+    return payload
+
+
+def save_resume_checkpoint(run_id, checkpoint, runs_dir=RUNS_DIR_PATH):
+    """Atomically write runs/<run_id>/resume_checkpoint.json via foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "save_resume_checkpoint", None) if mod is not None else None
+    if callable(fn):
+        return fn(run_id, checkpoint, runs_dir)
+    path = get_resume_checkpoint_path(run_id, runs_dir=runs_dir)
+    payload = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+    payload["run_id"] = str(run_id)
+    payload["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+    return path
+
+
+def load_resume_checkpoint(run_id, runs_dir=RUNS_DIR_PATH):
+    """Load runs/<run_id>/resume_checkpoint.json if present (returns None when absent)."""
+    mod = get_quota_module()
+    fn = getattr(mod, "load_resume_checkpoint", None) if mod is not None else None
+    if callable(fn):
+        return fn(run_id, runs_dir)
+    path = get_resume_checkpoint_path(run_id, runs_dir=runs_dir)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def verify_completed_tracks(completed_tracks, run_dir=None):
+    """Verify saved completed_tracks against on-disk files and SHA-256 checksums."""
+    mod = get_quota_module()
+    fn = getattr(mod, "verify_completed_tracks", None) if mod is not None else None
+    if callable(fn):
+        return fn(completed_tracks, run_dir=run_dir)
+    verified = []
+    missing_or_corrupt = []
+    for item in list(completed_tracks or []):
+        if not isinstance(item, dict):
+            missing_or_corrupt.append(item)
+            continue
+        raw_p = str(item.get("file_path") or item.get("rel_path") or "").strip()
+        if not raw_p:
+            missing_or_corrupt.append(item)
+            continue
+        cand_path = raw_p
+        if not os.path.isabs(cand_path) and run_dir:
+            cand_path = os.path.join(run_dir, cand_path)
+        elif not os.path.isfile(cand_path) and run_dir and item.get("rel_path"):
+            cand_path = os.path.join(run_dir, str(item["rel_path"]))
+        if not os.path.isfile(cand_path):
+            missing_or_corrupt.append(item)
+            continue
+        try:
+            actual_sha, actual_size = compute_file_sha256(cand_path)
+        except OSError:
+            missing_or_corrupt.append(item)
+            continue
+        expected_sha = str(item.get("sha256") or "").strip().lower()
+        if actual_size <= 0 or (expected_sha and actual_sha.lower() != expected_sha):
+            missing_or_corrupt.append(item)
+            continue
+        fixed = dict(item)
+        fixed["file_path"] = cand_path
+        fixed["sha256"] = actual_sha
+        fixed["size_bytes"] = actual_size
+        verified.append(fixed)
+    return verified, missing_or_corrupt
+
+
+def build_paused_quota_handoff(
+    run_id,
+    checkpoint,
+    workflow_script_path="skills/foxswarm/scripts/foxswarm_workflow.py",
+):
+    """Build deterministic paused_quota handoff JSON with schedule_tool_call and resume_cli_command."""
+    mod = get_quota_module()
+    fn = getattr(mod, "build_paused_quota_handoff", None) if mod is not None else None
+    if callable(fn):
+        return fn(run_id, checkpoint, workflow_script_path=workflow_script_path)
+    ck = dict(checkpoint) if isinstance(checkpoint, dict) else {}
+    resume_after_s = max(1, int(ck.get("resume_after_s") or ck.get("retry_after_s") or 900))
+    resume_at_iso = str(ck.get("resume_at_iso") or "")
+    paused_stage = str(ck.get("paused_stage") or "unknown")
+    quota_reason = sanitize_quota_reason(ck.get("quota_reason") or "Quota limit reached")
+    resume_args = dict(ck.get("resume_args") or {})
+    resume_args["resume_run_id"] = str(run_id)
+    prompt_text = (
+        f"Resume FoxSwarm run {run_id} after quota reset by calling run_workflow with "
+        f"ScriptPath={workflow_script_path} and Args={json.dumps(resume_args, ensure_ascii=False)}."
+    )
+    return {
+        "status": "paused_quota",
+        "approved": False,
+        "run_id": str(run_id),
+        "resume_run_id": str(run_id),
+        "paused_stage": paused_stage,
+        "quota_reason": quota_reason,
+        "resume_after_s": resume_after_s,
+        "resume_at_iso": resume_at_iso,
+        "quota_wait_attempts": int(ck.get("quota_wait_attempts") or 0),
+        "completed_tracks": list(ck.get("completed_tracks") or []),
+        "pending_tracks": list(ck.get("pending_tracks") or []),
+        "completed_groups": list(ck.get("completed_groups") or []),
+        "current_round": int(ck.get("current_round") or 0),
+        "best_git_tree": ck.get("best_git_tree"),
+        "resume_args": resume_args,
+        "schedule_tool_call": {
+            "DurationSeconds": resume_after_s,
+            "Prompt": prompt_text,
+        },
+        "resume_cli_command": f"python skills/foxswarm/scripts/foxswarm_resume.py --run-id {run_id}",
+    }
+
+
+async def wait_for_quota_reset_async(
+    wait_s,
+    *,
+    poll_s=5.0,
+    cancel_check=None,
+    on_tick=None,
+    sleep_fn=None,
+):
+    """Cancellable 0-token async wait loop delegating to foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "wait_for_quota_reset_async", None) if mod is not None else None
+    if callable(fn):
+        return await fn(
+            wait_s,
+            poll_s=poll_s,
+            cancel_check=cancel_check,
+            on_tick=on_tick,
+            sleep_fn=sleep_fn,
+        )
+    import asyncio
+
+    total_wait = max(0.0, float(wait_s or 0.0))
+    step_cap = max(0.05, float(poll_s or 5.0))
+    sleeper = sleep_fn if callable(sleep_fn) else asyncio.sleep
+    t0 = time.monotonic()
+    while True:
+        if callable(cancel_check) and bool(cancel_check()):
+            waited = round(time.monotonic() - t0, 3)
+            return {
+                "resumed": False,
+                "cancelled": True,
+                "waited_s": waited,
+                "remaining_s": round(max(0.0, total_wait - waited), 3),
+            }
+        elapsed = time.monotonic() - t0
+        remaining = total_wait - elapsed
+        if remaining <= 0.0:
+            return {
+                "resumed": True,
+                "cancelled": False,
+                "waited_s": round(elapsed, 3),
+                "remaining_s": 0.0,
+            }
+        step = min(step_cap, remaining)
+        await sleeper(step)
+        elapsed_after = time.monotonic() - t0
+        rem_after = max(0.0, total_wait - elapsed_after)
+        if callable(on_tick):
+            on_tick(rem_after, elapsed_after)
+
+
+def wait_for_quota_reset_sync(*args, **kwargs):
+    """Cancellable 0-token sync wait loop delegating to foxswarm_quota."""
+    mod = get_quota_module()
+    fn = getattr(mod, "wait_for_quota_reset_sync", None) if mod is not None else None
+    if callable(fn):
+        return fn(*args, **kwargs)
+    wait_s = args[0] if args else kwargs.get("wait_s", 0.0)
+    poll_s = kwargs.get("poll_s", 5.0)
+    cancel_check = kwargs.get("cancel_check")
+    on_tick = kwargs.get("on_tick")
+    sleep_fn = kwargs.get("sleep_fn") or time.sleep
+    total_wait = max(0.0, float(wait_s or 0.0))
+    step_cap = max(0.05, float(poll_s or 5.0))
+    t0 = time.monotonic()
+    while True:
+        if callable(cancel_check) and bool(cancel_check()):
+            waited = round(time.monotonic() - t0, 3)
+            return {
+                "resumed": False,
+                "cancelled": True,
+                "waited_s": waited,
+                "remaining_s": round(max(0.0, total_wait - waited), 3),
+            }
+        elapsed = time.monotonic() - t0
+        remaining = total_wait - elapsed
+        if remaining <= 0.0:
+            return {
+                "resumed": True,
+                "cancelled": False,
+                "waited_s": round(elapsed, 3),
+                "remaining_s": 0.0,
+            }
+        sleep_fn(min(step_cap, remaining))
+        elapsed_after = time.monotonic() - t0
+        rem_after = max(0.0, total_wait - elapsed_after)
+        if callable(on_tick):
+            on_tick(rem_after, elapsed_after)
 
 
 # ---------------------------------------------------------------------------
@@ -7636,8 +8186,86 @@ _TRANSIENT_TRANSPORT_PATTERNS = (
 )
 
 
+_LONG_QUOTA_EXHAUSTION_PATTERNS = (
+    "quota",
+    "exhausted your capacity",
+    "exhausted capacity",
+    "capacity exhausted",
+    "model_capacity_exhausted",
+    "insufficient_quota",
+    "usage limit",
+    "spending limit",
+    "billing limit",
+    "credit balance",
+    "plan limit",
+    "daily limit",
+    "weekly limit",
+    "monthly limit",
+    "limit resets",
+    "terminal_quota",
+    "quota_exhausted",
+)
+
+_QUOTA_RESET_WINDOW_PHRASES = (
+    "resets in ",
+    "reset in ",
+    "resets after ",
+    "reset after ",
+    "resets at ",
+    "reset at ",
+)
+
+_LONG_RETRY_DURATION_RE = re.compile(
+    r"(?:try again in|retry[- ]?after|wait|reset(?:s)?\s+(?:in|after))\s*[:=]?\s*"
+    r"(?:(\d+)\s*(?:h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\b|(\d+)\s*(?:s|sec|secs|second|seconds)?\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_long_quota_exhaustion(exc):
+    """Return True when exc represents a long quota exhaustion rather than a short transport blip."""
+    if exc is None:
+        return False
+    q_cls = getattr(get_quota_module(), "QuotaExhaustedError", None)
+    if isinstance(exc, QuotaExhaustedError) or (q_cls is not None and isinstance(exc, q_cls)) or type(exc).__name__ == "QuotaExhaustedError":
+        return True
+    msg = str(exc or "")
+    low = msg.lower()
+    if not low:
+        return False
+    if any(pat in low for pat in _LONG_QUOTA_EXHAUSTION_PATTERNS):
+        return True
+    if is_quota_or_rate_limit_error(msg):
+        if any(phrase in low for phrase in _QUOTA_RESET_WINDOW_PHRASES):
+            return True
+        for m in _LONG_RETRY_DURATION_RE.finditer(msg):
+            hm_val, sec_val = m.group(1), m.group(2)
+            if hm_val is not None and int(hm_val) >= 1:
+                return True
+            if sec_val is not None and int(sec_val) >= 30:
+                return True
+        try:
+            parsed = parse_quota_reset_delay_s(
+                msg,
+                default_wait_s=900,
+                min_wait_s=1,
+                max_wait_s=21600,
+                buffer_s=0,
+            )
+            if isinstance(parsed, dict):
+                src = str(parsed.get("source") or "").strip().lower()
+                base_s = int(parsed.get("base_delay_s") or 0)
+                if src and not any(tok in src for tok in ("default", "fallback", "backoff", "none")) and base_s >= 30:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def is_transient_transport_error(exc):
     """Return True when an agent error is a transient network/transport failure worth auto-retrying."""
+    if _is_long_quota_exhaustion(exc):
+        return False
     msg = str(exc or "").lower()
     if not msg:
         return False

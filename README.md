@@ -69,7 +69,11 @@ FoxSwarm sizes the team automatically: **Focused Mode** (`execution_mode="focuse
 
 Before any judge spends tokens, deterministic local probes validate syntax (Python, JSON, JS/TS, TOML/YAML), cross-module contract drift, secret and personal-path hygiene, typography/dash rules, visual proof artifacts, optional headless Playwright browser health, and optional FFmpeg `-14 LUFS` media loudness. Visual runs emit `final_render_ready` so you can preview rendered videos or screenshots live and send scoped feedback notes (with attachments and video timecodes) directly into Jury and Improver rounds. An independent Jury (at least 2 judges, including in Focused Mode) grades **Engineering**, **Design**, and **Polish**; blocking findings trigger targeted patch rounds and re-probes. Non-destructive Git tree checkpoints (and local backups outside Git repositories) guarantee clean rollback on regressions.
 
-For the complete stage contracts, synthesis thresholds, and retry semantics, see [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md).
+### Quota Auto-Resume & Checkpointing
+
+When a long swarm hits Antigravity's 5-hour usage limit (`RESOURCE_EXHAUSTED` or HTTP `429`), FoxSwarm pauses cleanly without rolling back verified workspace edits, writing atomic `arena_state.json` and `resume_checkpoint.json` checkpoints with SHA-256 track digests. By default (`quota_auto_resume=True`, up to `quota_max_wait_minutes=330` and `quota_max_wait_cycles=3`), it waits cooperatively in cancellable `5s` slices consuming `0` LLM tokens, streams live `paused_quota` ETA to the Sidecar and MCP App, and resumes only unfinished tracks automatically once quota resets. When in-workflow waiting is disabled or capped, it exits cleanly with `status: "paused_quota"` and a `schedule_tool_call` payload for Antigravity's native `schedule` tool, alongside the standalone `skills/foxswarm/scripts/foxswarm_resume.py` CLI.
+
+For the complete stage contracts, synthesis thresholds, quota auto-resume semantics, and retry rules, see [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md).
 
 ---
 
@@ -84,6 +88,7 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 | **Automated verification** | Manual inspection or skipped checks | **0-token local preflight probes** (syntax, JSON, secrets, hygiene, optional Playwright & FFmpeg) |
 | **Quality scoring** | Self-assessed inside the same generation context | **Independent Jury** (`>= 2` judges) with live visual Final Render review, scoped feedback chat, and surgical self-correction |
 | **Rollback safety** | Direct workspace writes without run-level checkpoints | **Non-destructive Git tree checkpoints** (or local backups outside Git) |
+| **Quota & resume resilience** | Fails on 5-hour quota limits and discards in-flight progress | **0-token Quota Auto-Resume** with SHA-256 track checkpoints, native `schedule` handoff, and `resume_run_id` |
 | **Run observability** | Opaque chat stream until completion | **Live four-tab Side Panel & full-screen MCP App** with transcript drill-down |
 
 <p align="center">
@@ -96,7 +101,7 @@ For the complete stage contracts, synthesis thresholds, and retry semantics, see
 
 FoxSwarm ships a visual monitor available in two synchronized Antigravity surfaces: a native Aux Pane Sidecar (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) that preloads its zero-framework HTML/CSS/JS shell and pixel mascot roster (11 animated WebP/WebM + 1 static awake, 11 sleeping; 23 embedded WebP sprites in the offline bundle) in RAM for `< 30 ms` cold open, and a full-screen global MCP App (`ui://foxswarm/app.html`). Both surfaces share the same snapshot engine (`shared/`) with a Shared SSE Watcher Hub (`GET /api/stream` in HTTP mode), incremental snapshot deltas (`sinceEtag` with full-snapshot fallback), HTTP `206` Range video streaming, CSRF-protected live Jury feedback notes, and ETag-based change detection.
 
-- **Overview**: Single-surface Option C Dynamic Island ranking **Needs you** (#1, amber dot + `"Needs you"` | `Chat` chevron, expanded `"Action needed"` + `"Open chat"` cue) > **Final render ready** (#2, emerald dot + `"Render ready"` | `Jury` chevron, expanded `"Final render ready"` + `"Open Jury"` cue, per-revision acknowledgment) > active running agent (#3), both sharing the native 220px monochrome silhouette with zero nested pills, plus inline phase mini-headers on multi-phase GOAL cards, enlarged clickable pixel mascots (opening the matching agent chat or Jury tab) with strict solo-turn mascot fidelity, calm **Recovered by Integrator** task tracking, `1-4` tab keyboard shortcuts, and 1-click links into active agent transcripts.
+- **Overview**: Single-surface Option C Dynamic Island ranking **Needs you** (#1, amber dot + `"Needs you"` | `Chat` chevron, expanded `"Action needed"` + `"Open chat"` cue) > **Final render ready** (#2, emerald dot + `"Render ready"` | `Jury` chevron, expanded `"Final render ready"` + `"Open Jury"` cue, per-revision acknowledgment) > **Quota paused** (`"Quota paused"` status pill and amber dot with live `tabular-nums` resume ETA countdown) > active running agent, sharing the native 220px monochrome silhouette with zero nested pills, plus inline phase mini-headers on multi-phase GOAL cards, enlarged clickable pixel mascots (opening the matching agent chat or Jury tab) with strict solo-turn mascot fidelity, calm **Recovered by Integrator** task tracking, `1-4` tab keyboard shortcuts, and 1-click links into active agent transcripts.
 - **Members**: Filterable roster (`All`, `Active`, `Done`, `Inactive`) with **Needs you** agents pinned first and wave accordions (`Prep`, `Group 1`, `Champion`, `Jury`).
 - **Graph (`Steps` & `Network`)**: Switch between a 5-lane pipeline flow (`Prep`, `Tracks`, `Groups`, `Champion`, `Jury`) with dashed amber revision loops and a radial hub-and-spoke topology map (auto-clustered for large swarms), complete with a step-by-step replay scrubber.
 - **Jury**: Visual-only **Final Render** viewer (HTTP `206` Range video player + image lightbox, strictly hidden on pure-code runs), scoped live **Jury feedback chat** with image attachments and video timecode pins (open only while a visual run is actively in Jury or Improver stages), smooth in-place 366ms Jury score and pillar bar transitions (`prefers-reduced-motion` safe), current-run score isolation (`Engineering`, `Design`, `Polish` sub-scores), phase duration breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver`), expandable judge cards, blocking issue tracking, and a collapsible **Previous jury runs** archive.
@@ -167,6 +172,24 @@ Or specify an explicit specialist count for larger tasks:
 
 Once `/foxswarm` is active in a conversation, follow-up code, UI, design, visual, or media edits automatically apply the Systematic Jury Rule (scaling down to Focused 1-Specialist + 2-Judge Jury mode for tiny single-component tweaks, while keeping pure verbal Q&A and Git/PR tasks on the solo Orchestrator). Open **FoxSwarm** from the link emitted at launch, the right side panel (`+` Aux Pane), or the global sidebar entrypoint to watch every specialist live.
 
+### Quota Auto-Resume CLI
+
+Inspect quota-paused runs, verify SHA-256 track checkpoints, export `resume_run_id` / native `schedule` handoff JSON, or wait silently at `0` LLM tokens with `skills/foxswarm/scripts/foxswarm_resume.py`:
+
+```bash
+# List runs currently paused for quota reset
+python skills/foxswarm/scripts/foxswarm_resume.py --list-paused
+
+# Check checkpoint state and verify completed track SHA-256 integrity
+python skills/foxswarm/scripts/foxswarm_resume.py --status --run-id <run_id>
+
+# Export exact resume_run_id Args and native schedule handoff JSON
+python skills/foxswarm/scripts/foxswarm_resume.py --export-args --run-id <run_id>
+
+# Wait silently at 0 tokens until quota reset (or cancel sentinel), then print resume JSON
+python skills/foxswarm/scripts/foxswarm_resume.py --wait --run-id <run_id> --poll-seconds 5
+```
+
 ### Optional Ecosystem Accelerators
 
 FoxSwarm runs out of the box with **zero external dependencies** and automatically discovers any local skills or MCP servers installed in your Antigravity environment (storing run history and lessons locally under `~/.gemini/foxswarm/`). Below are curated optional tools that pair especially well with FoxSwarm by domain:
@@ -196,7 +219,7 @@ FoxSwarm's MCP App server is listed and inspected on the [Glama MCP Server Direc
 | Document | Scope |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Plugin topology, Sidecar and MCP App data flow, shared read-only engine, and runtime state layout |
-| [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md) | Stage 1 Reframe & Sharpen, Stage 2 Parallel Specialists, Stage 3 Preflight Probes & Independent Jury |
+| [docs/WORKFLOW_STAGES.md](docs/WORKFLOW_STAGES.md) | Stage 1 Reframe & Sharpen, Stage 2 Parallel Specialists, Stage 3 Preflight Probes & Independent Jury, Quota-Wait Auto-Resume & Checkpointing |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common setup, runtime, monitor reload, and local run-state troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Versioned release history in Keep a Changelog format |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, coding standards, and pull request checklist |
