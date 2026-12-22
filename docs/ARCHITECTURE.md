@@ -185,7 +185,7 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 1. **Worker Type Routing (`resolve_worker_type_name`)**: Routes read-only intermediate group synthesis (`stage_2_semi`) to the sandboxed `research` agent type whenever no write or external access is required; automatically falls back once to `self` if the host harness rejects `type_name`.
 2. **Workspace Fallback (`is_workspace_share_error`)**: If `share` workspace mode cannot be provisioned (for example, unsupported worktree or non-Git folder), retries once on `inherit` with explicit patch-only instructions so shared files are never edited concurrently.
 3. **Transient Transport Retry (`is_transient_transport_error`)**: Retries transient network/API faults (HTTP 404/429/500/502/503/504, rate limits, connection resets, deadline exceeded) up to `2` times with exponential backoff (`2s`, `4s`).
-4. **Active Stall Watchdog (`await_with_stall_watchdog` + `SharedTranscriptPoller`)**: Uses a run-scoped O(1) `SharedTranscriptPoller` backed by `scan_agent_transcripts_batch` (one shared `brain_dir` scan per `10.0s` poll tick across all concurrent workers, tracking both `transcript.jsonl` and `transcript_full.jsonl` `(st_mtime_ns, st_size)` signatures via `conversation_id` or `[ARENA_TAG run=<run_id> agent=<agent_key>]` with bounded head-tag caching) and separates `initial_think_timeout_s` from post-activity `stall_timeout_s`.
+4. **Active Stall Watchdog (`await_with_stall_watchdog` + `SharedTranscriptPoller`)**: Uses a run-scoped O(1) `SharedTranscriptPoller` backed by `scan_agent_transcripts_batch` (one shared `brain_dir` scan per `10.0s` poll tick across all concurrent workers, tracking `transcript.jsonl`, `transcript_full.jsonl`, and sibling `../tasks/*.log` `(st_mtime_ns, st_size)` signatures via `conversation_id` or `[ARENA_TAG run=<run_id> agent=<agent_key>]` with bounded head-tag caching) and separates `initial_think_timeout_s` from post-activity `stall_timeout_s`.
 
 | Phase | Standard Stall Timeout | Standard Hard Timeout | Heavy Media (`video_motion` / `3d_webgl`) Stall | Heavy Media Hard |
 | --- | --- | --- | --- | --- |
@@ -193,14 +193,14 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 | `judge` | `270s` | `720s` | `330s` | `900s` |
 | `stage_1` / `director` / `grounding` | `300s` | `780s` | `300s` | `780s` |
 | `semi` (Group Synthesis) | `360s` | `1080s` | `360s` | `1080s` |
-| `improve` | `270s` | `1200s` | `360s` | `1800s` |
+| `improve` | `270s` | `1200s` | `600s` | `2400s` |
 | `compete` | `420s` | `1500s` | `600s` | `2400s` |
 | `synth` / `visual_ab` / focused `compete` | `480s` | `1800s` | `660s` | `2700s` |
 | Default fallback | `360s` | `1200s` | `360s` | `1200s` |
 
-`improve` rounds also record soft `no_file_change_s` telemetry alongside the tightened `270s`/`360s` idle stall ceilings.
+`improve` rounds also record soft `no_file_change_s` telemetry alongside the `270s` standard / `600s` heavy-media idle stall ceilings.
 
-When an agent exceeds its stall or hard ceiling, `AgentStallError` cancels the hung coroutine cleanly, emits `agent_stalled`, and (when `recover_on_stall=True`) runs at most `1` focused recovery attempt at `0.75x` tightened timeout ceilings. If recovery also fails, peer waves continue unblocked and the incomplete track is explicitly handed to the Lead Integrator for direct takeover.
+When an agent exceeds its stall or hard ceiling, `AgentStallError` cancels the hung coroutine cleanly, emits `agent_stalled`, and (when `recover_on_stall=True`) runs at most `1` focused recovery attempt (preserving `1.0x` ceilings on unoverridden heavy-media runs so long exports are not killed faster, and applying `0.75x` tightened ceilings on standard or explicitly overridden runs). If recovery also fails, peer waves continue unblocked and the incomplete track is explicitly handed to the Lead Integrator for direct takeover.
 
 All local probe subprocesses execute through `run_subprocess_bounded()` with `CREATE_NO_WINDOW` on Windows and guaranteed process-tree termination on timeout (`taskkill /F /T /PID` on Windows plus `proc.kill()`), preventing visible pop-up windows or orphaned child processes.
 

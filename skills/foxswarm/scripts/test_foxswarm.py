@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -7757,6 +7758,356 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertIsNone(in_ckpt.get("quota_pause"))
         finally:
             shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_69_long_export_watchdog_heavy_media_recovery_and_jury_guard(self):
+        # 1. read_transcript_progress_signature tracks sibling ../tasks/*.log safely without touching transcript.jsonl
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t69_brain_")
+        try:
+            cid = "d6912222-3333-4444-5555-666677778888"
+            sysgen_dir = os.path.join(tmp_brain, cid, ".system_generated")
+            logs_dir = os.path.join(sysgen_dir, "logs")
+            tasks_dir = os.path.join(sysgen_dir, "tasks")
+            os.makedirs(logs_dir, exist_ok=True)
+            tr_p = os.path.join(logs_dir, "transcript.jsonl")
+            with open(tr_p, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t69 agent=stage_3_r2_improve_1]"}) + "\n")
+
+            self.assertIsNone(arena_core.read_transcript_progress_signature(""))
+            self.assertIsNone(arena_core.read_transcript_progress_signature(os.path.join(logs_dir, "missing.jsonl")))
+
+            sig_no_tasks = arena_core.read_transcript_progress_signature(tr_p)
+            self.assertIsNotNone(sig_no_tasks)
+
+            os.makedirs(tasks_dir, exist_ok=True)
+            self.assertEqual(arena_core.read_transcript_progress_signature(tr_p), sig_no_tasks)
+
+            # Non-.log files and subdirectories named *.log must be ignored
+            with open(os.path.join(tasks_dir, "task-meta.json"), "w", encoding="utf-8") as f:
+                f.write('{"status":"running"}\n')
+            os.makedirs(os.path.join(tasks_dir, "nested_dir.log"), exist_ok=True)
+            self.assertEqual(arena_core.read_transcript_progress_signature(tr_p), sig_no_tasks)
+
+            # Active sibling tasks/task-*.log growth updates signature even while transcript.jsonl stays unchanged
+            tr_stat_before = os.stat(tr_p)
+            log_a = os.path.join(tasks_dir, "task-ffmpeg-export.log")
+            with open(log_a, "w", encoding="utf-8") as f:
+                f.write("frame=120 fps=30 time=00:00:04.00\n")
+            sig_log1 = arena_core.read_transcript_progress_signature(tr_p)
+            self.assertNotEqual(sig_log1, sig_no_tasks)
+            self.assertGreater(sig_log1[1], sig_no_tasks[1])
+            self.assertGreaterEqual(sig_log1[0], sig_no_tasks[0])
+
+            with open(log_a, "a", encoding="utf-8") as f:
+                f.write("frame=240 fps=30 time=00:00:08.00\n")
+            sig_log2 = arena_core.read_transcript_progress_signature(tr_p)
+            self.assertNotEqual(sig_log2, sig_log1)
+            self.assertGreater(sig_log2[1], sig_log1[1])
+
+            # Second sibling .log file sums into total size
+            log_b = os.path.join(tasks_dir, "task-gif-palette.log")
+            with open(log_b, "w", encoding="utf-8") as f:
+                f.write("palettegen pass 1 done\n")
+            sig_log3 = arena_core.read_transcript_progress_signature(tr_p)
+            self.assertGreater(sig_log3[1], sig_log2[1])
+            # Active open-handle streaming on Windows NTFS (write + flush without closing handle)
+            # must immediately update the signature via live MFT metadata (os.lstat), not stale scandir cache
+            log_live = os.path.join(tasks_dir, "task-live-open.log")
+            with open(log_live, "w", encoding="utf-8") as live_fh:
+                live_fh.write("frame=300 fps=30 time=00:00:10.00\n")
+                live_fh.flush()
+                sig_open_1 = arena_core.read_transcript_progress_signature(tr_p)
+                self.assertNotEqual(sig_open_1, sig_log3)
+                self.assertGreater(sig_open_1[1], sig_log3[1])
+
+                live_fh.write("frame=420 fps=30 time=00:00:14.00\n")
+                live_fh.flush()
+                sig_open_2 = arena_core.read_transcript_progress_signature(tr_p)
+                self.assertNotEqual(sig_open_2, sig_open_1)
+                self.assertGreater(sig_open_2[1], sig_open_1[1])
+
+            tr_stat_after = os.stat(tr_p)
+            self.assertEqual((tr_stat_before.st_mtime_ns, tr_stat_before.st_size), (tr_stat_after.st_mtime_ns, tr_stat_after.st_size))
+
+            # Symlinked .log entries must be skipped via follow_symlinks=False without invoking os.lstat,
+            # and non-regular TOCTOU swaps must be filtered out via stat.S_ISREG(tst.st_mode)
+            class _FakeSymlinkEntry:
+                name = "task-symlink.log"
+                path = os.path.join(tasks_dir, "task-symlink.log")
+
+                def is_file(self, *, follow_symlinks=True):
+                    if follow_symlinks:
+                        raise AssertionError("follow_symlinks=False must be enforced on task log entries")
+                    return False
+
+                def stat(self, *, follow_symlinks=True):
+                    raise AssertionError("symlinked task log entry must not be stat'd")
+
+            class _FakeToctouSymlinkEntry:
+                name = "task-toctou.log"
+                path = os.path.join(tasks_dir, "task-toctou.log")
+
+                def is_file(self, *, follow_symlinks=True):
+                    if follow_symlinks:
+                        raise AssertionError("follow_symlinks=False must be enforced on task log entries")
+                    return True
+
+                def stat(self, *, follow_symlinks=True):
+                    raise AssertionError("task log progress must use os.lstat, not cached DirEntry.stat")
+
+            class _FakeScandirCtx:
+                def __init__(self, entries):
+                    self._entries = entries
+
+                def __enter__(self):
+                    return iter(self._entries)
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            orig_scandir = os.scandir
+            orig_lstat = os.lstat
+
+            def _guarded_lstat(p, *args, **kwargs):
+                base = os.path.basename(str(p))
+                if base == "task-symlink.log":
+                    raise AssertionError("symlinked task log entry must not be lstat'd when is_file(follow_symlinks=False) is False")
+                if base == "task-toctou.log":
+                    return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 4096, 0, 9999999999, 0))
+                return orig_lstat(p, *args, **kwargs)
+
+            try:
+                os.lstat = _guarded_lstat
+                os.scandir = lambda _p: _FakeScandirCtx([_FakeSymlinkEntry()])
+                self.assertEqual(arena_core.read_transcript_progress_signature(tr_p), sig_no_tasks)
+
+                os.scandir = lambda _p: _FakeScandirCtx([_FakeToctouSymlinkEntry()])
+                self.assertEqual(arena_core.read_transcript_progress_signature(tr_p), sig_no_tasks)
+            finally:
+                os.scandir = orig_scandir
+                os.lstat = orig_lstat
+
+            # Live await_with_stall_watchdog + SharedTranscriptPoller proof: streaming ../tasks/*.log prevents false stall,
+            # while hard_timeout_s still catches runaway loops
+            wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+            wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+            poller_defs = [
+                n for n in wf_ast.body[0].body
+                if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef))
+                and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")
+            ]
+            ns_pol = {
+                "asyncio": asyncio,
+                "time": time,
+                "arena_core": arena_core,
+                "active_studios": ["video_motion"],
+                "agent_stall_timeout_override": None,
+                "agent_hard_timeout_override": None,
+                "agent_watchdog_poll_override": None,
+            }
+            mod_pol = self._load_temp_module(
+                "_foxswarm_t69_poller",
+                ast.unparse(ast.Module(body=poller_defs, type_ignores=[])),
+                initial_globals=ns_pol,
+            )
+
+            async def _verify_task_log_watchdog():
+                pol = mod_pol.SharedTranscriptPoller(run_id="run_t69", brain_dir=tmp_brain)
+                mod_pol.transcript_poller = pol
+                aw = mod_pol.await_with_stall_watchdog
+                try:
+                    live_watchdog_log = os.path.join(tasks_dir, "task-watchdog-open.log")
+
+                    async def _streaming_export():
+                        with open(live_watchdog_log, "w", encoding="utf-8") as fh:
+                            for step in range(10):
+                                await asyncio.sleep(0.055)
+                                fh.write(f"export chunk {step}\n")
+                                fh.flush()
+                        return "EXPORT_OK"
+
+                    res = await aw(
+                        _streaming_export(),
+                        "stage_3_r2_improve",
+                        "R2 · Media Improver",
+                        "stage_3_r2_improve_1",
+                        stall_timeout_s=0.25,
+                        initial_think_timeout_s=0.25,
+                        hard_timeout_s=2.5,
+                        poll_interval_s=0.03,
+                        poller=pol,
+                    )
+                    self.assertEqual(res, "EXPORT_OK")
+
+                    runaway_log = os.path.join(tasks_dir, "task-watchdog-runaway.log")
+
+                    async def _infinite_logger():
+                        idx = 0
+                        with open(runaway_log, "w", encoding="utf-8") as fh:
+                            while True:
+                                await asyncio.sleep(0.04)
+                                idx += 1
+                                fh.write(f"loop {idx}\n")
+                                fh.flush()
+
+                    with self.assertRaises(arena_core.AgentStallError) as hard_ctx:
+                        await aw(
+                            _infinite_logger(),
+                            "stage_3_r2_improve",
+                            "R2 · Runaway Logger",
+                            "stage_3_r2_improve_1",
+                            stall_timeout_s=0.25,
+                            initial_think_timeout_s=0.25,
+                            hard_timeout_s=0.45,
+                            poll_interval_s=0.03,
+                            poller=pol,
+                        )
+                    self.assertEqual(hard_ctx.exception.kind, "hard_timeout")
+                finally:
+                    await pol.aclose()
+
+            asyncio.run(_verify_task_log_watchdog())
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+
+        # 2. resolve_agent_timeouts: heavy_media improve upgraded to (600, 720, 2400) while standard stays (270, 360, 1200)
+        for heavy_studios in (["video_motion"], ["3d_webgl"], ["video_motion", "ai_visuals_brand"]):
+            t_hm = arena_core.resolve_agent_timeouts("stage_3_r2_improve", heavy_studios)
+            self.assertEqual(
+                (t_hm["stall_timeout_s"], t_hm["initial_think_timeout_s"], t_hm["hard_timeout_s"]),
+                (600.0, 720.0, 2400.0),
+                f"Unexpected heavy_media improve timeouts for {heavy_studios}: {t_hm}",
+            )
+        for std_studios in (["code_strategy"], ["apps_web_ui"], ["ai_visuals_brand"], []):
+            t_std = arena_core.resolve_agent_timeouts("stage_3_r1_improve", std_studios)
+            self.assertEqual(
+                (t_std["stall_timeout_s"], t_std["initial_think_timeout_s"], t_std["hard_timeout_s"]),
+                (270.0, 360.0, 1200.0),
+                f"Unexpected standard improve timeouts for {std_studios}: {t_std}",
+            )
+        t_hm_ov = arena_core.resolve_agent_timeouts("stage_3_r2_improve", ["video_motion"], stall_override=90, hard_override=300)
+        self.assertEqual((t_hm_ov["stall_timeout_s"], t_hm_ov["initial_think_timeout_s"], t_hm_ov["hard_timeout_s"]), (90.0, 90.0, 300.0))
+
+        # 3. safe_run_agent stall recovery preserves 1.0x on unoverridden heavy_media, shrinks 0.75x on standard/overridden
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+        sra_defs = [
+            n for n in wf_ast.body[0].body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name in ("_parse_partial_score", "_extract_judge_partial", "_estimate_payload_bytes", "safe_run_agent")
+        ]
+        sra_src = ast.unparse(ast.Module(body=sra_defs, type_ignores=[]))
+
+        async def _run_recovery_case(studios_val, stall_ov=None, hard_ov=None):
+            recorded = []
+            seq = {"k": 0}
+
+            class _FakeAgent:
+                conversation_id = "conv-rec-t69"
+
+                def __init__(self, prompt):
+                    self.prompt = prompt
+
+            async def _fake_watchdog(a_obj, _phase, _role, _tag, **kw):
+                recorded.append({
+                    "stall": kw["stall_timeout_s"],
+                    "init": kw["initial_think_timeout_s"],
+                    "hard": kw["hard_timeout_s"],
+                    "prompt": a_obj.prompt,
+                })
+                if len(recorded) == 1:
+                    raise arena_core.AgentStallError("stalled once", kind="stall", elapsed_s=kw["stall_timeout_s"], idle_s=kw["stall_timeout_s"])
+                return {"summary": "recovered cleanly"}
+
+            def _next_key(p):
+                seq["k"] += 1
+                return f"{p}_{seq['k']}"
+
+            ns_sra = {
+                "asyncio": asyncio,
+                "time": time,
+                "arena_core": arena_core,
+                "active_studios": list(studios_val),
+                "agent_stall_timeout_override": stall_ov,
+                "agent_hard_timeout_override": hard_ov,
+                "agent_watchdog_poll_override": None,
+                "recover_on_stall": True,
+                "model_tier": "inherit",
+                "run_id": "run_t69_rec",
+                "next_agent_key": _next_key,
+                "emit_live": lambda *_a, **_kw: None,
+                "log": lambda *_a, **_kw: None,
+                "telemetry": arena_core.TelemetryTracker(),
+                "agent": lambda prompt, **_kw: _FakeAgent(prompt),
+                "await_with_stall_watchdog": _fake_watchdog,
+                "_is_quota_exc": lambda _e: False,
+                "_build_quota_error_from_exc": lambda *_a, **_kw: (None, {"delay_s": 0, "resume_at_iso": "", "source": ""}, ""),
+                "quota_wait_cycles_session": 0,
+            }
+            mod_sra = self._load_temp_module(f"_foxswarm_t69_sra_{len(studios_val)}_{stall_ov}", sra_src, initial_globals=ns_sra)
+            out = await mod_sra.safe_run_agent("stage_3_r2_improve", "Render final deliverables.", {}, "R2 · Improver")
+            return out, recorded
+
+        async def _verify_all_recovery_cases():
+            # 3a. Heavy media unoverridden (video_motion + ai_visuals_brand): 1.0x preserved + incremental/progress hint
+            out_vm, rec_vm = await _run_recovery_case(["video_motion", "ai_visuals_brand"], stall_ov=None, hard_ov=None)
+            self.assertTrue(out_vm["ok"] and out_vm["recovered_from_stall"])
+            self.assertEqual(len(rec_vm), 2)
+            self.assertEqual((rec_vm[0]["stall"], rec_vm[0]["init"], rec_vm[0]["hard"]), (600.0, 720.0, 2400.0))
+            self.assertEqual((rec_vm[1]["stall"], rec_vm[1]["init"], rec_vm[1]["hard"]), (600.0, 720.0, 2400.0))
+            rec_prompt_low = rec_vm[1]["prompt"].lower()
+            self.assertTrue(rec_vm[1]["prompt"].startswith("Recovery Mode:"))
+            self.assertIn("incrementally", rec_prompt_low)
+            self.assertIn("per file", rec_prompt_low)
+            self.assertIn("progress logs", rec_prompt_low)
+
+            # 3b. Heavy media unoverridden (3d_webgl): 1.0x preserved
+            out_3d, rec_3d = await _run_recovery_case(["3d_webgl"], stall_ov=None, hard_ov=None)
+            self.assertTrue(out_3d["ok"] and out_3d["recovered_from_stall"])
+            self.assertEqual((rec_3d[1]["stall"], rec_3d[1]["init"], rec_3d[1]["hard"]), (600.0, 720.0, 2400.0))
+
+            # 3c. Non-heavy-media (code_strategy): 0.75x shrink preserved
+            out_cs, rec_cs = await _run_recovery_case(["code_strategy"], stall_ov=None, hard_ov=None)
+            self.assertTrue(out_cs["ok"] and out_cs["recovered_from_stall"])
+            self.assertEqual((rec_cs[0]["stall"], rec_cs[0]["init"], rec_cs[0]["hard"]), (270.0, 360.0, 1200.0))
+            self.assertEqual((rec_cs[1]["stall"], rec_cs[1]["init"], rec_cs[1]["hard"]), (202.5, 202.5, 900.0))
+
+            # 3d. Heavy media with explicit stall override (e.g. fast tests): 0.75x shrink preserved
+            out_ov, rec_ov = await _run_recovery_case(["video_motion"], stall_ov=0.4, hard_ov=1.0)
+            self.assertTrue(out_ov["ok"] and out_ov["recovered_from_stall"])
+            self.assertEqual((rec_ov[0]["stall"], rec_ov[0]["init"], rec_ov[0]["hard"]), (0.4, 0.4, 1.0))
+            self.assertEqual((rec_ov[1]["stall"], rec_ov[1]["init"], rec_ov[1]["hard"]), (0.3, 0.3, 0.75))
+
+        asyncio.run(_verify_all_recovery_cases())
+
+        # 4. SKILL.md forbids manual post-failure Jury bypass while preserving < 95 lines, English, tool-call-first & hygiene
+        skill_path = os.path.join(ARENA_ROOT, "SKILL.md")
+        with open(skill_path, "rb") as f:
+            sk_bytes = f.read()
+        self.assertFalse(sk_bytes.startswith(b"\xef\xbb\xbf"))
+        sk_raw = sk_bytes.decode("utf-8")
+        sk_lines = sk_raw.splitlines()
+        self.assertLess(len(sk_lines), 95, f"SKILL.md must stay < 95 lines, got {len(sk_lines)}")
+        self.assertFalse(arena_core.detect_long_dashes(sk_raw)["found"])
+        sk_low = sk_raw.lower()
+        self.assertRegex(
+            sk_low,
+            r"never\b.{0,80}\b(?:hand[- ]fix|hand[- ]patch|export)\b.{0,90}\bbypass\b.{0,25}\bjury\b",
+            "SKILL.md must forbid manual post-failure edits/exports bypassing the Jury",
+        )
+        self.assertRegex(
+            sk_low,
+            r"(?:unapproved|failed).{0,160}re-run\s+`?run_workflow`?.{0,80}focused mode",
+            "SKILL.md must direct re-running run_workflow (Focused Mode) after unapproved/failed runs",
+        )
+
+        # 5. docs/ARCHITECTURE.md synced with sibling ../tasks/*.log monitoring and 600s/2400s heavy-media improve ceilings
+        arch_path = os.path.join(PLUGIN_ROOT, "docs", "ARCHITECTURE.md")
+        with open(arch_path, encoding="utf-8") as f:
+            arch_txt = f.read()
+        self.assertFalse(arena_core.detect_long_dashes(arch_txt)["found"])
+        self.assertIn("../tasks/*.log", arch_txt)
+        self.assertIn("| `improve` | `270s` | `1200s` | `600s` | `2400s` |", arch_txt)
+        self.assertIn("1.0x", arch_txt)
 
 
 if __name__ == "__main__":
