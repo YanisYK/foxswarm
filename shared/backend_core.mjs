@@ -801,20 +801,17 @@ function attachBrainConversationIds(runId, rawTask, agents, verdicts, runDir) {
     }
   }
 
-  // Mirror matched judge conversation_ids and timestamps onto verdicts so clicking a Judge row opens its real chat too!
-  const agentsByRoleLow = new Map();
-  for (const a of agents) {
-    const k = String(a.role || '').toLowerCase();
-    if (k && !agentsByRoleLow.has(k)) agentsByRoleLow.set(k, a);
-  }
+  // Mirror matched judge conversation_ids, timestamps, and canonical mascot_key onto verdicts
   for (const v of verdicts || []) {
-    const jLow = String(v.judge || '').toLowerCase();
-    const agMatch = agentsByRoleLow.get(jLow);
+    const agMatch = findMatchingJudgeAgentForVerdict(v, agents);
     if (agMatch) {
       if (!v.conversation_id && agMatch.conversation_id) v.conversation_id = agMatch.conversation_id;
       if (!v.ts && (agMatch.finished_at || agMatch.updated_at || agMatch.started_at)) {
         v.ts = agMatch.finished_at || agMatch.updated_at || agMatch.started_at;
       }
+      if (!v.mascot_key) v.mascot_key = resolveAgentMascotKey(agMatch);
+    } else if (!v.mascot_key) {
+      v.mascot_key = resolveJudgeMascotKey(v, agents);
     }
   }
 }
@@ -1444,9 +1441,11 @@ export function computeJuryPillars(verdicts, preflight, fallbackScore) {
 
 function cloneSanitizedVerdict(v) {
   if (!v || typeof v !== 'object') return null;
+  const judgeName = stripLongDashes(String(v.judge || 'Judge').trim() || 'Judge');
   const out = {
     ...v,
-    judge: stripLongDashes(String(v.judge || 'Judge').trim() || 'Judge'),
+    judge: judgeName,
+    mascot_key: resolveJudgeMascotKey({ ...v, judge: judgeName }),
   };
   if (typeof v.verdict === 'string') out.verdict = stripLongDashes(v.verdict);
   if (typeof v.verdict_summary === 'string') out.verdict_summary = stripLongDashes(v.verdict_summary);
@@ -1997,15 +1996,24 @@ function finalizeBoardPosts(rawPosts) {
     const tsRaw = String(p.ts || '').trim();
     const tsMs = tsRaw ? Date.parse(tsRaw) : NaN;
     const authorId = String(p.author_id || 'agent').trim() || 'agent';
+    const authorRole = stripLongDashes(String(p.author_role || 'Agent').trim()) || 'Agent';
     const kind = validKinds.has(p.kind) ? p.kind : 'update';
+    const fallbackMascot = inferMascotKey(
+      authorRole,
+      p.author_stage_id || (kind === 'verdict' ? 's4_jury_vision' : ''),
+      p.author_raw_stage || (kind === 'verdict' ? 'stage_3_judge' : ''),
+      authorId
+    );
+    const mascotKey = sanitizeMascotKey(p.mascot_key, fallbackMascot);
     indexed.push({
       _idx: i,
       _tsMs: Number.isFinite(tsMs) ? tsMs : null,
       _runScope: String(p._runScope || ''),
       author_id: authorId,
-      author_role: stripLongDashes(String(p.author_role || 'Agent').trim()) || 'Agent',
+      author_role: authorRole,
       author_conversation_id: p.author_conversation_id || null,
       author_status: String(p.author_status || 'done'),
+      mascot_key: mascotKey,
       kind,
       mentions: normalizeBoardMentions(p.mentions),
       ts: tsRaw,
@@ -2034,6 +2042,7 @@ function finalizeBoardPosts(rawPosts) {
       author_role: item.author_role,
       author_conversation_id: item.author_conversation_id,
       author_status: item.author_status,
+      mascot_key: item.mascot_key,
       kind: item.kind,
       mentions: item.mentions,
       body_fr: item.body_fr,
@@ -2884,14 +2893,172 @@ function hashRoleStr(s) {
   return h;
 }
 
-export function inferMascotKey(role, stageId = '') {
-  const r = String(role || '').toLowerCase();
-  const st = String(stageId || '').toLowerCase();
-  if (r.includes('diable') || r.includes('avocat') || r.includes('devil') || r.includes('advocate')) return 'avocat_diable';
-  if ((r.includes('juge') || r.includes('judge')) && (r.includes('design') || r.includes('qualit') || r.includes('skill'))) return 'juge_design';
-  if (r.includes('benchmark') || r.includes('mondial') || r.includes('world') || r.includes('audit')) return 'juge_mondial';
-  if (r.includes('improv')) return 'codeur';
-  if (r.includes('juge') || r.includes('judge') || (st.includes('jury') && !r.includes('improv'))) return 'juge_tech';
+function normalizeRoleForMascotHash(role, stageId = '') {
+  const base = String(role || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!base) return String(stageId || '').toLowerCase().trim();
+  let stripped = base;
+  const prefixRe =
+    /^(?:(?:r|w|v|g|f)\d+|round\s+\d+|wave\s+\d+|group\s+\d+|focused\s+specialist|parallel\s+module\s+builder|specialist|sub-?agent|track|piste)\s*(?:[\u00b7·:\-|]\s*)+/i;
+  for (let i = 0; i < 4; i++) {
+    const next = stripped.replace(prefixRe, '').trim();
+    if (!next || next === stripped) break;
+    stripped = next;
+  }
+  const generic = new Set([
+    '',
+    'agent',
+    'specialist',
+    'builder',
+    'track',
+    'piste',
+    'sub-agent',
+    'subagent',
+    'worker',
+    'task',
+    'step',
+  ]);
+  const chosen = generic.has(stripped) ? base : stripped;
+  return chosen.replace(/[^a-z0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim() || base;
+}
+
+function isNonJudgeMascotStage(r, st, rawSt) {
+  if (
+    rawSt.includes('compete') ||
+    rawSt.includes('semi') ||
+    rawSt.includes('synth') ||
+    rawSt.includes('improve') ||
+    rawSt.includes('director') ||
+    rawSt.includes('grounding') ||
+    rawSt.includes('visual_ab') ||
+    rawSt === 'stage_0' ||
+    st === 's0_init' ||
+    st === 's1_director' ||
+    st === 'v4_2_tournoi' ||
+    st === 's3_fusion_ab' ||
+    st === 'v4_3_finale' ||
+    r.includes('improv') ||
+    /^[vwg]\d+\s*[\u00b7·]/.test(r) ||
+    /^(?:focused\s+specialist|parallel\s+module\s+builder)\b/.test(r)
+  ) {
+    return true;
+  }
+  if (st === 's2_tournoi' && rawSt !== 'subagent' && rawSt !== 'subagent_pending') {
+    return true;
+  }
+  return false;
+}
+
+function isJudgeMascotContext(r, st, rawSt) {
+  if (isNonJudgeMascotStage(r, st, rawSt)) return false;
+  const stageAll = `${st} ${rawSt}`;
+  return (
+    stageAll.includes('jury') ||
+    stageAll.includes('audit') ||
+    stageAll.includes('judge') ||
+    stageAll.includes('stage_3') ||
+    r.includes('juge') ||
+    r.includes('judge') ||
+    r.includes('avocat') ||
+    r.includes('diable') ||
+    r.includes('devil') ||
+    r.includes('advocate') ||
+    r.includes('benchmark mondial') ||
+    r.includes('world benchmark')
+  );
+}
+
+function resolveJudgeKeyFromRole(r) {
+  if (r.includes('diable') || r.includes('avocat') || r.includes('devil') || r.includes('advocate')) {
+    return 'avocat_diable';
+  }
+  if (r.includes('design') || r.includes('qualit') || r.includes('skill')) {
+    return 'juge_design';
+  }
+  if (r.includes('benchmark') || r.includes('mondial') || r.includes('world')) {
+    return 'juge_mondial';
+  }
+  return 'juge_tech';
+}
+
+function extractJudgeFamilyCore(label) {
+  const s = String(label || '').toLowerCase();
+  if (s.includes('benchmark') && /diable|avocat|devil|advocate/.test(s)) return 'world_advocate';
+  if (/diable|avocat|devil|advocate/.test(s)) return 'advocate';
+  if (/mondial|world|benchmark/.test(s)) return 'world';
+  if (/design|qualit|skill/.test(s)) return 'design';
+  if (/engineer|tech|preuve|proof/.test(s)) return 'tech';
+  if (/full\s+jury|comprehensive/.test(s)) return 'full';
+  return '';
+}
+
+function isJudgeAgentRecordCore(ag) {
+  if (!ag || typeof ag !== 'object') return false;
+  return isJudgeMascotContext(
+    String(ag.role || ag.judge || '').toLowerCase().trim(),
+    String(ag.stage_id || '').toLowerCase().trim(),
+    String(ag.raw_stage || '').toLowerCase().trim()
+  );
+}
+
+function findMatchingJudgeAgentForVerdict(v, agents) {
+  if (!v || typeof v !== 'object' || !Array.isArray(agents) || agents.length === 0) return null;
+  const judgeAgents = agents.filter((a) => a && !a.is_planned && isJudgeAgentRecordCore(a));
+  if (judgeAgents.length === 0) return null;
+  if (v.conversation_id) {
+    const byCid = judgeAgents.find((a) => a.conversation_id && a.conversation_id === v.conversation_id);
+    if (byCid) return byCid;
+  }
+  const jLow = String(v.judge || '').toLowerCase().trim();
+  if (!jLow) return null;
+  const byExact = judgeAgents.find((a) => String(a.role || '').toLowerCase().trim() === jLow);
+  if (byExact) return byExact;
+  const jNorm = normalizeRoleForMascotHash(v.judge);
+  if (jNorm) {
+    const byNorm = judgeAgents.find((a) => normalizeRoleForMascotHash(a.role) === jNorm);
+    if (byNorm) return byNorm;
+  }
+  const fam = extractJudgeFamilyCore(jLow);
+  if (fam) {
+    const byExactFam = judgeAgents.find((a) => extractJudgeFamilyCore(a.role) === fam);
+    if (byExactFam) return byExactFam;
+    if (fam === 'world' || fam === 'world_advocate') {
+      const byCompat = judgeAgents.find((a) => {
+        const af = extractJudgeFamilyCore(a.role);
+        return af === 'world' || af === 'world_advocate';
+      });
+      if (byCompat) return byCompat;
+    }
+  }
+  return null;
+}
+
+export function inferMascotKey(role, stageId = '', rawStage = '', agentId = '') {
+  const extra = rawStage && typeof rawStage === 'object' ? rawStage : null;
+  const r = String(role || '').toLowerCase().trim();
+  const st = String(stageId || '').toLowerCase().trim();
+  const rawSt = String(extra ? extra.rawStage || extra.raw_stage || '' : rawStage || '').toLowerCase().trim();
+  const aid = String(extra ? extra.agentId || extra.id || '' : agentId || '').toLowerCase().trim();
+
+  if (
+    aid === 'user_steering' ||
+    r === 'user' ||
+    aid === 'live_lead' ||
+    rawSt === 'coordinator' ||
+    rawSt === 'historical_coordinator'
+  ) {
+    return 'directeur';
+  }
+  if (r.includes('improv') || rawSt.includes('improve') || st.includes('improve')) {
+    return 'codeur';
+  }
+  if (isJudgeMascotContext(r, st, rawSt)) {
+    return resolveJudgeKeyFromRole(r);
+  }
   if (
     r.includes('directeur') ||
     r.includes('director') ||
@@ -2904,26 +3071,108 @@ export function inferMascotKey(role, stageId = '') {
   ) {
     return 'directeur';
   }
-  if (r.includes('détecteur') || r.includes('detecteur') || r.includes('routeur') || r.includes('router') || r.includes('studios') || st === 's0_init') {
+  if (
+    r.includes('détecteur') ||
+    r.includes('detecteur') ||
+    r.includes('routeur') ||
+    r.includes('router') ||
+    r.includes('studios') ||
+    st === 's0_init' ||
+    rawSt === 'stage_0' ||
+    aid === 'stage_0_core'
+  ) {
     return 'studios';
   }
-  if (r.includes('ancrage') || r.includes('ground') || r.includes('mobbin') || r.includes('référence') || r.includes('reference') || r.includes('research') || r.includes('explor')) {
+  if (
+    r.includes('ancrage') ||
+    r.includes('ground') ||
+    r.includes('mobbin') ||
+    r.includes('référence') ||
+    r.includes('reference') ||
+    r.includes('research') ||
+    r.includes('explor') ||
+    rawSt.includes('grounding')
+  ) {
     return 'ancrage';
   }
-  if (r.includes('sélecteur') || r.includes('selecteur') || r.includes('selector') || r.includes('a/b') || r.includes('visuel') || r.includes('visual') || r.includes('browser')) {
+  if (
+    r.includes('sélecteur') ||
+    r.includes('selecteur') ||
+    r.includes('selector') ||
+    r.includes('a/b') ||
+    r.includes('visuel') ||
+    r.includes('visual') ||
+    r.includes('browser') ||
+    rawSt.includes('visual_ab')
+  ) {
     return 'visuel_ab';
   }
-  if (r.includes('fusion') || r.includes('finale') || r.includes('champion') || r.includes('demi-finaliste') || r.includes('semifinal') || r.includes('synth') || r.includes('integrat') || st.includes('fusion') || st.includes('synth')) {
+  if (
+    r.includes('fusion') ||
+    r.includes('finale') ||
+    r.includes('champion') ||
+    r.includes('demi-finaliste') ||
+    r.includes('semifinal') ||
+    r.includes('synth') ||
+    r.includes('integrat') ||
+    st.includes('fusion') ||
+    st.includes('synth') ||
+    rawSt.includes('synth') ||
+    rawSt.includes('semi')
+  ) {
     return 'fusionneur';
   }
-  if (r.includes('architect') || r.includes('code') || r.includes('backend') || r.includes('sqlite') || r.includes('engine') || r.includes('pipeline') || r.includes('debug') || r.includes('test') || r.includes('engineer')) {
+  if (
+    r.includes('architect') ||
+    r.includes('code') ||
+    r.includes('backend') ||
+    r.includes('sqlite') ||
+    r.includes('engine') ||
+    r.includes('pipeline') ||
+    r.includes('debug') ||
+    r.includes('test') ||
+    r.includes('engineer')
+  ) {
     return 'codeur';
   }
-  if (r.includes('motion') || r.includes('design') || r.includes('ressort') || r.includes('spring') || r.includes('ui') || r.includes('craft')) {
+  if (
+    r.includes('motion') ||
+    r.includes('design') ||
+    r.includes('ressort') ||
+    r.includes('spring') ||
+    r.includes('ui') ||
+    r.includes('craft')
+  ) {
     return 'designer';
   }
   const pool = ['codeur', 'designer', 'ancrage', 'visuel_ab', 'studios'];
-  return pool[hashRoleStr(r || st) % pool.length];
+  return pool[hashRoleStr(normalizeRoleForMascotHash(role, stageId)) % pool.length];
+}
+
+export function resolveAgentMascotKey(ag) {
+  if (!ag || typeof ag !== 'object') return 'directeur';
+  const explicit = typeof ag.mascot_key === 'string' ? ag.mascot_key.trim() : '';
+  if (explicit && VALID_MASCOT_KEYS.has(explicit)) return explicit;
+  return inferMascotKey(
+    ag.role || ag.judge || ag.name || '',
+    ag.stage_id || '',
+    ag.raw_stage || '',
+    ag.id || ''
+  );
+}
+
+export function resolveJudgeMascotKey(judgeOrVerdict, agents = []) {
+  if (judgeOrVerdict && typeof judgeOrVerdict === 'object') {
+    const matched = findMatchingJudgeAgentForVerdict(judgeOrVerdict, agents);
+    if (matched) return resolveAgentMascotKey(matched);
+    const explicit = typeof judgeOrVerdict.mascot_key === 'string' ? judgeOrVerdict.mascot_key.trim() : '';
+    if (explicit && VALID_MASCOT_KEYS.has(explicit)) return explicit;
+    return resolveJudgeKeyFromRole(String(judgeOrVerdict.judge || judgeOrVerdict.role || judgeOrVerdict.name || '').toLowerCase().trim());
+  }
+  const probe = { judge: String(judgeOrVerdict || '') };
+  const matched = findMatchingJudgeAgentForVerdict(probe, agents);
+  if (matched) return resolveAgentMascotKey(matched);
+  return resolveJudgeKeyFromRole(String(judgeOrVerdict || '').toLowerCase().trim());
 }
 
 function normalizeTaskStatus(raw) {
@@ -3178,7 +3427,7 @@ function buildTournamentGoalAndTasks(rawTask, agents, activeStudios, targetScore
     return {
       id: ag.id, title: stripLongDashes(ag.role || ag.id), summary: detail, detail,
       status: taskStatus, recovered_by_integrator: rec,
-      agent_role: stripLongDashes(ag.role || 'Agent'), mascot_key: inferMascotKey(ag.role, ag.stage_id),
+      agent_role: stripLongDashes(ag.role || 'Agent'), mascot_key: resolveAgentMascotKey(ag),
     };
   });
   return { goal_card, tasks };
@@ -3625,6 +3874,7 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
               author_role: 'Orchestrator',
               author_conversation_id: convId,
               author_status: isRunning ? 'running' : 'paused',
+              mascot_key: 'directeur',
               kind: 'handoff',
               mentions: [recRole ? toMentionHandle(recRole) : '@agent'],
               body_fr: sanitizeBoardBodyFr(msgRaw, 'Sending follow-up instructions to sub-agent.'),
@@ -3646,6 +3896,7 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
             author_role: 'Orchestrator',
             author_conversation_id: convId,
             author_status: isRunning ? 'running' : 'paused',
+            mascot_key: 'directeur',
             kind: 'brief',
             mentions: [handle],
             body_fr: sanitizeBoardBodyFr(
@@ -3690,11 +3941,13 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
         const exchCount = 1 + (sendMsgCounts.get(childCid) || 0) + (childRunning ? 0 : 1);
         subRoleByCid.set(childCid, meta.role);
         briefedCids.add(childCid);
+        const subMascotKey = inferMascotKey(meta.role, 's2_tournoi', 'subagent', `sub_${childCid.slice(0, 8)}`);
         subagents.push({
           id: `sub_${childCid.slice(0, 8)}`,
           stage_id: 's2_tournoi',
           raw_stage: 'subagent',
           role: meta.role,
+          mascot_key: subMascotKey,
           model: modelName,
           status: childRunning ? 'running' : childInfo.cancelled ? 'paused' : 'done',
           started_at: subStartedAt,
@@ -3717,6 +3970,7 @@ export function extractLiveTranscriptTelemetry(parsed, opts = {}) {
           author_role: meta.role,
           author_conversation_id: childCid,
           author_status: childRunning ? 'running' : 'done',
+          mascot_key: subMascotKey,
           kind: childRunning ? 'update' : 'handoff',
           mentions: ['@orchestrator'],
           body_fr: sanitizeBoardBodyFr(
@@ -4532,6 +4786,7 @@ export function buildLiveConversationSnapshot(convId) {
             stage_id: 's2_tournoi',
             raw_stage: 'subagent_pending',
             role: meta.role,
+            mascot_key: inferMascotKey(meta.role, 's2_tournoi', 'subagent_pending', `sub_pending_${idx}`),
             model: modelName,
             status: 'running',
             started_at: meta.ts || lastStepAtIso || new Date().toISOString(),
@@ -4588,6 +4843,7 @@ export function buildLiveConversationSnapshot(convId) {
     const missionFr = summarizeSubagentMissionFr(roleLabel, childInfo.firstPrompt);
     const exchCount = 1 + (sendMsgCounts.get(childCid) || 0) + (childRunning ? 0 : 1);
     subRoleByCid.set(childCid, roleLabel);
+    const dbMascotKey = inferMascotKey(roleLabel, 's2_tournoi', 'subagent', `sub_${childCid.slice(0, 8)}`);
     if (!briefedCids.has(childCid)) {
       briefedCids.add(childCid);
       liveBoardRaw.push({
@@ -4596,6 +4852,7 @@ export function buildLiveConversationSnapshot(convId) {
         author_role: 'Orchestrator',
         author_conversation_id: convId,
         author_status: isRunning ? 'running' : 'paused',
+        mascot_key: 'directeur',
         kind: 'brief',
         mentions: [toMentionHandle(roleLabel)],
         body_fr: sanitizeBoardBodyFr(missionFr, `Task assigned to ${roleLabel}.`),
@@ -4607,6 +4864,7 @@ export function buildLiveConversationSnapshot(convId) {
       author_role: roleLabel,
       author_conversation_id: childCid,
       author_status: childRunning ? 'running' : 'done',
+      mascot_key: dbMascotKey,
       kind: childRunning ? 'update' : 'handoff',
       mentions: ['@orchestrator'],
       body_fr: sanitizeBoardBodyFr(
@@ -4624,6 +4882,7 @@ export function buildLiveConversationSnapshot(convId) {
       stage_id: 's2_tournoi',
       raw_stage: 'subagent',
       role: roleLabel,
+      mascot_key: dbMascotKey,
       model: modelName,
       status: childRunning ? 'running' : childInfo.cancelled || (isCancelled && childInfo.running) ? 'paused' : 'done',
       started_at: startedIso || updatedIso,
@@ -4672,12 +4931,14 @@ export function buildLiveConversationSnapshot(convId) {
     const missionFr = summarizeSubagentMissionFr(roleLabel, childInfo.firstPrompt);
     const exchCount = 1 + (sendMsgCounts.get(recCid) || 0) + (childRunning ? 0 : 1);
     subRoleByCid.set(recCid, roleLabel);
+    const recMascotKey = inferMascotKey(roleLabel, 's2_tournoi', 'subagent', `sub_${recCid.slice(0, 8)}`);
     liveBoardRaw.push({
       ts: updatedIso,
       author_id: `sub_${recCid.slice(0, 8)}`,
       author_role: roleLabel,
       author_conversation_id: recCid,
       author_status: childRunning ? 'running' : 'done',
+      mascot_key: recMascotKey,
       kind: childRunning ? 'update' : 'handoff',
       mentions: ['@orchestrator'],
       body_fr: sanitizeBoardBodyFr(
@@ -4695,6 +4956,7 @@ export function buildLiveConversationSnapshot(convId) {
       stage_id: 's2_tournoi',
       raw_stage: 'subagent',
       role: roleLabel,
+      mascot_key: recMascotKey,
       model: modelName,
       status: childRunning ? 'running' : childInfo.cancelled || (isCancelled && childInfo.running) ? 'paused' : 'done',
       started_at: startedIso || updatedIso,
@@ -4754,6 +5016,7 @@ export function buildLiveConversationSnapshot(convId) {
     stage_id: 's1_director',
     raw_stage: 'coordinator',
     role: 'Orchestrator',
+    mascot_key: 'directeur',
     model: modelName,
     status: effectiveRunning ? 'running' : 'paused',
     started_at: startedAtIso,
@@ -4845,7 +5108,9 @@ export function buildLiveConversationSnapshot(convId) {
       const finalRole = isSoloOrOrch ? 'Orchestrator' : assignedRole;
       const defaultMascot = isSoloOrOrch
         ? 'directeur'
-        : inferMascotKey(finalRole, matchedSub?.stage_id || '');
+        : matchedSub
+          ? resolveAgentMascotKey(matchedSub)
+          : inferMascotKey(finalRole, '', '', '');
       const mKey = sanitizeMascotKey(item?.mascot_key, defaultMascot);
       return {
         id: `step_${idx}`,
@@ -4870,7 +5135,7 @@ export function buildLiveConversationSnapshot(convId) {
               ? 'pending'
               : 'done',
       agent_role: stripLongDashes(s.role),
-      mascot_key: inferMascotKey(s.role, s.stage_id),
+      mascot_key: resolveAgentMascotKey(s),
     }));
   }
 
@@ -4906,7 +5171,7 @@ export function buildLiveConversationSnapshot(convId) {
         tasks.map((t) => `${t.title}:${t.status}:${t.mascot_key}:${t.agent_role || ''}:${t.summary || ''}`),
         recentSubs.map(
           (s) =>
-            `${s.id}:${s.status}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}:${s.needs_user ? 1 : 0}:${s.needs_user_reason || ''}`
+            `${s.id}:${s.status}:${s.mascot_key || ''}:${s.live_action_fr || ''}:${s.exchange_count || 1}:${s.updated_at || ''}:${s.last_messaged_at || ''}:${s.needs_user ? 1 : 0}:${s.needs_user_reason || ''}`
         ),
         boardPostsFingerprint(board_posts),
         needsUserCount,
@@ -6598,6 +6863,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           author_role: 'Orchestrator',
           author_conversation_id: d.parent_conversation_id || null,
           author_status: (agents || []).some((a) => a.status === 'running') ? 'running' : 'done',
+          mascot_key: 'directeur',
           kind: 'brief',
           mentions: ['@grounding', '@tracks'],
           body_fr: sanitizeBoardBodyFr(
@@ -6651,6 +6917,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           author_role: role,
           author_conversation_id: ag?.conversation_id || d.conversation_id || null,
           author_status: ag?.status || (d.ok ? 'done' : 'error'),
+          mascot_key: ag ? resolveAgentMascotKey(ag) : inferMascotKey(role, d.stage_id || '', d.stage_id || '', d.agent_key || ''),
           kind,
           mentions,
           body_fr: sanitizeBoardBodyFr(d.summary_fr || ag?.summary_fr || ag?.detail_fr, fallback),
@@ -6665,6 +6932,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
             author_role: ag.role,
             author_conversation_id: ag.conversation_id || null,
             author_status: 'running',
+            mascot_key: resolveAgentMascotKey(ag),
             kind: 'update',
             mentions: ['@orchestrator'],
             body_fr: sanitizeBoardBodyFr(
@@ -6696,6 +6964,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
             author_role: 'User',
             author_conversation_id: startEv?.parent_conversation_id || null,
             author_status: 'done',
+            mascot_key: 'directeur',
             kind: 'steering',
             mentions: targetMentions,
             body_fr: cleanBody,
@@ -6709,6 +6978,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           author_role: abAg?.role || 'Visual A/B Selector',
           author_conversation_id: abAg?.conversation_id || null,
           author_status: abAg?.status || 'done',
+          mascot_key: abAg ? resolveAgentMascotKey(abAg) : 'visuel_ab',
           kind: 'handoff',
           mentions: ['@champion', '@jury'],
           body_fr: sanitizeBoardBodyFr(
@@ -6721,7 +6991,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
       } else if (isRoundJudgedEvent(ev) && Array.isArray(d.verdicts)) {
         const roundNum = d.round || 1;
         for (const v of d.verdicts) {
-          const jAg = findByRole(v.judge);
+          const jAg = findMatchingJudgeAgentForVerdict(v, agents) || findByRole(v.judge);
           const needsWork =
             (Array.isArray(v.blocking_issues) && v.blocking_issues.length > 0) ||
             String(v.verdict || '').toUpperCase().startsWith('REVISE');
@@ -6733,6 +7003,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
             author_role: stripLongDashes(v.judge || 'Judge'),
             author_conversation_id: v.conversation_id || jAg?.conversation_id || null,
             author_status: jAg?.status || 'done',
+            mascot_key: jAg ? resolveAgentMascotKey(jAg) : resolveJudgeMascotKey(v, agents),
             kind: 'verdict',
             mentions: needsWork ? ['@champion', '@orchestrator'] : ['@orchestrator'],
             body_fr: sanitizeBoardBodyFr(
@@ -6774,6 +7045,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           author_role: 'Orchestrator',
           author_conversation_id: startEv?.parent_conversation_id || null,
           author_status: 'paused',
+          mascot_key: 'directeur',
           kind: 'update',
           mentions: ['@all'],
           body_fr: 'Run cancelled by user. Completed work and agent chats remain available.',
@@ -6788,6 +7060,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           author_role: 'Orchestrator',
           author_conversation_id: startEv?.parent_conversation_id || null,
           author_status: wasCancelled ? 'paused' : 'done',
+          mascot_key: 'directeur',
           kind: wasCancelled ? 'update' : 'verdict',
           mentions: ['@all'],
           body_fr: sanitizeBoardBodyFr(
@@ -6827,13 +7100,14 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
         author_role: ag.role,
         author_conversation_id: ag.conversation_id || null,
         author_status: ag.status || 'done',
+        mascot_key: resolveAgentMascotKey(ag),
         kind,
         mentions,
         body_fr: sanitizeBoardBodyFr(ag.summary_fr || ag.detail_fr, `${ag.role} completed its stage.`),
       });
     }
     for (const v of verdicts || []) {
-      const jAg = findByRole(v.judge);
+      const jAg = findMatchingJudgeAgentForVerdict(v, agents) || findByRole(v.judge);
       const needsWork =
         (Array.isArray(v.blocking_issues) && v.blocking_issues.length > 0) ||
         String(v.verdict || '').toUpperCase().startsWith('REVISE');
@@ -6844,6 +7118,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
         author_role: stripLongDashes(v.judge || 'Judge'),
         author_conversation_id: v.conversation_id || jAg?.conversation_id || null,
         author_status: jAg?.status || 'done',
+        mascot_key: jAg ? resolveAgentMascotKey(jAg) : resolveJudgeMascotKey(v, agents),
         kind: 'verdict',
         mentions: needsWork ? ['@champion', '@orchestrator'] : ['@orchestrator'],
         body_fr: sanitizeBoardBodyFr(
@@ -7357,6 +7632,7 @@ function buildRawRunSnapshot(runId) {
       String(ag.stage_id || '').includes('finale');
     const roundBoost = isJuryOrChamp ? Math.max(0, (experimentLog?.length || 1) - 1) : 0;
     ag.exchange_count = (ag.status === 'done' ? 2 : 1) + roundBoost;
+    ag.mascot_key = resolveAgentMascotKey(ag);
     ag.needs_user = Boolean(ag.needs_user);
     ag.needs_user_reason = ag.needs_user ? formatNeedsUserReason(ag.needs_user_reason, 'Needs your input') : '';
     agents.push(ag);
@@ -7369,6 +7645,7 @@ function buildRawRunSnapshot(runId) {
       stage_id: 's0_init',
       raw_stage: 'stage_0',
       role: 'Studio & RAM Router',
+      mascot_key: 'studios',
       model: 'Python (0 tokens)',
       studio_id: studiosList[0] || '',
       status: 'done',
@@ -7384,6 +7661,22 @@ function buildRawRunSnapshot(runId) {
       needs_user_reason: '',
     });
   }
+
+  for (const v of latestVerdicts) {
+    v.mascot_key = resolveJudgeMascotKey(v, agents);
+  }
+  for (const v of livePartialVerdicts) {
+    v.mascot_key = resolveJudgeMascotKey(v, agents);
+  }
+  const canonicalExperimentLog = (experimentLog || []).map((r) => {
+    if (!r || typeof r !== 'object' || !Array.isArray(r.verdicts)) return r;
+    return {
+      ...r,
+      verdicts: r.verdicts.map((v) =>
+        v && typeof v === 'object' ? { ...v, mascot_key: resolveJudgeMascotKey(v, agents) } : v
+      ),
+    };
+  });
 
   const startedAtIso = events[0]?.ts || state.updated_at || new Date().toISOString();
   const runStartMs = (events[0]?.ts ? Date.parse(events[0].ts) : 0) || parseRunStartMs(runId) || 0;
@@ -7717,8 +8010,8 @@ function buildRawRunSnapshot(runId) {
     phase_timings,
     verdicts: latestVerdicts,
     live_partial_verdicts: livePartialVerdicts,
-    experiment_log: experimentLog,
-    current_run_rounds: experimentLog.length,
+    experiment_log: canonicalExperimentLog,
+    current_run_rounds: canonicalExperimentLog.length,
     preflight: latestPreflight,
     ab_decision: abDecision,
     artifacts,
@@ -7750,16 +8043,16 @@ function buildRawRunSnapshot(runId) {
         goal_card.is_pending ? 1 : 0,
         agents.map(
           (a) =>
-            `${a.id}:${a.status}:${a.conversation_id || ''}:${a.model || ''}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.recovered_by_integrator ? 1 : 0}:${a.stalled ? 1 : 0}:${a.needs_user ? 1 : 0}:${a.needs_user_reason || ''}`
+            `${a.id}:${a.status}:${a.mascot_key || ''}:${a.conversation_id || ''}:${a.model || ''}:${a.live_action_fr || ''}:${a.detail_fr || ''}:${a.stalled_count || 0}:${a.recovered_from_stall ? 1 : 0}:${a.recovered_by_integrator ? 1 : 0}:${a.stalled ? 1 : 0}:${a.needs_user ? 1 : 0}:${a.needs_user_reason || ''}`
         ),
         tasks.map((t) => `${t.id}:${t.status}:${t.recovered_by_integrator ? 1 : 0}:${t.mascot_key || ''}`),
         needsUserCount,
         phase_timings.map((p) => `${p.id}:${p.duration_s}`),
         latestVerdicts.map(
           (v) =>
-            `${v.judge}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}:${v.conversation_id || ''}`
+            `${v.judge}:${v.mascot_key || ''}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}:${v.conversation_id || ''}`
         ),
-        livePartialVerdicts.map((v) => `${v.judge}:${v.score}`),
+        livePartialVerdicts.map((v) => `${v.judge}:${v.mascot_key || ''}:${v.score}`),
         experimentLog.length,
         events.length,
         artifacts.map((a) => `${a.id}:${a.filename}:${a.size || 0}:${a.mtime_ms || 0}`),
@@ -7798,6 +8091,7 @@ function buildRawRunSnapshot(runId) {
 function mergeContinuousAgents(olderSnaps, latestSnap) {
   const latestAgents = (latestSnap.agents || []).map((ag) => ({
     ...ag,
+    mascot_key: resolveAgentMascotKey(ag),
     stalled_count: Number(ag.stalled_count || 0),
     recovered_from_stall: Boolean(ag.recovered_from_stall),
     recovered_by_integrator: Boolean(ag.recovered_by_integrator),
@@ -7830,6 +8124,7 @@ function mergeContinuousAgents(olderSnaps, latestSnap) {
 
       historical.push({
         ...ag,
+        mascot_key: resolveAgentMascotKey(ag),
         id: histId,
         original_agent_id: ag.id,
         source_run_id: oldSnap.run_id,
@@ -8269,6 +8564,7 @@ function overlayLiveParentChat(baseSnap) {
   const taggedLead = parentLead
     ? {
         ...parentLead,
+        mascot_key: 'directeur',
         ...leadEpochTag,
         needs_user: Boolean(parentLead.needs_user),
         needs_user_reason: parentLead.needs_user
@@ -8278,6 +8574,9 @@ function overlayLiveParentChat(baseSnap) {
     : null;
 
   const usedPromotedIds = new Set(taggedLead ? [taggedLead.id] : []);
+  const promotedByCid = new Map();
+  const promotedByOrigId = new Map();
+  const promotedByRoleLow = new Map();
   const taggedFollowUpSubs = newFollowUpSubs.map((a) => {
     const baseMatch = a.conversation_id ? baseByConvId.get(a.conversation_id) : null;
     let nextId = baseMatch?.id && !usedPromotedIds.has(baseMatch.id) ? baseMatch.id : a.id;
@@ -8293,13 +8592,19 @@ function overlayLiveParentChat(baseSnap) {
       baseMatch.raw_stage !== 'historical_coordinator'
         ? baseMatch.raw_stage
         : null;
-    return {
+    const nextStageId = baseMatch?.stage_id || a.stage_id || 's2_tournoi';
+    const nextRawStage = baseRawStage || a.raw_stage || 'subagent';
+    const canonicalMascot = baseMatch
+      ? resolveAgentMascotKey(baseMatch)
+      : resolveAgentMascotKey({ ...a, id: nextId, role: nextRole, stage_id: nextStageId, raw_stage: nextRawStage });
+    const out = {
       ...(baseMatch ? { studio_id: baseMatch.studio_id || '' } : {}),
       ...a,
       id: nextId,
       role: nextRole,
-      stage_id: baseMatch?.stage_id || a.stage_id || 's2_tournoi',
-      raw_stage: baseRawStage || a.raw_stage || 'subagent',
+      mascot_key: canonicalMascot,
+      stage_id: nextStageId,
+      raw_stage: nextRawStage,
       source_run_id: '__live_followup__',
       is_solo_turn: false,
       is_historical: false,
@@ -8307,10 +8612,20 @@ function overlayLiveParentChat(baseSnap) {
       needs_user_reason: a.needs_user ? formatNeedsUserReason(a.needs_user_reason, 'Needs your input') : '',
       ...(baseMatch?.original_agent_id ? { original_agent_id: baseMatch.original_agent_id } : {}),
     };
+    if (out.conversation_id) promotedByCid.set(out.conversation_id, out);
+    if (a.id) promotedByOrigId.set(a.id, out);
+    const rKeyA = String(a.role || '').trim().toLowerCase();
+    const rKeyNext = String(nextRole || '').trim().toLowerCase();
+    const rKeyBase = String(baseMatch?.role || '').trim().toLowerCase();
+    if (rKeyA) promotedByRoleLow.set(rKeyA, out);
+    if (rKeyNext) promotedByRoleLow.set(rKeyNext, out);
+    if (rKeyBase) promotedByRoleLow.set(rKeyBase, out);
+    return out;
   });
 
   const archivedFollowUpSubs = historicalFollowUpSubs.map((a) => ({
     ...a,
+    mascot_key: resolveAgentMascotKey(a),
     source_run_id: '__live_followup_prev__',
     is_solo_turn: false,
     is_historical: true,
@@ -8329,9 +8644,11 @@ function overlayLiveParentChat(baseSnap) {
           })
           .map((a) => {
             const runTag = a.source_run_id || baseRunId;
+            const canonKey = resolveAgentMascotKey(a);
             if (isNewRequestEpoch) {
               return {
                 ...a,
+                mascot_key: canonKey,
                 ...(runTag ? { source_run_id: runTag } : {}),
                 is_historical: true,
                 raw_stage: a.raw_stage === 'coordinator' ? 'historical_coordinator' : a.raw_stage,
@@ -8343,18 +8660,19 @@ function overlayLiveParentChat(baseSnap) {
             const demoteCoord = a.raw_stage === 'coordinator' && a.id !== 'live_lead';
             const normNeeds = Boolean(a.needs_user);
             const normReason = normNeeds ? formatNeedsUserReason(a.needs_user_reason, 'Needs your input') : '';
-            if (!demoteCoord && a.source_run_id && a.needs_user === normNeeds && a.needs_user_reason === normReason) {
+            if (!demoteCoord && a.source_run_id && a.mascot_key === canonKey && a.needs_user === normNeeds && a.needs_user_reason === normReason) {
               return a;
             }
             return {
               ...a,
+              mascot_key: canonKey,
               ...(runTag ? { source_run_id: runTag } : {}),
               ...(demoteCoord ? { raw_stage: 'historical_coordinator' } : {}),
               needs_user: normNeeds,
               needs_user_reason: normReason,
             };
           })
-      : baseSnap.agents || [];
+      : (baseSnap.agents || []).map((a) => (a && !a.mascot_key ? { ...a, mascot_key: resolveAgentMascotKey(a) } : a));
 
   const mergedAgents = [
     ...(taggedLead ? [taggedLead] : []),
@@ -8363,12 +8681,20 @@ function overlayLiveParentChat(baseSnap) {
     ...baseAgentsNormalized,
   ];
 
-  const followUpPosts = (parentLive.board_posts || []).filter((p) => {
-    const pMs = Date.parse(p.ts || '') || 0;
-    if (pMs > 0 && baseUpdatedMs > 0 && pMs <= baseUpdatedMs) return false;
-    if (followUpSubIds.has(p.author_id)) return true;
-    return pMs > baseUpdatedMs;
-  });
+  const followUpPosts = (parentLive.board_posts || [])
+    .filter((p) => {
+      const pMs = Date.parse(p.ts || '') || 0;
+      if (pMs > 0 && baseUpdatedMs > 0 && pMs <= baseUpdatedMs) return false;
+      if (followUpSubIds.has(p.author_id)) return true;
+      return pMs > baseUpdatedMs;
+    })
+    .map((p) => {
+      const promoted =
+        (p.author_conversation_id && promotedByCid.get(p.author_conversation_id)) ||
+        promotedByOrigId.get(p.author_id) ||
+        null;
+      return promoted ? { ...p, mascot_key: promoted.mascot_key } : p;
+    });
   const mergedBoardPosts = finalizeBoardPosts([
     ...(baseSnap.board_posts || []),
     ...followUpPosts,
@@ -8457,14 +8783,18 @@ function overlayLiveParentChat(baseSnap) {
       ? (parentLive.tasks || []).map((t) => {
           if (!t) return t;
           const rLow = String(t.agent_role || '').trim().toLowerCase();
+          const matchedPromoted = promotedByOrigId.get(t.id) || (rLow ? promotedByRoleLow.get(rLow) : null) || null;
           const isOrchOrUnmatched =
             isSoloDirectTurn ||
             !rLow ||
             rLow === 'orchestrator' ||
             rLow === "chef d'orchestre" ||
-            (activeFollowUpRoles.size === 0 ? true : !activeFollowUpRoles.has(rLow));
+            (!matchedPromoted && (activeFollowUpRoles.size === 0 ? true : !activeFollowUpRoles.has(rLow)));
           if (isOrchOrUnmatched) {
             return { ...t, agent_role: 'Orchestrator', mascot_key: 'directeur' };
+          }
+          if (matchedPromoted) {
+            return { ...t, agent_role: matchedPromoted.role, mascot_key: matchedPromoted.mascot_key };
           }
           return t;
         })
@@ -8993,8 +9323,15 @@ export function buildDemoRunSnapshot(stepOverride = null) {
   for (const ag of agents) {
     const isJuryOrSynth = ag.stage_id === 's4_jury_vision' || ag.stage_id === 's3_fusion_ab';
     ag.exchange_count = (ag.status === 'done' ? 2 : 1) + (isJuryOrSynth && demoExpLog.length >= 2 ? 1 : 0);
+    ag.mascot_key = resolveAgentMascotKey(ag);
     ag.needs_user = false;
     ag.needs_user_reason = '';
+  }
+  for (const v of verdictsR1) {
+    v.mascot_key = resolveJudgeMascotKey(v, agents);
+  }
+  for (const v of verdictsR2) {
+    v.mascot_key = resolveJudgeMascotKey(v, agents);
   }
   const demoRawTask =
     '[LIVE DEMO] FoxSwarm live monitor with real-time progress, visual A/B comparison, and silent QA';
@@ -9152,7 +9489,13 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       }
     );
   }
-  const demoBoardPosts = finalizeBoardPosts(demoBoardRaw);
+  const demoAgentById = new Map(agents.map((a) => [a.id, a]));
+  const demoBoardPosts = finalizeBoardPosts(
+    demoBoardRaw.map((p) => {
+      const ag = demoAgentById.get(p.author_id);
+      return ag ? { ...p, mascot_key: ag.mascot_key } : p;
+    })
+  );
 
   const demoJuryReady = phaseIdx >= 3;
   const demoBestMin = phaseIdx === 4 ? 94 : 75;
