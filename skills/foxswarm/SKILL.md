@@ -24,7 +24,7 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 - **Brand-New Conversations (Opt-In Only):** NEVER auto-launch FoxSwarm unprompted on a brand-new conversation where `/foxswarm` was not invoked.
 - **Systematic Jury Rule (Adaptive Team Sizing):** Once `/foxswarm` is active in a conversation, EVERY follow-up build, UI, feature, bug-fix, design, visual, or media edit in that same conversation (even without repeating `/foxswarm`) MUST launch `run_workflow`: use **Focused Mode** (`execution_mode="focused"`: 1 Specialist + 2 Independent Judges) for tiny single-component tweaks, or **Full Swarm** (`execution_mode="auto"`: 2 to 50+ parallel builders + Lead Integrator + Jury) for medium/large tasks. Skip `run_workflow` only for pure verbal Q&A, explanations, or Git/PR ops (solo Orchestrator).
 - **Zero Heavy Pre-Launch Work (Instant Turn-1 Dispatch):** NEVER spend 30s to 2 min in the parent Orchestrator extracting `.mp4` frames via FFmpeg, calling `60fps`/`Mobbin`/`Context7` MCPs, or reading many files before calling `run_workflow`. Call `run_workflow` immediately on Turn 1, passing uploaded video/image paths directly in `task` so FoxSwarm sub-agents perform reconnaissance in clean isolated contexts right away.
-- **Zero Post-Jury Re-Audit:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Specialist, Lead Integrator, and Jury; if cancelled, failed, or blockers remain, report the exact status and remaining blockers.
+- **Zero Post-Jury Re-Audit & Quota Handoff:** When `run_workflow` returns Jury-approved (`0` blocking issues, verified proofs), reply directly with the final summary without re-reading screenshots or re-running tests already passed by the Specialist, Lead Integrator, and Jury; if `status: "paused_quota"`, invoke Antigravity's native `schedule` tool with the returned `schedule_tool_call` (`DurationSeconds`, `Prompt`) to auto-resume via `resume_run_id`; otherwise report the exact status and remaining blockers.
 - **Mandatory t=0s Reformulated Goal:** On every `run_workflow` call (initial or follow-up), ALWAYS pass a crisp 4-8 word `goal_title` and `<= 14` word `goal_subtitle` in `Args` at `t=0s` (never echo raw conversational chat text).
 
 ## Core Architecture
@@ -44,7 +44,8 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
    - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers).
    - Git tree checkpoints (and local file backups outside Git repos) guarantee automatic rollback on regressions and clean cancellation (`status: "cancelled"`).
 
-4. **Universal Zero-Config Ecosystem Auto-Discovery:**
+4. **Quota-Wait Auto-Resume, Exact Checkpointing & Zero-Config Auto-Discovery:**
+   - On quota/rate limits (`RESOURCE_EXHAUSTED`, HTTP `429`), `quota_auto_resume=True` pauses cleanly without workspace rollback, writes atomic `arena_state.json` + `resume_checkpoint.json` (with SHA-256 track digests), and waits in 0-token cancellable `5s` slices (up to `quota_max_wait_minutes=330`, `quota_max_wait_cycles=3`). Resuming via `resume_run_id` skips verified `tracks/track_X.md` outputs; when waiting is disabled or capped, `status: "paused_quota"` returns `schedule_tool_call` for native `schedule` handoff, and `scripts/foxswarm_resume.py` offers `--list-paused`, `--status`, `--export-args`, and `--wait`.
    - Dynamically discovers installed skills (global, plugins, project-local) and MCP servers with zero hardcoded paths or mandatory external dependencies.
 
 ## Standard Launch (`run_workflow`)
@@ -71,11 +72,10 @@ run_workflow(
         "save_memory": True,             # approved-only ~/.gemini/foxswarm/memory lessons (auto attribution)
         "use_trajectory": True,          # recent conversation context + live follow-ups
         "model": "inherit",              # flagship model across all stages
-        # Focused Fast-Start (1 Specialist + 2 Independent Judges, tiny single-component tweak):
-        # "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
-        # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}],
-        # "must_haves": ["..."], "verification_checks": ["node --test ..."],
+        # Focused Fast-Start (1 Specialist + 2 Judges): "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
+        # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}], "must_haves": ["..."], "verification_checks": ["node --test ..."],
         # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "..."}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
+        # Quota Auto-Resume & Checkpoint Resume: "quota_auto_resume": True, "quota_max_wait_minutes": 330, "quota_max_wait_cycles": 3, "resume_run_id": "<paused_run_id>",
     },
 )
 ```

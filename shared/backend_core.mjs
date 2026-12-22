@@ -402,6 +402,7 @@ export const JURY_ATTACHMENT_EXT_MIME = Object.freeze({
 
 const _liveEventsCache = new LruCache(64);
 const _arenaStateCache = new LruCache(64);
+const _resumeCheckpointCache = new LruCache(64);
 const _juryNotesCache = new LruCache(64);
 const _transcriptCache = new LruCache(512);
 const _transcriptIncrementalCache = new LruCache(128); // filePath -> >256KB byte-offset cache
@@ -1080,6 +1081,266 @@ export const studioShortLabelFr = studioShortLabel;
 
 export function isCancelStatus(val) {
   return /^cancell?ed$/i.test(String(val || '').trim());
+}
+
+export function isQuotaPausedStatus(val) {
+  return String(val || '').trim().toLowerCase() === 'paused_quota';
+}
+
+function isTerminalFinishEvent(ev) {
+  if (!ev || ev.type !== 'run_finished') return false;
+  return !isQuotaPausedStatus(ev.data?.status);
+}
+
+function parseOptionalNonNegInt(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
+
+function parseValidIsoString(val) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? trimmed : '';
+}
+
+function sanitizeQuotaReason(raw, fallback = 'Provider quota limit reached') {
+  const firstLine =
+    String(raw || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) || '';
+  let s = stripLongDashes(firstLine)
+    .replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}\b/gi, 'Bearer [redacted]')
+    .replace(/\bAIza[0-9A-Za-z_\-]{12,}\b/g, '[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_\-]{12,}\b/g, '[redacted]');
+  s = stripPathsFromSubtitle(s).replace(/\s+/g, ' ').trim();
+  if (!s) s = stripLongDashes(String(fallback || 'Provider quota limit reached')).trim();
+  if (s.length <= 180) return s;
+  let cut = s.slice(0, 179);
+  const sp = cut.lastIndexOf(' ');
+  if (sp >= 96) cut = cut.slice(0, sp);
+  cut = cut.replace(/[\s,;:\-(["']+$/, '').trim();
+  return cut ? `${cut}…` : `${s.slice(0, 179).trim()}…`;
+}
+
+export function extractQuotaPauseInfo(state = null, events = [], runDir = '') {
+  const st = state && typeof state === 'object' ? state : {};
+  const evList = Array.isArray(events) ? events : [];
+  const cp = runDir && typeof runDir === 'string' ? readResumeCheckpointFile(runDir) : null;
+
+  let lastCancelIdx = -1;
+  let lastQuotaPausedIdx = -1;
+  let lastQuotaPausedEv = null;
+  let lastQuotaPausedDetailIdx = -1;
+  let lastQuotaPausedDetailEv = null;
+  let lastQuotaResumedIdx = -1;
+  let lastQuotaResumedEv = null;
+  let lastTerminalFinishIdx = -1;
+
+  for (let i = 0; i < evList.length; i++) {
+    const ev = evList[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const t = String(ev.type || '');
+    if (/^run_cancell?ed$/i.test(t) || (t === 'run_finished' && isCancelStatus(ev.data?.status))) {
+      lastCancelIdx = i;
+    } else if (t === 'quota_paused') {
+      lastQuotaPausedIdx = i;
+      lastQuotaPausedEv = ev;
+      lastQuotaPausedDetailIdx = i;
+      lastQuotaPausedDetailEv = ev;
+    } else if (t === 'run_finished' && isQuotaPausedStatus(ev.data?.status)) {
+      lastQuotaPausedIdx = i;
+      lastQuotaPausedEv = ev;
+    } else if (t === 'quota_resumed') {
+      lastQuotaResumedIdx = i;
+      lastQuotaResumedEv = ev;
+    } else if (isTerminalFinishEvent(ev)) {
+      lastTerminalFinishIdx = i;
+    }
+  }
+
+  if (lastCancelIdx >= 0 || isCancelStatus(st.status) || isCancelStatus(st.phase_completed)) {
+    return null;
+  }
+
+  const stStatusLow = String(st.status || '').trim().toLowerCase();
+  const stPhaseLow = String(st.phase_completed || '').trim().toLowerCase();
+  if (
+    stStatusLow === 'done' ||
+    stStatusLow === 'completed' ||
+    stStatusLow === 'failed' ||
+    stStatusLow === 'error' ||
+    stStatusLow === 'interrupted' ||
+    stPhaseLow === 'done'
+  ) {
+    return null;
+  }
+
+  if (lastTerminalFinishIdx >= 0 && lastTerminalFinishIdx >= lastQuotaPausedIdx) {
+    return null;
+  }
+
+  const resumedAfterPauseEv = lastQuotaResumedIdx >= 0 && lastQuotaResumedIdx >= lastQuotaPausedIdx;
+  if (resumedAfterPauseEv) {
+    const resumedMs = Date.parse(lastQuotaResumedEv?.ts || '');
+    const statePausedIso =
+      parseValidIsoString(st.quota_pause?.paused_at_iso) || parseValidIsoString(st.updated_at);
+    const statePausedMs = statePausedIso ? Date.parse(statePausedIso) : NaN;
+    const stateStrictlyNewer =
+      isQuotaPausedStatus(st.status) &&
+      Number.isFinite(resumedMs) &&
+      Number.isFinite(statePausedMs) &&
+      statePausedMs > resumedMs;
+    if (!stateStrictlyNewer) {
+      return null;
+    }
+  }
+
+  const eventPaused =
+    lastQuotaPausedIdx >= 0 &&
+    lastQuotaPausedIdx > lastQuotaResumedIdx &&
+    lastQuotaPausedIdx > lastTerminalFinishIdx;
+
+  if (stStatusLow === 'running') {
+    if (!eventPaused) return null;
+    const evMs = Date.parse(lastQuotaPausedEv?.ts || '');
+    const stMs = Date.parse(st.updated_at || '');
+    if (Number.isFinite(evMs) && Number.isFinite(stMs) && stMs > evMs) {
+      return null;
+    }
+  }
+
+  const statePaused = isQuotaPausedStatus(st.status);
+  const cpObj = cp && typeof cp === 'object' ? cp : null;
+  const cpPaused = Boolean(cpObj && isQuotaPausedStatus(cpObj.status) && stStatusLow !== 'running');
+
+  if (!statePaused && !eventPaused && !cpPaused) {
+    return null;
+  }
+
+  const evData =
+    eventPaused && lastQuotaPausedEv?.data && typeof lastQuotaPausedEv.data === 'object'
+      ? lastQuotaPausedEv.data
+      : {};
+  const evQp = evData.quota_pause && typeof evData.quota_pause === 'object' ? evData.quota_pause : {};
+  const hasDetailEv =
+    eventPaused &&
+    lastQuotaPausedDetailEv &&
+    lastQuotaPausedDetailEv !== lastQuotaPausedEv &&
+    lastQuotaPausedDetailIdx > lastQuotaResumedIdx &&
+    lastQuotaPausedDetailIdx > lastTerminalFinishIdx;
+  const detailData =
+    hasDetailEv && lastQuotaPausedDetailEv.data && typeof lastQuotaPausedDetailEv.data === 'object'
+      ? lastQuotaPausedDetailEv.data
+      : {};
+  const detailQp =
+    detailData.quota_pause && typeof detailData.quota_pause === 'object' ? detailData.quota_pause : {};
+  const stQp = st.quota_pause && typeof st.quota_pause === 'object' ? st.quota_pause : {};
+  const cpQp = cpObj?.quota_pause && typeof cpObj.quota_pause === 'object' ? cpObj.quota_pause : {};
+
+  const sources = eventPaused
+    ? hasDetailEv
+      ? [evQp, evData, detailQp, detailData, stQp, st, cpQp, cpObj || {}]
+      : [evQp, evData, stQp, st, cpQp, cpObj || {}]
+    : [stQp, st, cpQp, cpObj || {}];
+
+  const pickStr = (...keys) => {
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      for (const k of keys) {
+        if (typeof src[k] === 'string' && src[k].trim()) return src[k].trim();
+      }
+    }
+    return '';
+  };
+
+  const pickInt = (...keys) => {
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      for (const k of keys) {
+        const parsed = parseOptionalNonNegInt(src[k]);
+        if (parsed !== null) return parsed;
+      }
+    }
+    return null;
+  };
+
+  const pickIso = (...keys) => {
+    for (const src of sources) {
+      if (!src || typeof src !== 'object') continue;
+      for (const k of keys) {
+        const parsed = parseValidIsoString(src[k]);
+        if (parsed) return parsed;
+      }
+    }
+    return '';
+  };
+
+  const pickArrayLen = (key) => {
+    for (const src of sources) {
+      if (src && Array.isArray(src[key])) return src[key].length;
+    }
+    return null;
+  };
+
+  const pickBool = (key) => {
+    for (const src of sources) {
+      if (src && typeof src[key] === 'boolean') return src[key];
+    }
+    return null;
+  };
+
+  const pausedStage = stripLongDashes(pickStr('paused_stage', 'stage_id', 'stage')).slice(0, 64);
+  const quotaReason = sanitizeQuotaReason(
+    pickStr('quota_reason', 'reason'),
+    'Provider quota limit reached'
+  );
+  const pausedAtIso =
+    pickIso('paused_at_iso') ||
+    (eventPaused ? parseValidIsoString(lastQuotaPausedEv?.ts) : '') ||
+    parseValidIsoString(st.updated_at) ||
+    parseValidIsoString(cpObj?.updated_at) ||
+    '';
+  let resumeAfterS = pickInt('resume_after_s');
+  let resumeAtIso = pickIso('resume_at_iso');
+  if (!resumeAtIso && pausedAtIso && resumeAfterS !== null) {
+    const baseMs = Date.parse(pausedAtIso);
+    if (Number.isFinite(baseMs)) {
+      resumeAtIso = new Date(baseMs + resumeAfterS * 1000).toISOString();
+    }
+  }
+  if (resumeAfterS === null && resumeAtIso && pausedAtIso) {
+    const deltaMs = Date.parse(resumeAtIso) - Date.parse(pausedAtIso);
+    if (Number.isFinite(deltaMs)) {
+      resumeAfterS = Math.max(0, Math.round(deltaMs / 1000));
+    }
+  }
+  const quotaWaitAttempts = pickInt('quota_wait_attempts') ?? 0;
+  const completedTracksCount =
+    pickInt('completed_tracks_count') ?? pickArrayLen('completed_tracks') ?? 0;
+  const pendingTracksCount =
+    pickInt('pending_tracks_count') ?? pickArrayLen('pending_tracks') ?? 0;
+  const explicitAutoResume = pickBool('auto_resume_enabled');
+  const autoResumeEnabled =
+    explicitAutoResume !== null
+      ? explicitAutoResume
+      : Boolean(resumeAtIso || (resumeAfterS !== null && resumeAfterS > 0));
+
+  return {
+    paused_stage: pausedStage,
+    quota_reason: quotaReason,
+    resume_at_iso: resumeAtIso,
+    resume_after_s: resumeAfterS,
+    quota_wait_attempts: quotaWaitAttempts,
+    completed_tracks_count: completedTracksCount,
+    pending_tracks_count: pendingTracksCount,
+    auto_resume_enabled: autoResumeEnabled,
+    paused_at_iso: pausedAtIso,
+  };
 }
 
 function isRoundJudgedEvent(ev) {
@@ -2370,6 +2631,26 @@ function readArenaStateFile(runDir) {
   }
 }
 
+function readResumeCheckpointFile(runDir) {
+  if (!runDir || typeof runDir !== 'string') return null;
+  const p = join(runDir, 'resume_checkpoint.json');
+  const k = statKey(p);
+  if (!k) {
+    _resumeCheckpointCache.delete(p);
+    return null;
+  }
+  const hit = _resumeCheckpointCache.get(p);
+  if (hit && hit.k === k) return hit.val;
+  try {
+    if (statKeySize(k) > MAX_ARENA_STATE_READ_BYTES) return null;
+    const val = safeJsonParse(readFileSync(p, 'utf8'), null);
+    _resumeCheckpointCache.set(p, { k, val });
+    return val;
+  } catch {
+    return null;
+  }
+}
+
 function extractReadableTask(runId, startEv, state, latestPtr) {
   const firstLine = (s) =>
     stripLongDashes(String(s || ''))
@@ -2409,6 +2690,7 @@ function translatePhaseCodeFr(phaseCode) {
     stage_3_round_2: 'Jury · Round 2 complete',
     stage_3_round_3: 'Jury · Round 3 complete',
     done: 'Run completed',
+    paused_quota: 'Paused for quota reset',
     cancelled: 'Run cancelled',
     canceled: 'Run cancelled',
   };
@@ -3087,7 +3369,7 @@ function isStalledOrErroredWorker(ag) {
 
 function canRecoverWaveWorkers(agents, opts = {}) {
   const s = String(opts.status || '').toLowerCase();
-  if (opts.isCancelled || opts.isFailed || isCancelStatus(s) || s === 'failed' || s === 'error' || s === 'interrupted') return false;
+  if (opts.isCancelled || opts.isFailed || opts.isPausedQuota || isCancelStatus(s) || s === 'paused_quota' || s === 'failed' || s === 'error' || s === 'interrupted') return false;
   const ints = (Array.isArray(agents) ? agents : []).filter(isLeadIntegratorAgent);
   if (ints.length === 0) return false;
   if (ints.some((a) => a.status === 'error' || a.status === 'failed' || (Boolean(a.stalled) && a.status !== 'done'))) return false;
@@ -3120,11 +3402,13 @@ function buildTournamentGoalAndTasks(rawTask, agents, activeStudios, targetScore
   const roundPart =
     status === 'cancelled'
       ? 'Cancelled'
-      : experimentLog && experimentLog.length > 0
-        ? `${experimentLog.length} round${experimentLog.length > 1 ? 's' : ''}`
-        : hasRunning
-          ? 'In progress'
-          : '';
+      : status === 'paused_quota'
+        ? 'Quota paused'
+        : experimentLog && experimentLog.length > 0
+          ? `${experimentLog.length} round${experimentLog.length > 1 ? 's' : ''}`
+          : hasRunning
+            ? 'In progress'
+            : '';
   const subParts = [shortStudios.slice(0, 2).join(' · '), roundPart].filter(Boolean);
   const overrideTitle = sanitizeGoalOverride(goalOverrides?.goal_title ?? goalOverrides?.title, 96);
   const overrideSubtitle = sanitizeGoalOverride(goalOverrides?.goal_subtitle ?? goalOverrides?.subtitle, 88);
@@ -5209,6 +5493,7 @@ export function resolveRunsForConversation(rawConvId) {
     profile: contSnap?.profile || runsWithTitle[0].profile || 'studio',
     engine_version: contSnap?.engine_version || runsWithTitle[0].engine_version || '5.8-studio-proof-live',
     status: contSnap?.status || runsWithTitle[0].status,
+    quota_pause: contSnap?.quota_pause || runsWithTitle[0]?.quota_pause || null,
     active_studios: contSnap?.active_studios || runsWithTitle[0].active_studios || [],
     active_studio_names: contSnap?.active_studio_names || runsWithTitle[0].active_studio_names || [],
     best_min_score: contSnap ? contSnap.best_min_score : (runsWithTitle[0].best_min_score ?? null),
@@ -5241,39 +5526,42 @@ export function listRuns(preferredConvId = '') {
       const full = join(root, d.name);
       const evK = statKey(join(full, 'live_events.jsonl'));
       const stK = statKey(join(full, 'arena_state.json'));
-      if (!evK && !stK) continue;
+      const cpK = statKey(join(full, 'resume_checkpoint.json'));
+      if (!evK && !stK && !cpK) continue;
       seenRunIds.add(d.name);
-      sigParts.push(`${d.name}|${evK}|${stK}`);
+      sigParts.push(`${d.name}|${evK}|${stK}|${cpK}`);
       validDirs.push({
         name: d.name,
         full,
         evK,
         stK,
+        cpK,
         hasLive: Boolean(evK),
         hasState: Boolean(stK),
       });
     }
   }
 
-  // Include parent transcript statKey for potentially running runs so live cancellation invalidates cache immediately
+  // Include parent transcript statKey for potentially running or quota-paused runs so live cancellation invalidates cache immediately
   for (const d of validDirs) {
-    const metaK = `${d.evK}|${d.stK}`;
+    const metaK = `${d.evK}|${d.stK}|${d.cpK}`;
     let meta = _runMetaCache.get(d.full);
     if (!meta || meta.k !== metaK) {
       const evs = d.hasLive ? readLiveEventsFile(d.full) : [];
       const st = d.hasState ? readArenaStateFile(d.full) : null;
       const startEv = evs.find((e) => e.type === 'run_started')?.data || {};
-      const finishEv = findLast(evs, (e) => e.type === 'run_finished')?.data || null;
+      const finishEv = findLast(evs, (e) => isTerminalFinishEvent(e))?.data || null;
       const pCid = startEv.parent_conversation_id || st?.parent_conversation_id || '';
       const isArtCancelled =
         evs.some((e) => e && /^run_cancell?ed$/i.test(String(e.type || ''))) ||
         isCancelStatus(finishEv?.status) ||
         isCancelStatus(st?.status) ||
         isCancelStatus(st?.phase_completed);
+      const isPausedQuota = !isArtCancelled && Boolean(extractQuotaPauseInfo(st, evs, d.full));
       const isPotentiallyRunning = Boolean(
         !isArtCancelled && !finishEv && st?.phase_completed !== 'done' && pCid && isValidConvId(pCid)
       );
-      meta = { k: metaK, pCid, isPotentiallyRunning };
+      meta = { k: metaK, pCid, isPotentiallyRunning, isPausedQuota };
       _runMetaCache.set(d.full, meta);
     }
     if (meta.isPotentiallyRunning) {
@@ -5313,14 +5601,14 @@ export function listRuns(preferredConvId = '') {
     const full = d.full;
     const hasLive = d.hasLive;
     const hasState = d.hasState;
-    const mtimeMs = Math.max(statKeyMtime(d.evK), statKeyMtime(d.stK));
+    const mtimeMs = Math.max(statKeyMtime(d.evK), statKeyMtime(d.stK), statKeyMtime(d.cpK));
 
     const events = hasLive ? readLiveEventsFile(full) : [];
     const state = hasState ? readArenaStateFile(full) : null;
     const latestPtr = latestPtrs.find((p) => p?.run_id === d.name) || null;
 
     const startEv = events.find((e) => e.type === 'run_started')?.data || {};
-    const finishEv = findLast(events, (e) => e.type === 'run_finished')?.data || null;
+    const finishEv = findLast(events, (e) => isTerminalFinishEvent(e))?.data || null;
     const parentConvId = startEv.parent_conversation_id || state?.parent_conversation_id || null;
 
     const artifactCancelled =
@@ -5330,18 +5618,20 @@ export function listRuns(preferredConvId = '') {
       isCancelStatus(state?.phase_completed) ||
       (latestPtr?.run_id === d.name && isCancelStatus(latestPtr?.status));
 
+    const quotaPauseRaw = artifactCancelled ? null : extractQuotaPauseInfo(state, events, full);
+
     const isFailed =
       !artifactCancelled &&
       (finishEv?.status === 'failed' || finishEv?.status === 'error' || finishEv?.ok === false ||
         state?.status === 'failed' || state?.status === 'error' || state?.status === 'interrupted' ||
-        (latestPtr?.run_id === d.name && latestPtr?.status === 'failed'));
+        (!quotaPauseRaw && latestPtr?.run_id === d.name && latestPtr?.status === 'failed'));
 
     const isDone =
       !artifactCancelled &&
       (isFailed ||
         Boolean(finishEv) ||
         state?.phase_completed === 'done' ||
-        (latestPtr?.run_id === d.name && latestPtr?.status === 'done'));
+        (!quotaPauseRaw && latestPtr?.run_id === d.name && latestPtr?.status === 'done'));
 
     const runStartMs = (events[0]?.ts ? Date.parse(events[0].ts) : 0) || parseRunStartMs(d.name) || 0;
     const parentCancel =
@@ -5350,7 +5640,9 @@ export function listRuns(preferredConvId = '') {
         : { cancelled: false, ts: '' };
 
     const isCancelled = artifactCancelled || parentCancel.cancelled;
-    const isRunning = !isCancelled && !isDone && Date.now() - mtimeMs < 10 * 60 * 1000;
+    const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
+    const isPausedQuota = Boolean(quotaPause);
+    const isRunning = !isCancelled && !isDone && !isPausedQuota && Date.now() - mtimeMs < 10 * 60 * 1000;
 
     const rawTask = extractReadableTask(d.name, startEv, state, latestPtr);
     const activeStudios = startEv.active_studios || state?.active_studios || [];
@@ -5375,7 +5667,18 @@ export function listRuns(preferredConvId = '') {
       raw_task: rawTask,
       profile: startEv.profile || state?.final_summary?.profile || 'studio',
       engine_version: engineVersion,
-      status: isCancelled ? 'cancelled' : isRunning ? 'running' : isFailed ? 'failed' : isDone ? 'done' : 'paused',
+      status: isCancelled
+        ? 'cancelled'
+        : isPausedQuota
+          ? 'paused_quota'
+          : isRunning
+            ? 'running'
+            : isFailed
+              ? 'failed'
+              : isDone
+                ? 'done'
+                : 'paused',
+      quota_pause: quotaPause,
       active_studios: activeStudios,
       active_studio_names: activeStudios.map(studioLabel),
       best_min_score: bestMin,
@@ -5385,7 +5688,8 @@ export function listRuns(preferredConvId = '') {
     });
   }
 
-  // Anti-zombie guard: at most ONE run per parent_conversation_id can remain 'running' (supersede older ghosts)
+  // Anti-zombie guard: at most ONE run per parent_conversation_id can remain 'running' (supersede older ghosts).
+  // Explicitly protect 'paused_quota' runs from anti-zombie failure downgrade.
   const newestRunStartByParent = new Map();
   for (const r of runs) {
     if (!r.parent_conversation_id) continue;
@@ -5394,7 +5698,7 @@ export function listRuns(preferredConvId = '') {
     if (stMs > prev) newestRunStartByParent.set(r.parent_conversation_id, stMs);
   }
   for (const r of runs) {
-    if (r.status !== 'running' || !r.parent_conversation_id) continue;
+    if (r.status !== 'running' || r.status === 'paused_quota' || !r.parent_conversation_id) continue;
     const stMs = parseRunStartMs(r.run_id) || Number(r.mtimeMs || 0);
     const newestMs = newestRunStartByParent.get(r.parent_conversation_id) || 0;
     if (newestMs > stMs) {
@@ -5402,9 +5706,10 @@ export function listRuns(preferredConvId = '') {
     }
   }
 
+  const runSortRank = (s) => (s === 'running' ? 0 : s === 'paused_quota' ? 1 : 2);
   runs.sort((a, b) => {
-    if (a.status === 'running' && b.status !== 'running') return -1;
-    if (b.status === 'running' && a.status !== 'running') return 1;
+    const rankDiff = runSortRank(a.status) - runSortRank(b.status);
+    if (rankDiff !== 0) return rankDiff;
     return b.mtimeMs - a.mtimeMs;
   });
 
@@ -6707,6 +7012,32 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
             ),
           });
         }
+      } else if (ev.type === 'quota_paused') {
+        const reasonTxt = sanitizeQuotaReason(d.quota_reason || d.reason, 'Provider quota limit reached');
+        posts.push({
+          ts,
+          author_id: 'stage_0_core',
+          author_role: 'Orchestrator',
+          author_conversation_id: startEv?.parent_conversation_id || null,
+          author_status: 'paused',
+          kind: 'update',
+          mentions: ['@all'],
+          body_fr: sanitizeBoardBodyFr(
+            `Paused for quota reset: ${reasonTxt}. Saved tracks and checkpoint remain intact.`,
+            'Paused for quota reset. Saved tracks and checkpoint remain intact.'
+          ),
+        });
+      } else if (ev.type === 'quota_resumed') {
+        posts.push({
+          ts,
+          author_id: 'stage_0_core',
+          author_role: 'Orchestrator',
+          author_conversation_id: startEv?.parent_conversation_id || null,
+          author_status: 'done',
+          kind: 'update',
+          mentions: ['@all'],
+          body_fr: 'Resumed after quota reset from saved checkpoint.',
+        });
       } else if (ev.type === 'run_cancelled' || ev.type === 'run_canceled') {
         posts.push({
           ts,
@@ -6720,6 +7051,7 @@ function buildTournamentBoardPosts(events, agents, verdicts, abDecision, startEv
           body_fr: 'Run cancelled by user. Completed work and agent chats remain available.',
         });
       } else if (ev.type === 'run_finished') {
+        if (isQuotaPausedStatus(d.status)) continue;
         const sc = d.best_min_score;
         const wasCancelled = isCancelStatus(d.status);
         posts.push({
@@ -6884,6 +7216,8 @@ function applyCancelledStateToSnapshot(snap, cancelTs = '') {
   const nextSnap = {
     ...snap,
     status: 'cancelled',
+    quota_pause: null,
+    live_headline_fr: 'Run cancelled',
     jury: nextJury,
     current_run_jury_done: nextJury.current_run_ready,
     hide_overview_score: !nextJury.current_run_ready,
@@ -6917,8 +7251,9 @@ function buildRawRunSnapshot(runId) {
 
   const evK = statKey(join(runDir, 'live_events.jsonl'));
   const stK = statKey(join(runDir, 'arena_state.json'));
+  const cpK = statKey(join(runDir, 'resume_checkpoint.json'));
   const jnK = statKey(join(runDir, 'jury_notes.jsonl'));
-  const evStKey = `${evK}|${stK}|${jnK}`;
+  const evStKey = `${evK}|${stK}|${cpK}|${jnK}`;
 
   const cached = _snapshotCache.get(runId);
   if (cached && cached.evStKey === evStKey && cached.snap.status !== 'running' && !cached.snap.needs_user_count) {
@@ -6941,7 +7276,7 @@ function buildRawRunSnapshot(runId) {
   const isLegacyV4 = events.length === 0 && !String(state?.final_summary?.engine_version || '').startsWith('5.');
 
   const startEv = events.find((e) => e.type === 'run_started')?.data || {};
-  const finishEv = findLast(events, (e) => e.type === 'run_finished')?.data || null;
+  const finishEv = findLast(events, (e) => isTerminalFinishEvent(e))?.data || null;
   const parentConvId = startEv.parent_conversation_id || state.parent_conversation_id || null;
   const parentTrPath =
     parentConvId && isValidConvId(parentConvId)
@@ -7352,6 +7687,8 @@ function buildRawRunSnapshot(runId) {
     isCancelStatus(state.status) ||
     isCancelStatus(state.phase_completed);
 
+  const quotaPauseRaw = artifactCancelled ? null : extractQuotaPauseInfo(state, events, runDir);
+
   const isFailed =
     !artifactCancelled &&
     (finishEv?.status === 'failed' || finishEv?.status === 'error' || finishEv?.ok === false ||
@@ -7365,28 +7702,40 @@ function buildRawRunSnapshot(runId) {
       : { cancelled: false, ts: '' };
 
   const isCancelled = artifactCancelled || parentCancel.cancelled;
+  const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
+  const isPausedQuota = Boolean(quotaPause);
 
-  if (isCancelled) {
+  if (isCancelled || isPausedQuota) {
     for (const ag of agents) {
       if (ag.status === 'running') {
         ag.status = 'paused';
         ag.live_action_fr = '';
         if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
-          ag.detail_fr = 'Stopped when run was cancelled';
+          ag.detail_fr = isCancelled ? 'Stopped when run was cancelled' : 'Paused for quota reset';
         }
       }
     }
   }
 
-  applyIntegratorRecovery(agents, { isDone, isFailed, isCancelled });
+  applyIntegratorRecovery(agents, { isDone, isFailed, isCancelled, isPausedQuota });
 
-  const runningAgents = isCancelled ? [] : agents.filter((a) => a.status === 'running');
-  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK));
-  const recentlyActive = !isCancelled && !isDone && mt > 0 && Date.now() - mt < 10 * 60 * 1000;
-  const status = isCancelled ? 'cancelled' : isDone ? 'done' : runningAgents.length > 0 || recentlyActive ? 'running' : 'paused';
+  const runningAgents = isCancelled || isPausedQuota ? [] : agents.filter((a) => a.status === 'running');
+  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK), statKeyMtime(cpK));
+  const recentlyActive = !isCancelled && !isDone && !isPausedQuota && mt > 0 && Date.now() - mt < 10 * 60 * 1000;
+  const status = isCancelled
+    ? 'cancelled'
+    : isPausedQuota
+      ? 'paused_quota'
+      : isFailed
+        ? 'failed'
+        : isDone
+          ? 'done'
+          : runningAgents.length > 0 || recentlyActive
+            ? 'running'
+            : 'paused';
 
   for (const ag of agents) {
-    if (isCancelled || (isDone && !isFailed) || ag.status === 'done' || ag.status === 'pending') {
+    if (isCancelled || isPausedQuota || (isDone && !isFailed) || ag.status === 'done' || ag.status === 'pending') {
       ag.needs_user = false;
       ag.needs_user_reason = '';
       continue;
@@ -7424,6 +7773,8 @@ function buildRawRunSnapshot(runId) {
   let liveHeadlineFr = 'Idle';
   if (isCancelled) {
     liveHeadlineFr = 'Run cancelled';
+  } else if (isPausedQuota) {
+    liveHeadlineFr = 'Paused for quota reset';
   } else if (isFailed) {
     liveHeadlineFr = 'Run failed';
   } else if (isDone) {
@@ -7627,6 +7978,8 @@ function buildRawRunSnapshot(runId) {
     is_legacy_v4: isLegacyV4,
     engine_version: startEv.engine_version || state?.final_summary?.engine_version || (isLegacyV4 ? '4.x' : '5.7-studio-proof-live'),
     status,
+    quota_pause: quotaPause,
+    live_headline_fr: stripLongDashes(liveHeadlineFr),
     raw_task: rawTask,
     goal_card,
     tasks,
@@ -7682,6 +8035,9 @@ function buildRawRunSnapshot(runId) {
         snapshot.status,
         snapshot.live_bar.headline_fr,
         snapshot.live_bar.progress_pct,
+        quotaPause
+          ? `${quotaPause.paused_stage}|${quotaPause.quota_reason}|${quotaPause.resume_at_iso}|${quotaPause.resume_after_s ?? ''}|${quotaPause.quota_wait_attempts}|${quotaPause.completed_tracks_count}|${quotaPause.pending_tracks_count}|${quotaPause.auto_resume_enabled ? 1 : 0}|${quotaPause.paused_at_iso}`
+          : '',
         goal_card.title,
         goal_card.subtitle,
         goal_card.is_pending ? 1 : 0,
@@ -7902,7 +8258,7 @@ export function buildContinuousChatSnapshot(rootConvId, preResolvedRuns = null) 
   const latestHasScore =
     latestSnap.best_min_score != null && Number.isFinite(Number(latestSnap.best_min_score));
   const juryPendingNewRun =
-    latestSnap.status === 'running' && !latestRunHasVerdicts && !latestRunHasRounds && !latestHasScore;
+    (latestSnap.status === 'running' || latestSnap.status === 'paused_quota') && !latestRunHasVerdicts && !latestRunHasRounds && !latestHasScore;
   const currentRunRounds = juryPendingNewRun
     ? 0
     : latestRunHasRounds
@@ -8048,6 +8404,7 @@ export function getRunSnapshot(runId, opts = {}) {
   const raw = buildRawRunSnapshot(runId);
   return raw ? overlayLiveParentChat(raw) : null;
 }
+export const buildRunSnapshot = getRunSnapshot;
 
 function readLatestUserTurn(parentCid) {
   if (!parentCid || !isValidConvId(parentCid)) return null;
@@ -8113,7 +8470,7 @@ function overlayLiveParentChat(baseSnap) {
   const parentCid = baseSnap.parent_conversation_id;
   if (!parentCid || !isValidConvId(parentCid)) return baseSnap;
 
-  if (baseSnap.status === 'running') {
+  if (baseSnap.status === 'running' || baseSnap.status === 'paused_quota') {
     const targetRunId = baseSnap.latest_run_id || baseSnap.run_id;
     const runStartMs =
       (baseSnap.live_bar?.started_at ? Date.parse(baseSnap.live_bar.started_at) : 0) ||
