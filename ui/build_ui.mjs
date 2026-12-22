@@ -6,13 +6,20 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = join(__dirname, '..');
+
+let esbuild = null;
+try {
+  esbuild = await import('esbuild');
+} catch {
+  esbuild = null;
+}
 
 function resolveBunExe() {
   if (process.env.BUN_EXE && existsSync(process.env.BUN_EXE)) {
@@ -37,32 +44,65 @@ function resolveBunExe() {
   return 'bun';
 }
 
-const bunExe = resolveBunExe();
-
+const tempTag = `${process.pid}.${Date.now()}`;
 const entryPath = join(__dirname, 'bridge_entry.mjs');
-const bundleOut = join(__dirname, 'bridge.bundle.tmp.js');
+const bundleOut = join(__dirname, `bridge.bundle.${tempTag}.tmp.js`);
 const shellPath = join(__dirname, 'shell.html');
 const stylesPath = join(__dirname, 'styles.css');
 const graphPath = join(__dirname, 'graph.js');
 const appPath = join(__dirname, 'app.js');
 const mascotsDir = join(rootDir, 'assets', 'mascots');
 const outHtmlPath = join(__dirname, 'foxswarm.html');
-
-execFileSync(
-  bunExe,
-  ['build', entryPath, '--outfile', bundleOut, '--bundle', '--minify', '--target=browser'],
-  { cwd: rootDir, windowsHide: true, stdio: 'inherit' }
-);
+const outHtmlTmp = join(__dirname, `foxswarm.${tempTag}.tmp.html`);
 
 const safeScript = (code) => code.replace(/<\/script>/gi, '<\\/script>').replace(/[\u2013\u2014]/g, '-');
-const bridgeCode = safeScript(readFileSync(bundleOut, 'utf8'));
-try {
-  unlinkSync(bundleOut);
-} catch {
-  // ignore
+const safeStyle = (code) => code.replace(/<\/style>/gi, '<\\/style>').replace(/[\u2013\u2014]/g, '-');
+
+async function buildBridgeBundle() {
+  try {
+    if (esbuild?.build) {
+      await esbuild.build({
+        entryPoints: [entryPath],
+        outfile: bundleOut,
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        target: ['es2020'],
+        minifyWhitespace: true,
+        minifyIdentifiers: false,
+        minifySyntax: false,
+        legalComments: 'none',
+        charset: 'utf8',
+        absWorkingDir: rootDir,
+      });
+    } else {
+      const bunExe = resolveBunExe();
+      try {
+        execFileSync(
+          bunExe,
+          ['build', entryPath, '--outfile', bundleOut, '--bundle', '--minify-whitespace', '--target=browser'],
+          { cwd: rootDir, windowsHide: true, stdio: 'inherit' }
+        );
+      } catch {
+        execFileSync(
+          bunExe,
+          ['build', entryPath, '--outfile', bundleOut, '--bundle', '--target=browser'],
+          { cwd: rootDir, windowsHide: true, stdio: 'inherit' }
+        );
+      }
+    }
+    return safeScript(readFileSync(bundleOut, 'utf8'));
+  } finally {
+    try {
+      if (existsSync(bundleOut)) unlinkSync(bundleOut);
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
 }
 
-const cssCode = readFileSync(stylesPath, 'utf8').replace(/<\/style>/gi, '<\\/style>');
+const bridgeCode = await buildBridgeBundle();
+const cssCode = safeStyle(readFileSync(stylesPath, 'utf8'));
 const graphCode = safeScript(readFileSync(graphPath, 'utf8'));
 const appCode = safeScript(readFileSync(appPath, 'utf8'));
 
@@ -188,7 +228,16 @@ if (finalBytes >= MAX_BUNDLE_BYTES) {
   );
 }
 
-writeFileSync(outHtmlPath, finalHtml, 'utf8');
+try {
+  writeFileSync(outHtmlTmp, finalHtml, 'utf8');
+  renameSync(outHtmlTmp, outHtmlPath);
+} finally {
+  try {
+    if (existsSync(outHtmlTmp)) unlinkSync(outHtmlTmp);
+  } catch {
+    // ignore temp cleanup errors
+  }
+}
 console.log(
-  `Built ${outHtmlPath} (${(finalBytes / 1024).toFixed(1)} KB / ${(finalBytes / (1024 * 1024)).toFixed(2)} MiB, ${Object.keys(mascotMap).length} WebP sprites, 0 inline videos)`
+  `Built ${outHtmlPath} via ${esbuild ? 'esbuild' : 'bun'} (${(finalBytes / 1024).toFixed(1)} KB / ${(finalBytes / (1024 * 1024)).toFixed(2)} MiB, ${Object.keys(mascotMap).length} WebP sprites, 0 inline videos)`
 );

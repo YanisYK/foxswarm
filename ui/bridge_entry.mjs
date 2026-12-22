@@ -48,10 +48,39 @@ const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const MAX_CACHED_RUN_SNAPSHOTS = 12;
 const UNSAFE_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+function isSafeMediaUrl(url, kind = 'any') {
+  if (typeof url !== 'string') return false;
+  const raw = url.trim();
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+  const k = String(kind || 'any').toLowerCase();
+  if (/^(?:https?:|\/\/|javascript:|vbscript:|file:|ftp:|blob:)/i.test(raw)) {
+    return false;
+  }
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || raw.includes('\\') || raw.includes('..')) return false;
+    if (/^\/api\/artifact(?:\?|$)/i.test(raw)) return true;
+    if (/^\/mascots\/[a-z0-9._-]+(?:\?[^\s#]*)?$/i.test(raw)) {
+      if (k === 'image') return /\.(?:webp|png|jpe?g|gif|avif)(?:\?|$)/i.test(raw);
+      if (k === 'video') return /\.(?:webm|mp4)(?:\?|$)/i.test(raw);
+      return /\.(?:webp|png|jpe?g|gif|avif|webm|mp4)(?:\?|$)/i.test(raw);
+    }
+    return false;
+  }
+  if (/^data:/i.test(raw)) {
+    if (/^data:image\/svg\+xml/i.test(raw)) return false;
+    const imgRe = /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|avif);base64,[a-z0-9+/=\s]+$/i;
+    const vidRe = /^data:video\/(?:mp4|webm|quicktime|ogg);base64,[a-z0-9+/=\s]+$/i;
+    if (k === 'image') return imgRe.test(raw);
+    if (k === 'video') return vidRe.test(raw);
+    return imgRe.test(raw) || vidRe.test(raw);
+  }
+  return false;
+}
+
 function isPlainObject(val) {
   if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
   const proto = Object.getPrototypeOf(val);
-  return proto === Object.prototype || proto === null;
+  return proto === Object.prototype || proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 function cloneSnapshotValue(val) {
@@ -398,40 +427,52 @@ function createBridge() {
 
   async function getRun(runId, opts = {}) {
     const safeRunId = String(runId || '');
+    const normOpts = typeof opts === 'string' ? { etag: opts } : opts && typeof opts === 'object' ? opts : {};
     if (mode === 'offline') return null;
-    if (mode === 'mcp-app') {
-      if (!canCallServerTools()) return null;
-      const mcpArgs = { runId: safeRunId };
-      if (opts.etag) mcpArgs.etag = String(opts.etag);
-      if (opts.demoStep !== undefined && opts.demoStep !== null && opts.demoStep !== '') {
-        const parsedStep = Number(opts.demoStep);
-        if (Number.isFinite(parsedStep)) mcpArgs.demoStep = parsedStep;
+    if (mode === 'mcp-app' && !canCallServerTools()) return null;
+
+    const cached = getCachedRun(safeRunId);
+    const hasDemoStep =
+      normOpts.demoStep !== undefined &&
+      normOpts.demoStep !== null &&
+      normOpts.demoStep !== '' &&
+      Number.isFinite(Number(normOpts.demoStep));
+    const demoStepNum = hasDemoStep ? Number(normOpts.demoStep) : null;
+
+    const fetchPayload = async (useSinceEtag, useEtag) => {
+      if (mode === 'mcp-app') {
+        const mcpArgs = { runId: safeRunId };
+        if (useEtag && normOpts.etag) mcpArgs.etag = String(normOpts.etag);
+        if (useSinceEtag && cached?.etag && !normOpts.noDelta) mcpArgs.sinceEtag = cached.etag;
+        if (hasDemoStep) mcpArgs.demoStep = demoStepNum;
+        const res = await callMcpTool('foxswarm_get_run', mcpArgs);
+        const data = extractToolPayload(res);
+        if (res?.isError) {
+          if (data?.error === 'not_found' || data?.status === 404) {
+            runSnapshotCache.delete(safeRunId);
+          }
+          throw new Error(data?.message || data?.error || 'mcp_tool_error');
+        }
+        return data;
       }
-      const res = await callMcpTool('foxswarm_get_run', mcpArgs);
-      const payload = extractToolPayload(res);
-      if (res?.isError) throw new Error(payload?.error || 'mcp_tool_error');
+      const qs = new URLSearchParams({ runId: safeRunId });
+      if (useEtag && normOpts.etag) qs.set('etag', String(normOpts.etag));
+      if (useSinceEtag && cached?.etag && !normOpts.noDelta) qs.set('sinceEtag', cached.etag);
+      if (hasDemoStep) qs.set('demoStep', String(demoStepNum));
+      const r = await getHttpFetch()(`/api/run?${qs.toString()}`, { cache: 'no-store' });
+      if (!r.ok) {
+        if (r.status === 404) runSnapshotCache.delete(safeRunId);
+        throw new Error(`HTTP ${r.status}`);
+      }
+      return await r.json();
+    };
+
+    const payload = await fetchPayload(true, true);
+    if (!payload || typeof payload !== 'object') return payload;
+    if (payload.unchanged === true) {
+      if (!normOpts.etag && cached?.snap) return cloneSnapshotValue(cached.snap);
       return payload;
     }
-    const cached = getCachedRun(safeRunId);
-    const qs = new URLSearchParams({ runId: safeRunId });
-    if (opts.etag) qs.set('etag', String(opts.etag));
-    if (cached?.etag && !opts.noDelta) qs.set('sinceEtag', cached.etag);
-    const hasDemoStep =
-      opts.demoStep !== undefined &&
-      opts.demoStep !== null &&
-      opts.demoStep !== '' &&
-      Number.isFinite(Number(opts.demoStep));
-    if (hasDemoStep) {
-      qs.set('demoStep', String(Number(opts.demoStep)));
-    }
-    const r = await getHttpFetch()(`/api/run?${qs.toString()}`, { cache: 'no-store' });
-    if (!r.ok) {
-      if (r.status === 404) runSnapshotCache.delete(safeRunId);
-      throw new Error(`HTTP ${r.status}`);
-    }
-    const payload = await r.json();
-    if (!payload || typeof payload !== 'object') return payload;
-    if (payload.unchanged === true) return payload;
     if (payload.delta === true) {
       const merged = cached?.snap ? applySnapshotDelta(cached.snap, payload) : null;
       if (merged) {
@@ -439,11 +480,7 @@ function createBridge() {
         return merged;
       }
       runSnapshotCache.delete(safeRunId);
-      const fallbackQs = new URLSearchParams({ runId: safeRunId });
-      if (hasDemoStep) fallbackQs.set('demoStep', String(Number(opts.demoStep)));
-      const rFull = await getHttpFetch()(`/api/run?${fallbackQs.toString()}`, { cache: 'no-store' });
-      if (!rFull.ok) throw new Error(`HTTP ${rFull.status}`);
-      const fullPayload = await rFull.json();
+      const fullPayload = await fetchPayload(false, false);
       if (isPlainObject(fullPayload) && fullPayload.delta !== true && fullPayload.unchanged !== true) {
         setCachedRun(safeRunId, fullPayload);
       }
@@ -487,7 +524,8 @@ function createBridge() {
         });
         const data = extractToolPayload(res);
         if (data?.stream_only) return '';
-        return data?.dataUri || '';
+        const rawUri = String(data?.dataUri || '').trim();
+        return isSafeMediaUrl(rawUri, 'any') ? rawUri : '';
       } catch {
         return '';
       }
@@ -518,12 +556,15 @@ function createBridge() {
             mime: String(data.mime || ''),
           };
         }
+        const rawUri = String(data?.dataUri || '').trim();
+        const safeUri = isSafeMediaUrl(rawUri, 'any') ? rawUri : '';
+        const blockedUnsafe = Boolean(rawUri && !safeUri);
         return {
-          url: String(data?.dataUri || ''),
+          url: safeUri,
           stream_only: false,
           name: String(data?.name || data?.filename || ''),
           mime: String(data?.mime || ''),
-          ...(data?.error ? { error: String(data.error) } : {}),
+          ...(data?.error ? { error: String(data.error) } : blockedUnsafe ? { error: 'unsafe_media_url' } : {}),
           ...(Number.isFinite(Number(data?.size)) ? { size: Number(data.size) } : {}),
           ...(Number.isFinite(Number(data?.maxBytes)) ? { maxBytes: Number(data.maxBytes) } : {}),
         };
@@ -681,13 +722,21 @@ function createBridge() {
         return null;
       }
     }
-    const p = new URLSearchParams();
-    if (typeof patch.showSubagents === 'boolean') p.set('showSubagents', patch.showSubagents ? '1' : '0');
-    if (typeof patch.focusMode === 'boolean') p.set('focusMode', patch.focusMode ? '1' : '0');
-    if (typeof patch.hideInactive === 'boolean') p.set('hideInactive', patch.hideInactive ? '1' : '0');
-    if (patch.graphView === 'steps' || patch.graphView === 'network') p.set('graphView', patch.graphView);
+    const body = {};
+    if (typeof patch.showSubagents === 'boolean') body.showSubagents = patch.showSubagents;
+    if (typeof patch.focusMode === 'boolean') body.focusMode = patch.focusMode;
+    if (typeof patch.hideInactive === 'boolean') body.hideInactive = patch.hideInactive;
+    if (patch.graphView === 'steps' || patch.graphView === 'network') body.graphView = patch.graphView;
     try {
-      const r = await getHttpFetch()(`/api/prefs?${p.toString()}`, { cache: 'no-store' });
+      const r = await getHttpFetch()('/api/prefs', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-FoxSwarm-CSRF': '1',
+        },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+      });
       if (!r.ok) return null;
       const data = await r.json();
       return data?.prefs || null;
@@ -715,7 +764,14 @@ function createBridge() {
   function subscribe(opts = {}, onEvent) {
     const cb = typeof opts === 'function' ? opts : onEvent;
     const o = typeof opts === 'function' ? {} : opts || {};
-    if (mode !== 'http' || typeof EventSource !== 'function' || typeof cb !== 'function') return () => {};
+    if (
+      mode !== 'http' ||
+      (typeof window !== 'undefined' && Boolean(window.sidecar)) ||
+      typeof EventSource !== 'function' ||
+      typeof cb !== 'function'
+    ) {
+      return () => {};
+    }
     const qs = new URLSearchParams();
     if (o.runId) qs.set('runId', String(o.runId).trim());
     if (o.convId) qs.set('convId', String(o.convId).trim());
@@ -776,6 +832,7 @@ function createBridge() {
     getMode: () => mode,
     getHostCapabilities: () => hostCapabilities,
     canCallServerTools,
+    isSafeMediaUrl,
   };
 }
 
