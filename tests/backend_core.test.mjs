@@ -10542,3 +10542,489 @@ describe('PR #35 Jury micro-finitions regressions', () => {
     }
   });
 });
+
+// =========================================================================
+// Mascot Consistency Unifier: canonical mascot_key across backend, UI, Graph, Jury & assets
+// =========================================================================
+describe('Mascot Consistency Unifier - canonical mascot_key parity across backend, UI, Graph, Jury & sprites', () => {
+  const { equal: eq, notEqual: neq, ok } = assert;
+  const VALID_SET = core.VALID_MASCOT_KEYS;
+  const bundleHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
+
+  function loadFullUiHarness() {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const nodes = new Map();
+    const makeClassList = (init = []) => {
+      const s = new Set(init);
+      return {
+        add: (...xs) => xs.forEach((c) => c && s.add(c)),
+        remove: (...xs) => xs.forEach((c) => s.delete(c)),
+        toggle: (c, f) => (f === undefined ? (s.has(c) ? (s.delete(c), false) : (s.add(c), true)) : f ? (s.add(c), true) : (s.delete(c), false)),
+        contains: (c) => s.has(c),
+        toString: () => Array.from(s).join(' '),
+      };
+    };
+    const makeEl = (id, initCls = []) => ({
+      id,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      clientWidth: 720,
+      parentElement: { clientWidth: 720 },
+      attrs: new Map(),
+      classList: makeClassList(initCls),
+      childElementCount: 0,
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild() { this.childElementCount += 1; },
+      removeChild() {},
+      remove() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      matches() { return false; },
+      focus() {},
+      blur() {},
+    });
+    for (const id of [
+      'goalCard', 'goalCardShell', 'tasksToggleBtn', 'tasksCollapse',
+      'agentGroups', 'membersRoot', 'juryTimeline', 'juryCurveCard',
+      'juryHistorySection', 'juryFinalRender', 'juryFinalRenderShell',
+      'juryChatBox', 'juryChatShell', 'heroCard', 'heroCardShell',
+      'focusIsland', 'focusIslandShell', 'focusTile', 'focusTitle', 'focusMeta',
+      'focusDetail', 'focusActiveBadge', 'focusActionLabelText', 'focusClock', 'focusNeedsCue',
+      'arenaGraphSvg', 'graphMessageCard', 'graphLegend', 'graphEmptyNote', 'graphEmptyMascot',
+      'panel-graph', 'emptyFoxImg', 'appShell', 'emptyShell',
+    ]) {
+      const initCls = id === 'goalCardShell' || id === 'focusIslandShell' ? ['is-open'] : id === 'panel-graph' ? ['is-active'] : [];
+      nodes.set(id, makeEl(id, initCls));
+    }
+    const doc = {
+      documentElement: makeEl('html'),
+      body: makeEl('body'),
+      hidden: false,
+      title: 'FoxSwarm',
+      activeElement: null,
+      getElementById: (id) => nodes.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const win = {
+      location: { search: '', href: 'http://127.0.0.1/' },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      cancelAnimationFrame() {},
+      setTimeout: () => 0,
+      clearTimeout() {},
+      setInterval: () => 0,
+      clearInterval() {},
+      getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '', color: '', paddingLeft: '8', paddingRight: '8' }),
+      scrollTo() {},
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    };
+    const patchedApp = appJs.replace(
+      /\r?\n  boot\(\);\r?\n\}\)\(\);\s*$/,
+      '\n  window.__mcHooks = { state, renderGoalCard, renderAgentGroups, renderMembersTab, renderJury, renderJuryHistoryBubble, buildFocusIslandPayload, graphCtrl };\n})();\n'
+    );
+    const sb = {
+      window: win, document: doc, console,
+      navigator: { userAgent: 'node-test' },
+      location: win.location, matchMedia: win.matchMedia, localStorage: win.localStorage,
+      requestAnimationFrame: win.requestAnimationFrame, cancelAnimationFrame: win.cancelAnimationFrame,
+      setTimeout: win.setTimeout, clearTimeout: win.clearTimeout,
+      setInterval: win.setInterval, clearInterval: win.clearInterval,
+      getComputedStyle: win.getComputedStyle,
+      CSS: { escape: (s) => String(s) },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      IntersectionObserver: class { observe() {} disconnect() {} },
+      fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+      URLSearchParams, URL, Intl, Date, Math, JSON, Map, Set, RegExp, Array, Object, String, Number, Boolean, Error, Promise,
+    };
+    win.window = win;
+    win.document = doc;
+    runInNewContext(graphJs, sb, { filename: 'ui/graph.js#mascot-unifier' });
+    runInNewContext(patchedApp, sb, { filename: 'ui/app.js#mascot-unifier' });
+    return { ui: win.FoxSwarmUi, hooks: win.__mcHooks, nodes, win };
+  }
+
+  function extractMascotKeyFromUrl(url) {
+    const m = String(url || '').match(/px_([a-z_]+?)(?:_sleep)?\.(?:webp|webm)/);
+    return m ? m[1] : '';
+  }
+
+  it('(a) guarantees exact backend vs frontend mascot parity across all keywords, prefixes, rounds, judges, and XSS inputs', () => {
+    const { ui } = loadFullUiHarness();
+    const cases = [
+      { ag: { id: 'live_lead', role: 'Orchestrator', stage_id: 's1_director', raw_stage: 'coordinator' }, expect: 'directeur' },
+      { ag: { id: 'user_steering', role: 'User' }, expect: 'directeur' },
+      { ag: { id: 'coord_1', role: 'Swarm Coordinator', stage_id: 's1_director' }, expect: 'directeur' },
+      { ag: { id: 'stage_0_core', role: 'Studio & RAM Router', stage_id: 's0_init', raw_stage: 'stage_0' }, expect: 'studios' },
+      { ag: { id: 's2_synth', role: 'Lead Integrator', stage_id: 's3_fusion_ab', raw_stage: 'stage_2_synth' }, expect: 'fusionneur' },
+      { ag: { id: 's2_semi_1', role: 'G1 · Group Integrator', stage_id: 's2_tournoi', raw_stage: 'stage_2_semi_1' }, expect: 'fusionneur' },
+      { ag: { id: 's3_imp', role: 'Surgical Improver', stage_id: 's3_fusion_ab', raw_stage: 'stage_3_r1_improve' }, expect: 'codeur' },
+      { ag: { id: 'sub_res', role: 'Codebase Researcher', stage_id: 's2_tournoi', raw_stage: 'subagent' }, expect: 'ancrage' },
+      { ag: { id: 'sub_exp', role: 'Topic Explorer', stage_id: 's2_tournoi', raw_stage: 'subagent' }, expect: 'ancrage' },
+      { ag: { id: 'sub_br', role: 'Browser QA Runner', stage_id: 's2_tournoi', raw_stage: 'subagent' }, expect: 'visuel_ab' },
+      { ag: { id: 'sub_dbg', role: 'Unit Test Debugger', stage_id: 's2_tournoi', raw_stage: 'subagent' }, expect: 'codeur' },
+      { ag: { id: 's3_j1', role: 'R1 · Technical & Proof Judge', stage_id: 's4_jury_vision', raw_stage: 'stage_3_r1_judge' }, expect: 'juge_tech' },
+      { ag: { id: 's3_j1b', role: 'R1 · Engineering & Audit Judge', stage_id: 's4_jury_vision', raw_stage: 'stage_3_r1_judge' }, expect: 'juge_tech' },
+      { ag: { id: 's3_j2', role: 'R1 · Design & Skills Judge', stage_id: 's4_jury_vision', raw_stage: 'stage_3_r1_judge' }, expect: 'juge_design' },
+      { ag: { id: 's3_j3', role: 'R1 · World Benchmark Judge', stage_id: 's4_jury_vision', raw_stage: 'stage_3_r1_judge' }, expect: 'juge_mondial' },
+      { ag: { id: 's3_j4', role: "R2 · World Benchmark & Devil's Advocate", stage_id: 's4_jury_vision', raw_stage: 'stage_3_r2_judge' }, expect: 'avocat_diable' },
+      { ag: { id: 's3_full', role: 'R1 · Full Jury Judge', stage_id: 's4_jury_vision', raw_stage: 'stage_3_r1_judge' }, expect: 'juge_tech' },
+      // Stage 2 tracks containing judge words must NEVER turn into judge animals and must agree 100%
+      { ag: { id: 's2_c1', role: 'W1 · Security Audit', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' }, notJudge: true },
+      { ag: { id: 's2_c2', role: 'W1 · Benchmark Runner', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' }, notJudge: true },
+      { ag: { id: 's2_c3', role: 'W1 · Fix Judge Mascots', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' }, notJudge: true },
+      { ag: { id: 's2_c4', role: 'W1 · World Clock UI', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' }, expect: 'designer' },
+      { ag: { id: 's2_c5', role: 'Focused Specialist · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' }, notJudge: true },
+    ];
+    const judgeKeys = new Set(['juge_tech', 'juge_mondial', 'juge_design', 'avocat_diable']);
+    for (const c of cases) {
+      const beKey = core.resolveAgentMascotKey(c.ag);
+      const feKey = ui.mascotForAgent(c.ag, false).key;
+      const feSleepKey = ui.mascotForAgent(c.ag, true).key;
+      ok(VALID_SET.has(beKey), `backend key must be allowlisted for ${c.ag.role}`);
+      eq(feKey, beKey, `frontend vs backend mismatch for "${c.ag.role}" (${beKey} vs ${feKey})`);
+      eq(feSleepKey, beKey, `awake vs sleeping key mismatch for "${c.ag.role}"`);
+      if (c.expect) eq(beKey, c.expect, `expected ${c.expect} for "${c.ag.role}", got ${beKey}`);
+      if (c.notJudge) eq(judgeKeys.has(beKey), false, `Stage 2 track "${c.ag.role}" must not get judge mascot ${beKey}`);
+    }
+
+    // Prefix / round / id / partial-object invariance for hash-resolved roles
+    const variants = [
+      { id: 'stage_2_compete_1', role: 'Focused Specialist · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' },
+      { id: 'hist_1_stage_2_compete_1', role: 'Focused Specialist · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' },
+      { id: 'sub_pending_0', role: 'W1 · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'subagent_pending' },
+      { id: 'sub_9a8b7c6d', role: 'W2 · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'subagent' },
+      { id: 'r1_spec', role: 'R1 · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' },
+      { id: 'r2_spec', role: 'R2 · Mascot Consistency Unifier', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete' },
+      { role: 'Mascot Consistency Unifier' },
+    ];
+    const baseKey = core.resolveAgentMascotKey(variants[0]);
+    for (const v of variants) {
+      eq(core.resolveAgentMascotKey(v), baseKey, `backend drift for variant "${v.role}" (${v.id || 'no-id'})`);
+      eq(ui.mascotForAgent(v, false).key, baseKey, `frontend drift for variant "${v.role}" (${v.id || 'no-id'})`);
+    }
+
+    // Untrusted / XSS mascot_key on agent or verdict must be ignored safely
+    const evilAg = { id: 's2_synth', role: 'Lead Integrator', stage_id: 's3_fusion_ab', mascot_key: '" onerror="alert(1)' };
+    eq(core.resolveAgentMascotKey(evilAg), 'fusionneur');
+    eq(ui.mascotForAgent(evilAg, false).key, 'fusionneur');
+    const evilVerdict = { judge: 'R1 · World Benchmark Judge', mascot_key: '../../evil' };
+    eq(core.resolveJudgeMascotKey(evilVerdict), 'juge_mondial');
+    eq(ui.mascotForJudge(evilVerdict, false).key, 'juge_mondial');
+  });
+
+  it('(b) propagates canonical mascot_key across agents, tasks, verdicts, previous_jury_runs, board_posts, continuous history, reactivation & demo', () => {
+    const baseMs = Date.now() - 240000;
+    const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+    const ev = (s, type, data) => ({ ts: iso(s), type, data });
+    const convId = 'f9100001-1111-4222-8333-444455550001';
+    const subCid = 'f9100001-1111-4222-8333-444455550002';
+    const judgeCid = 'f9100001-1111-4222-8333-444455550003';
+    const run1 = '20261221_100000_mc_run1';
+    const run2 = '20261221_100500_mc_run2';
+
+    const writeRunEvs = (rid, evs) => {
+      const dir = join(fakeRunsDir, rid);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'live_events.jsonl'), `${evs.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    };
+    const writeTr = (cid, steps) => {
+      const dir = join(fakeBrainDir, cid, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), `${steps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf8');
+    };
+
+    writeRunEvs(run1, [
+      ev(0, 'run_started', { parent_conversation_id: convId, raw_task: 'Unify mascots round 1', active_studios: ['code_strategy', 'apps_web_ui'], target_score: 93 }),
+      ev(2, 'agent_started', { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'Focused Specialist · Mascot Consistency Unifier', conversation_id: subCid }),
+      ev(6, 'agent_finished', { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'Focused Specialist · Mascot Consistency Unifier', conversation_id: subCid, ok: true, duration_s: 4 }),
+      ev(7, 'agent_started', { agent_key: 'stage_2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+      ev(10, 'agent_finished', { agent_key: 'stage_2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true, duration_s: 3 }),
+      ev(11, 'agent_started', { agent_key: 'stage_3_r1_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering & Audit Judge', conversation_id: judgeCid }),
+      ev(12, 'agent_finished', { agent_key: 'stage_3_r1_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering & Audit Judge', conversation_id: judgeCid, ok: true, duration_s: 1 }),
+      ev(13, 'round_judged', { round: 1, min_score: 95, avg_score: 95, verdicts: [{ judge: 'Engineering & Audit Judge', score: 95, blocking_issues: [], verdict: 'APPROVE' }] }),
+      ev(14, 'run_finished', { best_min_score: 95, best_avg_score: 95, status: 'done' }),
+    ]);
+
+    writeRunEvs(run2, [
+      ev(30, 'run_started', { parent_conversation_id: convId, raw_task: 'Unify mascots round 2', active_studios: ['code_strategy', 'apps_web_ui'], target_score: 93 }),
+      ev(32, 'agent_started', { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Security Audit' }),
+      ev(35, 'agent_finished', { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Security Audit', ok: true, duration_s: 3 }),
+      ev(36, 'agent_started', { agent_key: 'stage_3_r1_improve', stage_id: 'stage_3_r1_improve', role: 'Surgical Improver' }),
+      ev(39, 'agent_finished', { agent_key: 'stage_3_r1_improve', stage_id: 'stage_3_r1_improve', role: 'Surgical Improver', ok: true, duration_s: 3 }),
+      ev(40, 'agent_started', { agent_key: 'stage_3_r1_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge' }),
+      ev(41, 'agent_started', { agent_key: 'stage_3_r1_j2', stage_id: 'stage_3_r1_judge', role: "R1 · World Benchmark & Devil's Advocate" }),
+      ev(42, 'agent_finished', { agent_key: 'stage_3_r1_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical & Proof Judge', ok: true, duration_s: 2, judge_partial: { judge: 'R1 · Technical & Proof Judge', score: 96, blocking_issues: [] } }),
+      ev(43, 'agent_finished', { agent_key: 'stage_3_r1_j2', stage_id: 'stage_3_r1_judge', role: "R1 · World Benchmark & Devil's Advocate", ok: true, duration_s: 2 }),
+      ev(44, 'round_judged', { round: 1, min_score: 94, avg_score: 95, verdicts: [
+        { judge: 'R1 · Technical & Proof Judge', score: 96, blocking_issues: [], verdict: 'APPROVE' },
+        { judge: "R1 · World Benchmark & Devil's Advocate", score: 94, blocking_issues: [], verdict: 'APPROVE' },
+      ] }),
+      ev(45, 'run_finished', { best_min_score: 94, best_avg_score: 95, status: 'done' }),
+    ]);
+
+    const snap1 = core.getRunSnapshot(run1);
+    ok(snap1);
+    const unifierR1 = snap1.agents.find((a) => a.id === 'stage_2_compete_1');
+    const synthR1 = snap1.agents.find((a) => a.id === 'stage_2_synth');
+    const judgeR1 = snap1.agents.find((a) => a.id === 'stage_3_r1_j1');
+    eq(synthR1?.mascot_key, 'fusionneur');
+    eq(judgeR1?.mascot_key, 'juge_tech');
+    eq(snap1.verdicts[0]?.mascot_key, 'juge_tech', 'verdict without R1 prefix must mirror judge agent mascot_key');
+    eq(snap1.verdicts[0]?.conversation_id, judgeCid, 'verdict without R1 prefix must mirror judge conversation_id');
+
+    // Every agent, task, verdict, and board post in run1 & run2 must carry valid canonical mascot_key matching its owner
+    for (const s of [snap1, core.getRunSnapshot(run2)]) {
+      const agById = new Map(s.agents.map((a) => [a.id, a]));
+      for (const a of s.agents) ok(VALID_SET.has(a.mascot_key), `agent ${a.id} missing valid mascot_key`);
+      for (const t of s.tasks) {
+        ok(VALID_SET.has(t.mascot_key), `task ${t.id} missing valid mascot_key`);
+        if (agById.has(t.id)) eq(t.mascot_key, agById.get(t.id).mascot_key, `task ${t.id} mascot_key must equal agent mascot_key`);
+      }
+      for (const v of s.verdicts) ok(VALID_SET.has(v.mascot_key), `verdict ${v.judge} missing valid mascot_key`);
+      for (const bp of s.board_posts) {
+        ok(VALID_SET.has(bp.mascot_key), `board_post ${bp.id} missing valid mascot_key`);
+        if (bp.author_role !== 'Orchestrator' && agById.has(bp.author_id)) {
+          eq(bp.mascot_key, agById.get(bp.author_id).mascot_key, `board_post ${bp.id} must match agent ${bp.author_id}`);
+        }
+      }
+    }
+
+    // Continuous chat merges run1 (historical) + run2 (latest) and preserves historical mascot_key across hist_1_ id rename
+    const contSnap = core.buildContinuousChatSnapshot(convId, [
+      { run_id: run1, updated_at: iso(14) },
+      { run_id: run2, updated_at: iso(45) },
+    ]);
+    const histUnifier = contSnap.agents.find((a) => a.conversation_id === subCid);
+    ok(histUnifier && histUnifier.is_historical && histUnifier.id.startsWith('hist_'), 'run1 specialist must be historical with hist_ prefix');
+    eq(histUnifier.mascot_key, unifierR1.mascot_key, 'historical hist_ rename must preserve exact original mascot_key');
+    eq(contSnap.previous_jury_runs[0]?.verdicts[0]?.mascot_key, 'juge_tech', 'previous_jury_runs verdict must preserve canonical mascot_key');
+
+    // Reactivating subCid via send_message in a follow-up turn with a DIFFERENT conversation title must preserve unifierR1.mascot_key!
+    writeTr(subCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(2), content: 'Unify mascots' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(85), content: 'Checking follow-up', tool_calls: [{ name: 'read_file', args: { Path: 'ui/app.js' } }] },
+    ]);
+    writeTr(convId, [
+      { step_index: 1, type: 'USER_INPUT', created_at: iso(80), content: '<USER_REQUEST>Follow-up check on mascots</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(82),
+        tool_calls: [
+          { name: 'send_message', args: { Recipient: subCid, Message: 'Verify one more edge case' } },
+          { name: 'update_steps', args: { steps: JSON.stringify([{ title: 'Verify follow-up edge case', status: 'in_progress' }]) } },
+        ],
+      },
+    ]);
+    const reactSnap = core.buildContinuousChatSnapshot(convId, [
+      { run_id: run1, updated_at: iso(14) },
+      { run_id: run2, updated_at: iso(45) },
+    ]);
+    const promoted = reactSnap.agents.find((a) => a.conversation_id === subCid && !a.is_historical);
+    ok(promoted, 'reactivated subagent must be promoted back to active');
+    eq(promoted.mascot_key, unifierR1.mascot_key, 'reactivated agent must keep exact original mascot_key');
+    const followTask = reactSnap.tasks.find((t) => String(t.title || '').includes('Verify follow-up'));
+    eq(followTask?.mascot_key, unifierR1.mascot_key, 'follow-up task for reactivated agent must keep exact canonical mascot_key');
+    const followPost = reactSnap.board_posts.find((p) => p.author_conversation_id === subCid && Date.parse(p.ts || '') >= Date.parse(iso(80)));
+    if (followPost) eq(followPost.mascot_key, unifierR1.mascot_key, 'follow-up board post for reactivated agent must match');
+
+    // Demo snapshots carry canonical mascot_key everywhere across all 4 phases
+    for (const step of [2, 16, 28, 42]) {
+      const demo = core.buildDemoRunSnapshot(step);
+      const dById = new Map(demo.agents.map((a) => [a.id, a]));
+      for (const a of demo.agents) ok(VALID_SET.has(a.mascot_key));
+      for (const t of demo.tasks) eq(t.mascot_key, dById.get(t.id)?.mascot_key);
+      for (const v of demo.verdicts) ok(VALID_SET.has(v.mascot_key));
+      for (const bp of demo.board_posts) {
+        if (dById.has(bp.author_id)) eq(bp.mascot_key, dById.get(bp.author_id).mascot_key);
+      }
+    }
+  });
+
+  it('(c) enforces identical rendered mascot sprites across Overview, Dynamic Island, GOAL tasks, Members, Graph, Jury & awake/sleep states', () => {
+    const { ui, hooks, nodes } = loadFullUiHarness();
+    const baseMs = Date.now() - 60000;
+    const iso = (s) => new Date(baseMs + s * 1000).toISOString();
+    const ev = (s, type, data) => ({ ts: iso(s), type, data });
+    const runId = '20261221_101500_mc_ui_views';
+    const dir = join(fakeRunsDir, runId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'live_events.jsonl'),
+      [
+        ev(0, 'run_started', { raw_task: 'Cross-view mascot parity proof', active_studios: ['code_strategy', 'apps_web_ui'], target_score: 93 }),
+        ev(2, 'agent_started', { agent_key: 's2_unifier', stage_id: 'stage_2_compete', role: 'Focused Specialist · Mascot Consistency Unifier' }),
+        ev(5, 'agent_finished', { agent_key: 's2_unifier', stage_id: 'stage_2_compete', role: 'Focused Specialist · Mascot Consistency Unifier', ok: true, duration_s: 3 }),
+        ev(6, 'agent_started', { agent_key: 's2_audit', stage_id: 'stage_2_compete', role: 'W1 · Security Audit' }),
+        ev(9, 'agent_finished', { agent_key: 's2_audit', stage_id: 'stage_2_compete', role: 'W1 · Security Audit', ok: true, duration_s: 3 }),
+        ev(10, 'agent_started', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator' }),
+        ev(12, 'agent_finished', { agent_key: 's2_synth', stage_id: 'stage_2_synth', role: 'Lead Integrator', ok: true, duration_s: 2 }),
+        ev(13, 'agent_started', { agent_key: 's3_imp', stage_id: 'stage_3_r1_improve', role: 'Surgical Improver' }),
+        ev(14, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering & Audit Judge' }),
+        ev(15, 'agent_started', { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: "R1 · World Benchmark & Devil's Advocate" }),
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8'
+    );
+
+    const liveSnap = core.getRunSnapshot(runId);
+    hooks.state.snap = liveSnap;
+    hooks.state.tasksOpen = true;
+    hooks.renderGoalCard(liveSnap);
+    hooks.renderAgentGroups(liveSnap);
+    hooks.renderMembersTab(liveSnap);
+    hooks.renderJury(liveSnap);
+    hooks.graphCtrl.update(liveSnap);
+
+    const goalHtml = nodes.get('goalCard').innerHTML;
+    const overviewHtml = nodes.get('agentGroups').innerHTML;
+    const membersHtml = nodes.get('membersRoot').innerHTML;
+    const juryLiveHtml = nodes.get('juryTimeline').innerHTML;
+    const graphSvg = nodes.get('arenaGraphSvg').innerHTML;
+    const graphMsgHtml = nodes.get('graphMessageCard').innerHTML;
+    hooks.graphCtrl.setViewMode('network');
+    const graphNetSvg = nodes.get('arenaGraphSvg').innerHTML;
+
+    // 1. Dynamic Island matches active agent canonical mascot_key
+    const islandPayload = hooks.buildFocusIslandPayload(liveSnap);
+    ok(islandPayload.agent, 'Dynamic Island must pick an active agent');
+    eq(islandPayload.mascot.key, islandPayload.agent.mascot_key, 'Dynamic Island mascot must equal active agent canonical mascot_key');
+    eq(extractMascotKeyFromUrl(islandPayload.mascot.src), islandPayload.agent.mascot_key);
+
+    // 2. Every real agent renders the EXACT same mascot animal in GOAL task chip, Members row, Graph node, and (if active) Overview
+    for (const ag of liveSnap.agents) {
+      const expected = ag.mascot_key;
+      const goalRe = new RegExp(`data-click-agent="${ag.id}"[^>]*><img src="([^"]+)"`);
+      const gm = goalHtml.match(goalRe);
+      ok(gm, `GOAL card must render button for ${ag.id}`);
+      eq(extractMascotKeyFromUrl(gm[1]), expected, `GOAL task chip mismatch for ${ag.id}`);
+
+      const memRe = new RegExp(`data-row-wrap="${ag.id}"[\\s\\S]*?<img src="([^"]+)"`);
+      const mm = membersHtml.match(memRe);
+      ok(mm, `Members tab must render row for ${ag.id}`);
+      eq(extractMascotKeyFromUrl(mm[1]), expected, `Members tab mismatch for ${ag.id}`);
+      if (ag.status === 'running') {
+        eq(mm[1].includes('_sleep'), false, `running agent ${ag.id} must use awake sprite`);
+      } else {
+        ok(mm[1].includes(`px_${expected}_sleep.webp`), `inactive/done agent ${ag.id} must use same-species _sleep sprite, got ${mm[1]}`);
+      }
+
+      const graphRe = new RegExp(`data-g-agent="${ag.id}"[\\s\\S]*?<image href="([^"]+)"`);
+      const grm = graphSvg.match(graphRe);
+      ok(grm, `Graph Steps SVG must render node for ${ag.id}`);
+      eq(extractMascotKeyFromUrl(grm[1]), expected, `Graph Steps SVG mismatch for ${ag.id}`);
+      const netm = graphNetSvg.match(graphRe);
+      ok(netm, `Graph Network SVG must render node for ${ag.id}`);
+      eq(extractMascotKeyFromUrl(netm[1]), expected, `Graph Network SVG mismatch for ${ag.id}`);
+
+      if (ag.status === 'running') {
+        const ovRe = new RegExp(`data-row-wrap="${ag.id}"[\\s\\S]*?<img src="([^"]+)"`);
+        const om = overviewHtml.match(ovRe);
+        ok(om, `Overview must render active agent ${ag.id}`);
+        eq(extractMascotKeyFromUrl(om[1]), expected, `Overview mismatch for ${ag.id}`);
+      }
+    }
+    const msgOpenMatch = graphMsgHtml.match(/data-graph-open-chat="([^"]+)"/);
+    const msgImgMatch = graphMsgHtml.match(/<span class="msg-av"[^>]*>[\s\S]*?<img src="([^"]+)"/);
+    if (msgOpenMatch && msgImgMatch) {
+      const focusOwner = liveSnap.agents.find((a) => a.id === msgOpenMatch[1]);
+      ok(focusOwner, 'Graph message card must reference a valid agent');
+      eq(extractMascotKeyFromUrl(msgImgMatch[1]), focusOwner.mascot_key, 'Graph message card mascot must match focused agent');
+    }
+
+    // 3. Jury live rows (verdicts empty) match judge agents' canonical mascot_key
+    ok(juryLiveHtml.includes('px_juge_tech.webp'), 'live Technical/Audit Judge row must render awake juge_tech');
+    ok(juryLiveHtml.includes('px_avocat_diable.webp'), 'live Devil Advocate row must render awake avocat_diable');
+
+    // 4. Finalized verdicts + Jury History bubble match the EXACT same judge mascots in sleeping state
+    const doneSnap = {
+      ...liveSnap,
+      status: 'done',
+      agents: liveSnap.agents.map((a) => ({ ...a, status: 'done' })),
+      verdicts: [
+        { judge: 'R1 · Engineering & Audit Judge', score: 96, mascot_key: 'juge_tech', blocking_issues: [], verdict: 'APPROVE' },
+        { judge: "R1 · World Benchmark & Devil's Advocate", score: 95, mascot_key: 'avocat_diable', blocking_issues: [], verdict: 'APPROVE' },
+      ],
+      previous_jury_runs: [
+        {
+          run_id: 'prev_run_1',
+          run_number: 1,
+          title: 'Prior run',
+          min_score: 94,
+          rounds_count: 1,
+          approved: true,
+          verdicts: [
+            { judge: 'Engineering & Audit Judge', score: 95, mascot_key: 'juge_tech', blocking_issues: [], verdict: 'APPROVE' },
+            { judge: "World Benchmark & Devil's Advocate", score: 94, mascot_key: 'avocat_diable', blocking_issues: [], verdict: 'APPROVE' },
+          ],
+        },
+      ],
+    };
+    hooks.state.snap = doneSnap;
+    hooks.state.juryHistoryOpen = true;
+    hooks.state.juryHistoryRunOpen = { prev_run_1: true };
+    hooks.state.lastJuryTimelineHtml = '';
+    hooks.state.lastJuryHistorySig = '';
+    hooks.renderJury(doneSnap);
+    const juryDoneHtml = nodes.get('juryTimeline').innerHTML;
+    const juryHistHtml = nodes.get('juryHistorySection').innerHTML;
+    ok(juryDoneHtml.includes('px_juge_tech_sleep.webp'), 'done Jury verdict must render sleeping juge_tech');
+    ok(juryDoneHtml.includes('px_avocat_diable_sleep.webp'), 'done Jury verdict must render sleeping avocat_diable');
+    ok(juryHistHtml.includes('px_juge_tech_sleep.webp'), 'Jury history must render sleeping juge_tech');
+    ok(juryHistHtml.includes('px_avocat_diable_sleep.webp'), 'Jury history must render sleeping avocat_diable');
+  });
+
+  it('(d) verifies all 12 VALID_MASCOT_KEYS have coherent awake/webm/sleep sprites, bundle parity, zero dashes & zero personal paths', () => {
+    const mascotsDir = join(pluginRoot, 'assets', 'mascots');
+    const bundleHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const mMatch = bundleHtml.match(/window\.ARENA_MASCOTS=(\{[\s\S]*?\});window\.ARENA_MASCOT_VIDEOS=/);
+    ok(mMatch, 'ui/foxswarm.html must embed window.ARENA_MASCOTS');
+    const embedded = JSON.parse(mMatch[1]);
+
+    for (const k of VALID_SET) {
+      ok(existsSync(join(mascotsDir, `px_${k}.webp`)), `missing awake sprite px_${k}.webp`);
+      ok(typeof embedded[k] === 'string' && embedded[k].startsWith('data:image/webp;base64,'), `bundle missing awake key ${k}`);
+      if (k !== 'repos') {
+        ok(existsSync(join(mascotsDir, `px_${k}_sleep.webp`)), `missing sleeping sprite px_${k}_sleep.webp`);
+        ok(existsSync(join(mascotsDir, `px_${k}.webm`)), `missing animated video px_${k}.webm`);
+        ok(typeof embedded[`${k}_sleep`] === 'string' && embedded[`${k}_sleep`].startsWith('data:image/webp;base64,'), `bundle missing sleep key ${k}_sleep`);
+        neq(embedded[`${k}_sleep`], embedded.repos, `${k}_sleep must never alias repos koala`);
+      }
+    }
+
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    for (const tok of ['normalizeRoleForMascotHash', 'isNonJudgeMascotStage', 'mascotMetaForKey', 'packMascotByKey']) {
+      ok(appJs.includes(tok) && bundleHtml.includes(tok), `bundle parity missing "${tok}"`);
+    }
+    ok(graphJs.includes('focusAg.mascot_key') && bundleHtml.includes('focusAg.mascot_key'), 'graph.js bundle parity missing mascot_key');
+    ok(backendSrc.includes('export function resolveAgentMascotKey') && backendSrc.includes('export function resolveJudgeMascotKey'));
+
+    const longDashRe = /[\u2013\u2014]/;
+    const personalPathRe = /(?:[A-Za-z]:\\{1,2}Users\\{1,2}(?!dev\b)[A-Za-z0-9._-]+|\/Users\/(?!dev\b)[A-Za-z0-9._-]+)/;
+    for (const [label, txt] of [
+      ['shared/backend_core.mjs', backendSrc],
+      ['ui/app.js', appJs],
+      ['ui/graph.js', graphJs],
+      ['ui/foxswarm.html', bundleHtml],
+    ]) {
+      eq(longDashRe.test(txt), false, `${label} must contain zero em-dashes/en-dashes`);
+      eq(personalPathRe.test(txt), false, `${label} must contain zero personal paths`);
+    }
+  });
+});

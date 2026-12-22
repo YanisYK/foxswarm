@@ -712,8 +712,243 @@
 
   function strHash(s) {
     let h = 7;
-    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    const txt = String(s || '');
+    for (let i = 0; i < txt.length; i++) h = (h * 31 + txt.charCodeAt(i)) >>> 0;
     return h;
+  }
+
+  function normalizeRoleForMascotHash(role, stageId = '') {
+    const base = String(role || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!base) return String(stageId || '').toLowerCase().trim();
+    let stripped = base;
+    const prefixRe =
+      /^(?:(?:r|w|v|g|f)\d+|round\s+\d+|wave\s+\d+|group\s+\d+|focused\s+specialist|parallel\s+module\s+builder|specialist|sub-?agent|track|piste)\s*(?:[\u00b7·:\-|]\s*)+/i;
+    for (let i = 0; i < 4; i++) {
+      const next = stripped.replace(prefixRe, '').trim();
+      if (!next || next === stripped) break;
+      stripped = next;
+    }
+    const generic = new Set([
+      '',
+      'agent',
+      'specialist',
+      'builder',
+      'track',
+      'piste',
+      'sub-agent',
+      'subagent',
+      'worker',
+      'task',
+      'step',
+    ]);
+    const chosen = generic.has(stripped) ? base : stripped;
+    return chosen.replace(/[^a-z0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim() || base;
+  }
+
+  function isNonJudgeMascotStage(r, st, rawSt) {
+    if (
+      rawSt.includes('compete') ||
+      rawSt.includes('semi') ||
+      rawSt.includes('synth') ||
+      rawSt.includes('improve') ||
+      rawSt.includes('director') ||
+      rawSt.includes('grounding') ||
+      rawSt.includes('visual_ab') ||
+      rawSt === 'stage_0' ||
+      st === 's0_init' ||
+      st === 's1_director' ||
+      st === 'v4_2_tournoi' ||
+      st === 's3_fusion_ab' ||
+      st === 'v4_3_finale' ||
+      r.includes('improv') ||
+      /^[vwg]\d+\s*[\u00b7·]/.test(r) ||
+      /^(?:focused\s+specialist|parallel\s+module\s+builder)\b/.test(r)
+    ) {
+      return true;
+    }
+    if (st === 's2_tournoi' && rawSt !== 'subagent' && rawSt !== 'subagent_pending') {
+      return true;
+    }
+    return false;
+  }
+
+  function isJudgeMascotContext(r, st, rawSt) {
+    if (isNonJudgeMascotStage(r, st, rawSt)) return false;
+    const stageAll = `${st} ${rawSt}`;
+    return (
+      stageAll.includes('jury') ||
+      stageAll.includes('audit') ||
+      stageAll.includes('judge') ||
+      stageAll.includes('stage_3') ||
+      r.includes('juge') ||
+      r.includes('judge') ||
+      r.includes('avocat') ||
+      r.includes('diable') ||
+      r.includes('devil') ||
+      r.includes('advocate') ||
+      r.includes('benchmark mondial') ||
+      r.includes('world benchmark')
+    );
+  }
+
+  function resolveJudgeKeyFromRole(r) {
+    if (r.includes('diable') || r.includes('avocat') || r.includes('devil') || r.includes('advocate')) {
+      return 'avocat_diable';
+    }
+    if (r.includes('design') || r.includes('qualit') || r.includes('skill')) {
+      return 'juge_design';
+    }
+    if (r.includes('benchmark') || r.includes('mondial') || r.includes('world')) {
+      return 'juge_mondial';
+    }
+    return 'juge_tech';
+  }
+
+  function inferMascotKey(role, stageId = '', rawStage = '', agentId = '') {
+    const r = String(role || '').toLowerCase().trim();
+    const st = String(stageId || '').toLowerCase().trim();
+    const rawSt = String(rawStage || '').toLowerCase().trim();
+    const aid = String(agentId || '').toLowerCase().trim();
+
+    if (
+      aid === 'user_steering' ||
+      r === 'user' ||
+      aid === 'live_lead' ||
+      rawSt === 'coordinator' ||
+      rawSt === 'historical_coordinator'
+    ) {
+      return 'directeur';
+    }
+    if (r.includes('improv') || rawSt.includes('improve') || st.includes('improve')) {
+      return 'codeur';
+    }
+    if (isJudgeMascotContext(r, st, rawSt)) {
+      return resolveJudgeKeyFromRole(r);
+    }
+    if (
+      r.includes('directeur') ||
+      r.includes('director') ||
+      r.includes('chef d') ||
+      r.includes('orchestr') ||
+      r.includes('coordinat') ||
+      r.includes('affûteur') ||
+      r.includes('affuteur') ||
+      r.includes('sharpen')
+    ) {
+      return 'directeur';
+    }
+    if (
+      r.includes('détecteur') ||
+      r.includes('detecteur') ||
+      r.includes('routeur') ||
+      r.includes('router') ||
+      r.includes('studios') ||
+      st === 's0_init' ||
+      rawSt === 'stage_0' ||
+      aid === 'stage_0_core'
+    ) {
+      return 'studios';
+    }
+    if (
+      r.includes('ancrage') ||
+      r.includes('ground') ||
+      r.includes('mobbin') ||
+      r.includes('référence') ||
+      r.includes('reference') ||
+      r.includes('research') ||
+      r.includes('explor') ||
+      rawSt.includes('grounding')
+    ) {
+      return 'ancrage';
+    }
+    if (
+      r.includes('sélecteur') ||
+      r.includes('selecteur') ||
+      r.includes('selector') ||
+      r.includes('a/b') ||
+      r.includes('visuel') ||
+      r.includes('visual') ||
+      r.includes('browser') ||
+      rawSt.includes('visual_ab')
+    ) {
+      return 'visuel_ab';
+    }
+    if (
+      r.includes('fusion') ||
+      r.includes('finale') ||
+      r.includes('champion') ||
+      r.includes('demi-finaliste') ||
+      r.includes('semifinal') ||
+      r.includes('synth') ||
+      r.includes('integrat') ||
+      st.includes('fusion') ||
+      st.includes('synth') ||
+      rawSt.includes('synth') ||
+      rawSt.includes('semi')
+    ) {
+      return 'fusionneur';
+    }
+    if (
+      r.includes('architect') ||
+      r.includes('code') ||
+      r.includes('backend') ||
+      r.includes('sqlite') ||
+      r.includes('engine') ||
+      r.includes('pipeline') ||
+      r.includes('debug') ||
+      r.includes('test') ||
+      r.includes('engineer')
+    ) {
+      return 'codeur';
+    }
+    if (
+      r.includes('motion') ||
+      r.includes('design') ||
+      r.includes('ressort') ||
+      r.includes('spring') ||
+      r.includes('ui') ||
+      r.includes('craft')
+    ) {
+      return 'designer';
+    }
+    const pool = ['codeur', 'designer', 'ancrage', 'visuel_ab', 'studios'];
+    return pool[strHash(normalizeRoleForMascotHash(role, stageId)) % pool.length];
+  }
+
+  function mascotMetaForKey(key) {
+    switch (safeMascotKey(key)) {
+      case 'directeur':
+        return { tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' };
+      case 'studios':
+        return { tile: 'var(--ar-tile-honey)', shortRole: 'Studios' };
+      case 'ancrage':
+        return { tile: 'var(--ar-tile-teal)', shortRole: 'Grounding' };
+      case 'codeur':
+        return { tile: 'var(--ar-tile-indigo)', shortRole: 'Architecture' };
+      case 'designer':
+        return { tile: 'var(--ar-tile-mint)', shortRole: 'Design' };
+      case 'visuel_ab':
+        return { tile: 'var(--ar-tile-silver)', shortRole: 'Visual A/B' };
+      case 'fusionneur':
+        return { tile: 'var(--ar-tile-cyan)', shortRole: 'Synthesizer' };
+      case 'juge_tech':
+        return { tile: 'var(--ar-tile-emerald)', shortRole: 'Technical Judge' };
+      case 'juge_mondial':
+        return { tile: 'var(--ar-tile-gold)', shortRole: 'World Benchmark' };
+      case 'juge_design':
+        return { tile: 'var(--ar-tile-sage)', shortRole: 'Design Judge' };
+      case 'avocat_diable':
+        return { tile: 'var(--ar-tile-coral)', shortRole: "Devil's Advocate" };
+      case 'repos':
+        return { tile: 'var(--ar-tile-sleep)', shortRole: 'Idle' };
+      default:
+        return { tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' };
+    }
   }
 
   function packMascot(key, tile, shortRole, sleeping) {
@@ -726,91 +961,49 @@
     };
   }
 
+  function packMascotByKey(key, sleeping = false, shortRoleOverride = '') {
+    const safeKey = safeMascotKey(key);
+    const meta = mascotMetaForKey(safeKey);
+    const isSleep = Boolean(sleeping);
+    const tile = isSleep ? 'var(--ar-tile-sleep)' : meta.tile;
+    return packMascot(safeKey, tile, shortRoleOverride || meta.shortRole, isSleep);
+  }
+
   // Dedicated sleeping vs awake living 2D animals (30 fps video + WebP fallback, zero HTML Zzz box!)
-  function mascotForJudge(judgeName, sleeping = false) {
-    const j = String(judgeName || '').toLowerCase();
-    const tile = sleeping ? 'var(--ar-tile-sleep)' : null;
-    if (j.includes('diable') || j.includes('avocat') || j.includes('devil') || j.includes('advocate')) {
-      return packMascot('avocat_diable', tile || 'var(--ar-tile-coral)', "Devil's Advocate", sleeping);
+  function mascotForJudge(judgeNameOrObj, sleeping = false) {
+    if (judgeNameOrObj && typeof judgeNameOrObj === 'object') {
+      const explicit = typeof judgeNameOrObj.mascot_key === 'string' ? judgeNameOrObj.mascot_key.trim() : '';
+      if (explicit && VALID_MASCOT_KEYS.has(explicit)) {
+        return packMascotByKey(explicit, sleeping);
+      }
+      const raw = String(judgeNameOrObj.judge || judgeNameOrObj.role || judgeNameOrObj.name || '').toLowerCase().trim();
+      return packMascotByKey(resolveJudgeKeyFromRole(raw), sleeping);
     }
-    if (j.includes('design') || j.includes('qualit') || j.includes('skill')) {
-      return packMascot('juge_design', tile || 'var(--ar-tile-sage)', 'Design Judge', sleeping);
-    }
-    if (j.includes('benchmark') || j.includes('mondial') || j.includes('world')) {
-      return packMascot('juge_mondial', tile || 'var(--ar-tile-gold)', 'World Benchmark', sleeping);
-    }
-    return packMascot('juge_tech', tile || 'var(--ar-tile-emerald)', 'Technical Judge', sleeping);
+    const j = String(judgeNameOrObj || '').toLowerCase().trim();
+    return packMascotByKey(resolveJudgeKeyFromRole(j), sleeping);
   }
 
   function mascotForAgent(ag, sleeping = false) {
-    const role = String(ag?.role || '').toLowerCase();
-    const aid = String(ag?.id || '').toLowerCase();
+    const role = String(ag?.role || ag?.judge || ag?.name || '').toLowerCase().trim();
+    const aid = String(ag?.id || '').toLowerCase().trim();
     const isSleep = Boolean((sleeping || ag?.status === 'pending') && !ag?.needs_user);
-    const tile = (activeTile) => (isSleep ? 'var(--ar-tile-sleep)' : activeTile);
 
     if (aid === 'user_steering' || role === 'user') {
-      return packMascot('directeur', tile('var(--ar-tile-gold)'), 'User', false);
+      return packMascot('directeur', isSleep ? 'var(--ar-tile-sleep)' : 'var(--ar-tile-gold)', 'User', false);
     }
 
-    if (isJudgeAgent(ag)) {
-      if (role.includes('diable') || role.includes('avocat') || role.includes('devil') || role.includes('advocate')) {
-        return mascotForJudge('devil', isSleep);
-      }
-      if (role.includes('design') || role.includes('qualit') || role.includes('skill')) {
-        return mascotForJudge('design', isSleep);
-      }
-      if (role.includes('benchmark') || role.includes('mondial') || role.includes('world')) {
-        return mascotForJudge('world', isSleep);
-      }
-      return mascotForJudge('tech', isSleep);
+    const explicit = typeof ag?.mascot_key === 'string' ? ag.mascot_key.trim() : '';
+    if (explicit && VALID_MASCOT_KEYS.has(explicit)) {
+      return packMascotByKey(explicit, isSleep);
     }
 
-    if (
-      role.includes('directeur') ||
-      role.includes('director') ||
-      role.includes('chef d') ||
-      role.includes('orchestr') ||
-      role.includes('affûteur') ||
-      role.includes('affuteur') ||
-      role.includes('sharpen')
-    ) {
-      return packMascot('directeur', tile('var(--ar-tile-gold)'), 'Orchestrator', isSleep);
-    }
-    if (role.includes('détecteur') || role.includes('detecteur') || role.includes('routeur') || role.includes('router') || role.includes('studios')) {
-      return packMascot('studios', tile('var(--ar-tile-honey)'), 'Studios', isSleep);
-    }
-    if (role.includes('ancrage') || role.includes('ground') || role.includes('mobbin') || role.includes('référence') || role.includes('reference') || role.includes('research')) {
-      return packMascot('ancrage', tile('var(--ar-tile-teal)'), 'Grounding', isSleep);
-    }
-    if (role.includes('sélecteur') || role.includes('selecteur') || role.includes('selector') || role.includes('a/b') || role.includes('visuel') || role.includes('visual')) {
-      return packMascot('visuel_ab', tile('var(--ar-tile-silver)'), 'Visual A/B', isSleep);
-    }
-    if (role.includes('fusion') || role.includes('finale') || role.includes('champion') || role.includes('demi-finaliste') || role.includes('semifinal') || role.includes('synth')) {
-      return packMascot('fusionneur', tile('var(--ar-tile-cyan)'), 'Synthesizer', isSleep);
-    }
-    if (
-      role.includes('architect') ||
-      role.includes('code') ||
-      role.includes('backend') ||
-      role.includes('sqlite') ||
-      role.includes('engine') ||
-      role.includes('pipeline') ||
-      role.includes('engineer')
-    ) {
-      return packMascot('codeur', tile('var(--ar-tile-indigo)'), 'Architecture', isSleep);
-    }
-    if (role.includes('motion') || role.includes('design') || role.includes('ressort') || role.includes('spring') || role.includes('ui') || role.includes('craft')) {
-      return packMascot('designer', tile('var(--ar-tile-mint)'), 'Design', isSleep);
-    }
-    const pool = [
-      { key: 'codeur', tile: 'var(--ar-tile-indigo)', shortRole: 'Specialist' },
-      { key: 'designer', tile: 'var(--ar-tile-mint)', shortRole: 'Designer' },
-      { key: 'ancrage', tile: 'var(--ar-tile-teal)', shortRole: 'Researcher' },
-      { key: 'visuel_ab', tile: 'var(--ar-tile-silver)', shortRole: 'Evaluator' },
-      { key: 'studios', tile: 'var(--ar-tile-honey)', shortRole: 'Scout' },
-    ];
-    const pick = pool[strHash(String(ag?.id || ag?.role || '')) % pool.length];
-    return packMascot(pick.key, tile(pick.tile), pick.shortRole, isSleep);
+    const key = inferMascotKey(
+      ag?.role || ag?.judge || ag?.name || '',
+      ag?.stage_id || '',
+      ag?.raw_stage || '',
+      ag?.id || ''
+    );
+    return packMascotByKey(key, isSleep);
   }
 
   function cleanJudgeTitle(raw) {
@@ -865,21 +1058,10 @@
   }
 
   function isJudgeAgent(ag) {
-    const s = String(ag?.stage_id || '').toLowerCase();
-    const raw = String(ag?.raw_stage || '').toLowerCase();
-    const r = String(ag?.role || '').toLowerCase();
-    if (
-      raw.includes('compete') ||
-      raw.includes('semi') ||
-      raw.includes('synth') ||
-      raw.includes('improve') ||
-      raw.includes('director') ||
-      raw.includes('grounding') ||
-      s === 's2_tournoi' ||
-      s === 'v4_2_tournoi' ||
-      r.includes('improver') ||
-      /^[vw]\d+\s*·/.test(r)
-    ) {
+    const s = String(ag?.stage_id || '').toLowerCase().trim();
+    const raw = String(ag?.raw_stage || '').toLowerCase().trim();
+    const r = String(ag?.role || '').toLowerCase().trim();
+    if (isNonJudgeMascotStage(r, s, raw)) {
       return false;
     }
     return (
@@ -1789,13 +1971,18 @@
             ? reportedActive
             : 0;
 
+    const activeSleeping = activeAg
+      ? typeof isAgentSleeping === 'function'
+        ? isAgentSleeping(activeAg, snap)
+        : Boolean((!isLive || activeAg.status === 'pending') && !activeAg.needs_user)
+      : true;
     const mascot = renderReady
       ? typeof packMascot === 'function'
         ? packMascot('juge_design', 'var(--ar-tile-emerald)', 'Jury', false)
         : { key: 'juge_design', src: '', videoSrc: '', tile: 'var(--ar-tile-emerald)', shortRole: 'Jury' }
       : activeAg
         ? typeof mascotForAgent === 'function'
-          ? mascotForAgent(activeAg, !isLive)
+          ? mascotForAgent(activeAg, activeSleeping)
           : { key: 'directeur', src: '', videoSrc: '', tile: 'var(--ar-tile-gold)', shortRole: 'Orchestrator' }
         : typeof packMascot === 'function'
           ? packMascot('directeur', 'var(--ar-tile-sleep)', 'Orchestrator', true)
@@ -3140,6 +3327,14 @@
       return null;
     }
 
+    const taskId = String(task.id || '').trim();
+    if (taskId && !/^step_/i.test(taskId)) {
+      const agByTaskId = orderedAgents.find((a) => String(a.id).trim() === taskId);
+      if (agByTaskId) return makeTarget('agent', agByTaskId);
+      const jByTaskId = realJudges.find((j) => String(j.id).trim() === taskId);
+      if (jByTaskId) return makeTarget('judge', jByTaskId);
+    }
+
     const tRole = norm(task.agent_role);
     const tTitle = norm(task.title);
     const genericRoles = new Set(['', 'agent', 'step', 'task', 'user', 'solo', 'assistant']);
@@ -3413,7 +3608,9 @@
         it.index,
         it.phase,
         it.status,
-        it.target ? it.target.attr + ':' + it.target.id + ':' + it.target.role + ':' + it.target.shortRole : '',
+        it.target
+          ? `${it.target.attr}:${it.target.id}:${it.target.role}:${it.target.shortRole}:${it.target.agent?.mascot_key || ''}`
+          : '',
       ]),
     ]);
     return { grouped, phases, items, sig };
@@ -3487,20 +3684,25 @@
         const target = entry.target;
         const rawMKey = typeof t.mascot_key === 'string' ? t.mascot_key.trim() : '';
         const roleForFallback = String(t.agent_role || '').trim();
-        const mKey = VALID_MASCOT_KEYS.has(rawMKey)
-          ? rawMKey
-          : target
-            ? target.kind === 'judge'
-              ? mascotForJudge(target.role, false).key
-              : mascotForAgent(target.agent, false).key
-            : roleForFallback
-              ? mascotForAgent({ role: roleForFallback }, false).key
-              : hasSubAgents
-                ? mascotForAgent({ role: t.title }, false).key
-                : 'directeur';
+        const targetIsSpecialist = Boolean(
+          target && target.agent && (target.kind === 'judge' || !isCoordinatorAgentRecord(target.agent))
+        );
+        const mKey = targetIsSpecialist
+          ? target.kind === 'judge'
+            ? mascotForJudge(target.agent, false).key
+            : mascotForAgent(target.agent, false).key
+          : VALID_MASCOT_KEYS.has(rawMKey)
+            ? rawMKey
+            : target && target.agent
+              ? mascotForAgent(target.agent, false).key
+              : roleForFallback
+                ? mascotForAgent({ role: roleForFallback, stage_id: t.stage_id, raw_stage: t.raw_stage }, false).key
+                : hasSubAgents
+                  ? mascotForAgent({ role: t.title, stage_id: t.stage_id, raw_stage: t.raw_stage }, false).key
+                  : 'directeur';
         const tileBg = Object.prototype.hasOwnProperty.call(TILE_BY_MASCOT_KEY, mKey)
           ? TILE_BY_MASCOT_KEY[mKey]
-          : 'var(--ar-fill)';
+          : mascotMetaForKey(mKey).tile;
         const isRec = Boolean(t.recovered_by_integrator && st === 'done');
         const rawSub = isRec
           ? String(t.detail || t.summary || 'Recovered by Integrator').trim() || 'Recovered by Integrator'
@@ -4080,9 +4282,11 @@
           : null;
     const hasClk = Boolean(agentClock(ag));
     const memberStatus = classifyMemberStatus(ag, snap);
+    const mascotKey = mascotForAgent(ag, sleeping).key;
     return [
       ag.id,
       ag.status || '',
+      mascotKey,
       needsUser ? 1 : 0,
       needsUser ? String(ag.needs_user_reason || '') : '',
       memberStatus,
@@ -4982,7 +5186,7 @@
                       const sc = Number(v.score || 0);
                       const issues = cleanTextList(v.blocking_issues);
                       const vTone = verdictTone(v, runTarget);
-                      const jm = mascotForJudge(v.judge, true);
+                      const jm = mascotForJudge(v, true);
                       const jTitle = cleanJudgeTitle(v.judge || jm.shortRole);
                       const tagline = plainVerdictTagline(v, runTarget);
                       const statusTxt =
@@ -6021,6 +6225,9 @@
         const rows = currentJudges.length > 0 ? currentJudges : livePartials.map((p, idx) => ({
           id: `partial_j_${idx}`,
           role: p.judge,
+          stage_id: 's4_jury_vision',
+          raw_stage: 'stage_3_judge',
+          mascot_key: p.mascot_key,
           status: 'done',
           conversation_id: p.conversation_id || '',
         }));
@@ -6033,7 +6240,8 @@
               const pLow = String(p.judge || '').toLowerCase();
               return pLow === roleLow || (p.conversation_id && p.conversation_id === ag.conversation_id);
             });
-            const jm = mascotForJudge(ag.role, !isWorking);
+            const isSleepingJudge = isAgentSleeping(ag, snap);
+            const jm = mascotForAgent(ag, isSleepingJudge);
             const title = cleanJudgeTitle(ag.role || jm.shortRole);
             const summary = partial
               ? plainVerdictTagline(partial, target)
@@ -6091,7 +6299,22 @@
           const issues = cleanTextList(v.blocking_issues);
           const isApproved = isVerdictApproved(v);
           const tone = verdictTone(v, target);
-          const jm = mascotForJudge(v.judge, sleeping);
+          const hasValidVerdictMascot =
+            typeof v.mascot_key === 'string' && VALID_MASCOT_KEYS.has(v.mascot_key.trim());
+          const matchedJudgeAg = (snap.agents || []).find(
+            (a) =>
+              a &&
+              !a.is_planned &&
+              isJudgeAgent(a) &&
+              ((v.conversation_id && a.conversation_id === v.conversation_id) ||
+                cleanJudgeTitle(a.role).toLowerCase() === cleanJudgeTitle(v.judge).toLowerCase())
+          ) || null;
+          const judgeSleeping = matchedJudgeAg ? isAgentSleeping(matchedJudgeAg, snap) : sleeping;
+          const jm = hasValidVerdictMascot
+            ? mascotForJudge(v, judgeSleeping)
+            : matchedJudgeAg
+              ? mascotForAgent(matchedJudgeAg, judgeSleeping)
+              : mascotForJudge(v, judgeSleeping);
           const title = cleanJudgeTitle(v.judge || jm.shortRole);
           const tagline = plainVerdictTagline(v, target);
           const isOpen = state.openJudgeIdx === idx;
@@ -7040,6 +7263,10 @@
     patchJuryQualityCardInPlace,
     renderJuryQualityCard,
     esc,
+    safeMascotKey,
+    inferMascotKey,
+    mascotForAgent,
+    mascotForJudge,
     mascotSrc,
     VALID_MASCOT_KEYS: Array.from(VALID_MASCOT_KEYS),
   };
