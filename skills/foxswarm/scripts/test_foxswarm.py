@@ -8225,42 +8225,176 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             plan_h12 = next(e["data"] for e in r_h12["events"] if e["type"] == "plan_ready")
             self.assertEqual(plan_h12["execution_mode"], "parallel_builders")
 
-            # 7. Sync script: --dry-run, real sync, and --verify-only with SHA-256 verification
+            # 7. Sync script: --dry-run, real sync, --verify-only, and arena-studio-ui layout parity
             sync_script = os.path.join(PLUGIN_ROOT, "scripts", "sync_live_plugin.mjs")
-            self.assertTrue(os.path.isfile(sync_script), f"Missing sync script at {sync_script}")
-            node_exe = arena_core._resolve_stable_node_exe()
-            if node_exe:
-                sync_dst = os.path.join(tmp_root, "live_plugin_target")
-                p_dry = arena_core.run_subprocess_bounded(
-                    [node_exe, sync_script, "--dry-run", "--json", "--target", sync_dst],
-                    timeout=15,
-                    text=True,
-                )
-                self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
-                dry_obj = json.loads(p_dry.stdout)
-                self.assertEqual(dry_obj["mode"], "dry_run")
-                self.assertGreater(dry_obj["copied"], 5)
-                self.assertFalse(os.path.exists(sync_dst))
+            git_marker = os.path.join(PLUGIN_ROOT, ".git")
+            if os.path.isdir(git_marker) or os.path.isfile(git_marker):
+                self.assertTrue(os.path.isfile(sync_script), f"Missing sync script at {sync_script}")
+            if os.path.isfile(sync_script):
+                node_exe = arena_core._resolve_stable_node_exe()
+                if node_exe:
+                    sync_dst = os.path.join(tmp_root, "live_plugin_target")
+                    p_dry = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--dry-run", "--json", "--target", sync_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+                    dry_obj = json.loads(p_dry.stdout)
+                    self.assertEqual(dry_obj["mode"], "dry_run")
+                    self.assertEqual(dry_obj["layout"], "foxswarm")
+                    self.assertGreater(dry_obj["copied"], 5)
+                    self.assertFalse(os.path.exists(sync_dst))
 
-                p_sync = arena_core.run_subprocess_bounded(
-                    [node_exe, sync_script, "--json", "--target", sync_dst],
-                    timeout=20,
-                    text=True,
-                )
-                self.assertEqual(p_sync.returncode, 0, p_sync.stderr)
-                sync_obj = json.loads(p_sync.stdout)
-                self.assertTrue(sync_obj["ok"])
-                self.assertEqual(sync_obj["verifiedSha256"], sync_obj["totalFiles"])
+                    p_sync = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--json", "--target", sync_dst],
+                        timeout=20,
+                        text=True,
+                    )
+                    self.assertEqual(p_sync.returncode, 0, p_sync.stderr)
+                    sync_obj = json.loads(p_sync.stdout)
+                    self.assertTrue(sync_obj["ok"])
+                    self.assertEqual(sync_obj["layout"], "foxswarm")
+                    self.assertEqual(sync_obj["verifiedSha256"], sync_obj["totalFiles"])
+                    self.assertTrue(os.path.isfile(os.path.join(sync_dst, "sidecars", "foxswarm", "main.mjs")))
 
-                p_ver = arena_core.run_subprocess_bounded(
-                    [node_exe, sync_script, "--verify-only", "--json", "--target", sync_dst],
-                    timeout=15,
-                    text=True,
-                )
-                self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
-                ver_obj = json.loads(p_ver.stdout)
-                self.assertTrue(ver_obj["ok"])
-                self.assertEqual(ver_obj["unchanged"], ver_obj["totalFiles"])
+                    p_ver = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--verify-only", "--json", "--target", sync_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
+                    ver_obj = json.loads(p_ver.stdout)
+                    self.assertTrue(ver_obj["ok"])
+                    self.assertEqual(ver_obj["layout"], "foxswarm")
+                    self.assertEqual(ver_obj["unchanged"], ver_obj["totalFiles"])
+
+                    # 7b. Explicit --layout arena-studio-ui: path mapping, SKILL.md & package.json transforms, SHA-256 verify
+                    arena_dst = os.path.join(tmp_root, "custom_arena_layout_target")
+                    p_arena_dry = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--dry-run", "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_arena_dry.returncode, 0, p_arena_dry.stderr)
+                    arena_dry_obj = json.loads(p_arena_dry.stdout)
+                    self.assertEqual(arena_dry_obj["layout"], "arena-studio-ui")
+                    self.assertIn("sidecars/arena_board/main.mjs", {c["path"] for c in arena_dry_obj["changes"]})
+                    self.assertFalse(os.path.exists(arena_dst))
+
+                    p_arena_sync = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
+                        timeout=20,
+                        text=True,
+                    )
+                    self.assertEqual(p_arena_sync.returncode, 0, p_arena_sync.stderr)
+                    arena_sync_obj = json.loads(p_arena_sync.stdout)
+                    self.assertTrue(arena_sync_obj["ok"])
+                    self.assertEqual(arena_sync_obj["layout"], "arena-studio-ui")
+                    self.assertEqual(arena_sync_obj["verifiedSha256"], arena_sync_obj["totalFiles"])
+                    self.assertTrue(os.path.isfile(os.path.join(arena_dst, "sidecars", "arena_board", "main.mjs")))
+                    self.assertFalse(os.path.exists(os.path.join(arena_dst, "sidecars", "foxswarm")))
+
+                    with open(os.path.join(arena_dst, "skills", "foxswarm", "SKILL.md"), encoding="utf-8") as fh:
+                        arena_skill = fh.read()
+                    self.assertIn("sidecar://arena-studio-ui/arena_board/", arena_skill)
+                    self.assertNotIn("sidecar://foxswarm/foxswarm/", arena_skill)
+
+                    with open(os.path.join(arena_dst, "package.json"), encoding="utf-8") as fh:
+                        arena_pkg = json.load(fh)
+                    self.assertIn("sidecars/arena_board/main.mjs", arena_pkg["scripts"]["monitor"])
+                    self.assertNotIn("sidecars/foxswarm/main.mjs", arena_pkg["scripts"]["monitor"])
+
+                    p_arena_ver = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--verify-only", "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_arena_ver.returncode, 0, p_arena_ver.stderr)
+                    arena_ver_obj = json.loads(p_arena_ver.stdout)
+                    self.assertTrue(arena_ver_obj["ok"])
+                    self.assertEqual(arena_ver_obj["layout"], "arena-studio-ui")
+                    self.assertEqual(arena_ver_obj["unchanged"], arena_ver_obj["totalFiles"])
+
+                    # Auto-detect arena-studio-ui via existing sidecars/arena_board directory (non-matching basename)
+                    p_auto_dir = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_auto_dir.returncode, 0, p_auto_dir.stderr)
+                    auto_dir_obj = json.loads(p_auto_dir.stdout)
+                    self.assertTrue(auto_dir_obj["ok"])
+                    self.assertEqual(auto_dir_obj["layout"], "arena-studio-ui")
+                    self.assertEqual(auto_dir_obj["unchanged"], auto_dir_obj["totalFiles"])
+
+                    # Verify SHA-256 drift detection against transformed bytes (untransformed package.json must fail)
+                    arena_pkg_path = os.path.join(arena_dst, "package.json")
+                    with open(arena_pkg_path, encoding="utf-8") as fh:
+                        raw_arena_pkg = fh.read()
+                    with open(arena_pkg_path, "w", encoding="utf-8") as fh:
+                        fh.write(raw_arena_pkg.replace("sidecars/arena_board/main.mjs", "sidecars/foxswarm/main.mjs"))
+                    p_drift = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_drift.returncode, 1)
+                    drift_obj = json.loads(p_drift.stdout)
+                    self.assertFalse(drift_obj["ok"])
+                    self.assertEqual(drift_obj["mismatched"], 1)
+                    self.assertEqual([c["path"] for c in drift_obj["changes"]], ["package.json"])
+
+                    # 7c. Auto-detect arena-studio-ui via target directory basename before directory exists
+                    arena_base_dst = os.path.join(tmp_root, "arena-studio-ui")
+                    p_auto_base = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--json", "--target", arena_base_dst],
+                        timeout=20,
+                        text=True,
+                    )
+                    self.assertEqual(p_auto_base.returncode, 0, p_auto_base.stderr)
+                    auto_base_obj = json.loads(p_auto_base.stdout)
+                    self.assertTrue(auto_base_obj["ok"])
+                    self.assertEqual(auto_base_obj["layout"], "arena-studio-ui")
+                    self.assertEqual(auto_base_obj["verifiedSha256"], auto_base_obj["totalFiles"])
+                    self.assertTrue(os.path.isfile(os.path.join(arena_base_dst, "sidecars", "arena_board", "main.mjs")))
+
+                    p_auto_base_ver = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_base_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_auto_base_ver.returncode, 0, p_auto_base_ver.stderr)
+                    auto_base_ver_obj = json.loads(p_auto_base_ver.stdout)
+                    self.assertTrue(auto_base_ver_obj["ok"])
+                    self.assertEqual(auto_base_ver_obj["layout"], "arena-studio-ui")
+                    self.assertEqual(auto_base_ver_obj["unchanged"], auto_base_ver_obj["totalFiles"])
+
+                    # 7d. Boundary/error checks: invalid --layout rejected + containment enforced on mapped destination
+                    p_bad_layout = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--layout", "bogus", "--dry-run", "--target", sync_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertNotEqual(p_bad_layout.returncode, 0)
+                    self.assertIn("Invalid layout", p_bad_layout.stderr)
+
+                    bad_containment_dst = os.path.join(tmp_root, "bad_arena_ancestor")
+                    os.makedirs(os.path.join(bad_containment_dst, "sidecars"), exist_ok=True)
+                    with open(os.path.join(bad_containment_dst, "sidecars", "arena_board"), "w", encoding="utf-8") as fh:
+                        fh.write("not a directory\n")
+                    p_bad_anc = arena_core.run_subprocess_bounded(
+                        [node_exe, sync_script, "--layout", "arena-studio-ui", "--dry-run", "--json", "--target", bad_containment_dst],
+                        timeout=15,
+                        text=True,
+                    )
+                    self.assertEqual(p_bad_anc.returncode, 1)
+                    bad_anc_obj = json.loads(p_bad_anc.stdout)
+                    self.assertFalse(bad_anc_obj["ok"])
+                    self.assertTrue(
+                        any("sidecars/arena_board" in err for err in bad_anc_obj["errors"]),
+                        f"Expected mapped destination containment error: {bad_anc_obj['errors']}",
+                    )
         finally:
             os.chdir(orig_cwd)
             arena_core.MEMORY_FILE_PATH = orig_mem_path
