@@ -3095,10 +3095,12 @@ def _has_external_reference_url(raw_task, work_dir=None):
         matched_end = m.end()
         tail = remainder[m.start() : matched_end + 120]
         if ws_slugs and tail.lower().startswith("github.com/"):
-            after = tail[len("github.com/") :].split()[0].strip("/.,;:)]}>'\"")
-            segs = [s for s in after.split("/") if s]
-            if len(segs) >= 2 and f"{segs[0].lower()}/{segs[1].lower().removesuffix('.git')}" in ws_slugs:
-                continue
+            suffix_tokens = tail[len("github.com/") :].split()
+            if suffix_tokens:
+                after = suffix_tokens[0].strip("/.,;:)]}>'\"")
+                segs = [s for s in after.split("/") if s]
+                if len(segs) >= 2 and f"{segs[0].lower()}/{segs[1].lower().removesuffix('.git')}" in ws_slugs:
+                    continue
         return True
     return False
 
@@ -8179,6 +8181,7 @@ def snapshot_workspace_files(
     backup_dir,
     max_file_bytes=50 * 1024 * 1024,
     max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+    omitted_out=None,
 ):
     """Save lightweight copies of touched files so Discard rollback works even outside Git repos."""
     saved = []
@@ -8200,13 +8203,17 @@ def snapshot_workspace_files(
             seen.add(key)
             _, ext = os.path.splitext(real_p)
             if ext.lower() in BACKUP_EXCLUDED_EXTS:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
                 continue
             fsize = os.path.getsize(real_p)
             if max_file_bytes and fsize > max_file_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
                 continue
             if max_total_bytes and (total_bytes + fsize) > max_total_bytes:
-                if total_bytes >= max_total_bytes:
-                    break
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
                 continue
             try:
                 rel = os.path.relpath(real_p, work_dir)
@@ -8231,6 +8238,7 @@ def snapshot_owned_scopes_backup(
     max_file_bytes=50 * 1024 * 1024,
     exclude_dirs=None,
     max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+    omitted_out=None,
 ):
     """Snapshot existing files across concrete file/directory scopes into backup_dir for restore_workspace_files()."""
     saved = []
@@ -8263,11 +8271,17 @@ def snapshot_owned_scopes_backup(
         try:
             _, ext = os.path.splitext(real_f)
             if ext.lower() in BACKUP_EXCLUDED_EXTS:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
                 return
             fsize = os.path.getsize(real_f)
             if max_file_bytes and fsize > max_file_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
                 return
             if max_total_bytes and (total_bytes[0] + fsize) > max_total_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
                 return
             rel = os.path.relpath(real_f, real_cwd)
             if rel.startswith(".."):
@@ -8326,11 +8340,18 @@ def restore_workspace_files(
     candidate_files=None,
     exclude_dirs=None,
     inventory_limit=10000,
+    omitted_files=None,
 ):
     """Restore backed-up files and delete newly created stray files when a baseline inventory is supplied."""
     ok = True
     real_cwd = os.path.realpath(os.path.abspath(work_dir)) if work_dir and os.path.isdir(work_dir) else None
     restored_norm = set()
+    omitted_norm = set()
+    for om in omitted_files or ():
+        if om:
+            abs_om = _resolve_workspace_file(om, real_cwd) if real_cwd else os.path.abspath(str(om))
+            if abs_om:
+                omitted_norm.add(os.path.normcase(os.path.realpath(abs_om)))
 
     for entry in saved_entries or []:
         if not isinstance(entry, dict):
@@ -8406,7 +8427,7 @@ def restore_workspace_files(
 
         for cur_f in to_inspect:
             k = os.path.normcase(os.path.realpath(cur_f))
-            if k in baseline_norm:
+            if k in baseline_norm or k in omitted_norm:
                 continue
             if not _path_within(real_cwd, os.path.realpath(cur_f)):
                 continue
@@ -8416,6 +8437,19 @@ def restore_workspace_files(
                     _prune_empty_parent_dirs(cur_f, real_cwd)
             except OSError:
                 ok = False
+
+    if omitted_norm:
+        # Partial backup: never report full rollback success if a touched/scoped file was omitted from backup.
+        touched_omitted = False
+        for raw_c in candidate_files or ():
+            abs_c = _resolve_workspace_file(raw_c, real_cwd) if real_cwd else os.path.abspath(str(raw_c))
+            if abs_c:
+                kc = os.path.normcase(os.path.realpath(abs_c))
+                if kc in omitted_norm and kc not in restored_norm:
+                    touched_omitted = True
+                    break
+        if touched_omitted or not (candidate_files or ()):
+            ok = False
 
     return ok
 

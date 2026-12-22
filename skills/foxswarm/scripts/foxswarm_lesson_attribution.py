@@ -200,10 +200,15 @@ def _derive_state(events: list, as_of_seq=None):
         if not rid and kind == "admit" and isinstance(ev.get("lesson"), dict):
             rid = str(ev["lesson"].get("source_run_id") or "").strip()
         if tid:
-            if tid not in seen_task_keys:
+            if tid in seen_task_keys:
+                ev_task_idx = seen_task_keys[tid]
+            elif rid and rid in run_to_task_idx:
+                ev_task_idx = run_to_task_idx[rid]
+                seen_task_keys[tid] = ev_task_idx
+            else:
                 task_counter += 1
                 seen_task_keys[tid] = task_counter
-            ev_task_idx = seen_task_keys[tid]
+                ev_task_idx = task_counter
             if rid:
                 run_to_task_idx[rid] = ev_task_idx
         elif rid:
@@ -221,6 +226,7 @@ def _derive_state(events: list, as_of_seq=None):
             ev_task_idx = task_counter
         else:
             ev_task_idx = task_counter
+        obs_task_idx = max(ev_task_idx, task_counter)
         if kind == "admit":
             data = dict(ev.get("lesson") or {})
             lid = data.get("id")
@@ -280,16 +286,18 @@ def _derive_state(events: list, as_of_seq=None):
                 if lid in lessons:
                     lessons[lid]["injected_count"] += 1
                     lessons[lid]["last_matched_seq"] = seq
-                    lessons[lid]["last_matched_task_idx"] = ev_task_idx
+                    prev_m = lessons[lid]["last_matched_task_idx"]
+                    lessons[lid]["last_matched_task_idx"] = max(prev_m, obs_task_idx) if prev_m is not None else obs_task_idx
         elif kind == "holdout":
             for lid in ev.get("lesson_ids") or ():
                 if lid in lessons:
                     lessons[lid]["last_matched_seq"] = seq
-                    lessons[lid]["last_matched_task_idx"] = ev_task_idx
+                    prev_m = lessons[lid]["last_matched_task_idx"]
+                    lessons[lid]["last_matched_task_idx"] = max(prev_m, obs_task_idx) if prev_m is not None else obs_task_idx
         elif kind == "outcome":
             lid = ev.get("lesson_id")
             if lid in lessons:
-                lessons[lid]["events"].append((ev, ev_task_idx))
+                lessons[lid]["events"].append((ev, obs_task_idx))
                 cls = ev.get("outcome_class")
                 if cls == "prevented":
                     lessons[lid]["helpful_count"] += 1
@@ -301,7 +309,8 @@ def _derive_state(events: list, as_of_seq=None):
                     lessons[lid]["evidence_count"] += 1
                 if ev.get("cohort") == "applied":
                     lessons[lid]["last_applied_seq"] = seq
-                    lessons[lid]["last_applied_task_idx"] = ev_task_idx
+                    prev_a = lessons[lid]["last_applied_task_idx"]
+                    lessons[lid]["last_applied_task_idx"] = max(prev_a, obs_task_idx) if prev_a is not None else obs_task_idx
         elif kind == "override":
             lid = ev.get("lesson_id")
             if lid in lessons and ev.get("action") == "reset_candidate":

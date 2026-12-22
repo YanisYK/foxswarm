@@ -319,6 +319,9 @@ git_safety = bool(args.get("git_safety", True))
 backup_safety = bool(args.get("backup_safety", True))
 save_memory = bool(args.get("save_memory", True))
 _explicit_mem_dir = str(args.get("memory_dir") or "").strip()
+_allow_attr_writes = bool(save_memory) or bool(_explicit_mem_dir)
+_mem_dir_path = _explicit_mem_dir or os.path.dirname(arena_core.MEMORY_FILE_PATH)
+_mem_file_path = os.path.join(_mem_dir_path, "lessons_learned.md") if _explicit_mem_dir else arena_core.MEMORY_FILE_PATH
 requires_concrete_proof = bool(args.get("requires_concrete_proof", apply_to_workspace))
 require_visual_proof = bool(
     args.get("require_visual_proof", requires_concrete_proof and apply_to_workspace and is_visual_studio)
@@ -2348,6 +2351,7 @@ try:
             past_lessons = arena_core.load_memory_lessons(
                 active_studios=active_studios,
                 max_chars=3500,
+                memory_path=_mem_file_path,
                 raw_task=raw_task,
                 files_touched=_ws_rel_files or None,
                 top_k=5,
@@ -2587,6 +2591,22 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         _inferred_cwd = arena_core.resolve_effective_work_dir(None, fallback_cwd=cwd, tracks=angles)
         if _inferred_cwd != cwd and os.path.isdir(_inferred_cwd):
             cwd = _inferred_cwd
+            workspace_facts = arena_core.inspect_workspace_facts(cwd)
+            workspace_signals = workspace_facts.get("workspace_signals") or []
+            _ws_sig_line = ", ".join(workspace_signals[:6]) if workspace_signals else "Standard directory"
+            repo_accel = arena_core.detect_large_repo_and_accelerators(cwd, installed_skill_names, enabled_mcp_names)
+            worker_workspace_block = (
+                "Workspace Context\n"
+                f"- Active workspace (cwd): {cwd}\n"
+                f"- Workspace signals: {_ws_sig_line}\n"
+                + (f"- {local_runtimes_line}\n" if local_runtimes_line else "")
+                + (f"- {mcp_routing_hint}\n" if mcp_routing_hint else "")
+                + (f"\n{repo_accel['context_block'].strip()}\n" if repo_accel.get("context_block") else "")
+            )
+            shared_context_block = (
+                worker_workspace_block
+                + (f"\nRecent Conversation Context\n{_conv_compact}\n" if _conv_compact else "")
+            )
             if apply_to_workspace and git_safety and not git_enabled:
                 _git_ok2, _git_top2 = arena_core.detect_git_repo_root(cwd)
                 if _git_ok2:
@@ -2756,15 +2776,6 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     _mem_lead_cap = 1200 if len(angles) >= 8 else 1800
     _mem_spec_cap = 1200
-    _allow_attr_writes = bool(save_memory) or bool(_explicit_mem_dir)
-    _mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)
-    try:
-        _mem_dir_override = _explicit_mem_dir
-    except NameError:
-        _mem_dir_override = ""
-    if _mem_dir_override:
-        _mem_dir_path = _mem_dir_override
-    _mem_file_path = os.path.join(_mem_dir_path, "lessons_learned.md") if _mem_dir_override else arena_core.MEMORY_FILE_PATH
     _attr_mode = "off"
     if _lesson_attr_mod is not None:
         try:
@@ -2905,6 +2916,8 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         else (list(focused_resolved_paths) if focused_resolved_paths else None)
     )
     nongit_inventory_scopes = state.get("nongit_inventory_scopes")
+    pre_run_nongit_omitted = list(state.get("pre_run_nongit_omitted") or [])
+    best_nongit_omitted = list(state.get("best_nongit_omitted") or [])
     if apply_to_workspace and backup_safety and not git_enabled and not state.get("champion_v1"):
         _scoped_nongit_mode = bool(direct_disjoint_write or (is_focused_single and nongit_backup_scopes))
         pre_bak_dir = os.path.join(
@@ -2915,14 +2928,11 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         )
 
         def _run_pre_run_nongit_backup():
-            if not _scoped_nongit_mode and arena_core.is_ide_or_app_install_dir(cwd):
-                return [], None, None, True
-            full_inv = arena_core.snapshot_workspace_inventory(
-                cwd,
-                scopes=None,
-                exclude_dirs=[runs_dir],
-            )
-            if len(full_inv) >= 10000 and nongit_backup_scopes:
+            is_ide_dir = arena_core.is_ide_or_app_install_dir(cwd)
+            if not _scoped_nongit_mode and is_ide_dir:
+                return [], None, None, True, []
+            omitted_acc = []
+            if is_ide_dir and _scoped_nongit_mode and nongit_backup_scopes:
                 inv_scopes = list(nongit_backup_scopes)
                 inv = arena_core.snapshot_workspace_inventory(
                     cwd,
@@ -2930,21 +2940,35 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                     exclude_dirs=[runs_dir],
                 )
             else:
-                inv_scopes = None
-                inv = full_inv
+                full_inv = arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=None,
+                    exclude_dirs=[runs_dir],
+                )
+                if len(full_inv) >= 10000 and nongit_backup_scopes:
+                    inv_scopes = list(nongit_backup_scopes)
+                    inv = arena_core.snapshot_workspace_inventory(
+                        cwd,
+                        scopes=inv_scopes,
+                        exclude_dirs=[runs_dir],
+                    )
+                else:
+                    inv_scopes = None
+                    inv = full_inv
             if _scoped_nongit_mode:
                 bak = arena_core.snapshot_owned_scopes_backup(
-                    cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir]
+                    cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir], omitted_out=omitted_acc
                 )
             else:
-                bak = arena_core.snapshot_workspace_files(cwd, inv, pre_bak_dir)
-            return bak, inv, inv_scopes, False
+                bak = arena_core.snapshot_workspace_files(cwd, inv, pre_bak_dir, omitted_out=omitted_acc)
+            return bak, inv, inv_scopes, False, omitted_acc
 
         (
             pre_run_nongit_backup,
             pre_run_nongit_inventory,
             nongit_inventory_scopes,
             _refused_ide_backup,
+            pre_run_nongit_omitted,
         ) = await asyncio.to_thread(_run_pre_run_nongit_backup)
         if _refused_ide_backup:
             log(
@@ -2953,12 +2977,15 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             )
         best_nongit_backup = best_nongit_backup or list(pre_run_nongit_backup)
         best_nongit_inventory = list(pre_run_nongit_inventory) if pre_run_nongit_inventory is not None else None
+        best_nongit_omitted = list(best_nongit_omitted or pre_run_nongit_omitted)
         state.update({
             "direct_disjoint_write": direct_disjoint_write,
             "nongit_inventory_scopes": nongit_inventory_scopes,
             "pre_run_nongit_backup": pre_run_nongit_backup,
             "pre_run_nongit_inventory": pre_run_nongit_inventory,
             "best_nongit_inventory": best_nongit_inventory,
+            "pre_run_nongit_omitted": pre_run_nongit_omitted,
+            "best_nongit_omitted": best_nongit_omitted,
         })
         persist_state(run_id, state)
 
@@ -4984,8 +5011,14 @@ Scoring Rules & Constraints
                     + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [])
                     + (list(focused_resolved_paths) if is_focused_single else [])
                 )
+                round_omitted = []
                 saved_bak = await asyncio.to_thread(
-                    arena_core.snapshot_owned_scopes_backup, cwd, bak_paths, bak_dir, exclude_dirs=[runs_dir]
+                    arena_core.snapshot_owned_scopes_backup,
+                    cwd,
+                    bak_paths,
+                    bak_dir,
+                    exclude_dirs=[runs_dir],
+                    omitted_out=round_omitted,
                 )
                 best_nongit_inventory = await asyncio.to_thread(
                     arena_core.snapshot_workspace_inventory,
@@ -4993,12 +5026,14 @@ Scoring Rules & Constraints
                     scopes=nongit_inventory_scopes,
                     exclude_dirs=[runs_dir],
                 )
+                if round_omitted:
+                    best_nongit_omitted = arena_core._dedupe_str_list(list(best_nongit_omitted) + round_omitted)
                 if saved_bak:
                     best_nongit_backup = arena_core.merge_nongit_backup_entries(
                         best_nongit_backup or pre_run_nongit_backup,
                         saved_bak,
                     )
-                    git_action = f"backup:{len(saved_bak)}files"
+                    git_action = f"backup:{len(saved_bak)}files" + ("(partial)" if round_omitted else "")
                 elif not best_nongit_backup and pre_run_nongit_backup:
                     best_nongit_backup = list(pre_run_nongit_backup)
         else:
@@ -5017,9 +5052,10 @@ Scoring Rules & Constraints
                     scopes=nongit_inventory_scopes,
                     candidate_files=current_candidate.get("files_touched") or [],
                     exclude_dirs=[runs_dir],
+                    omitted_files=best_nongit_omitted or pre_run_nongit_omitted,
                 )
-                git_action = f"backup_restore({'ok' if ok_r else 'err'})"
-                workspace_dirty_unverified = False
+                git_action = f"backup_restore({'ok' if ok_r else 'partial_err'})"
+                workspace_dirty_unverified = not ok_r
             maybe_emit_final_render_ready(best_champion, f"stage_3_r{round_idx}_rollback", round_idx)
 
         round_entry = {

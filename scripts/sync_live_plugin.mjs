@@ -20,6 +20,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -150,8 +151,49 @@ function collectAllowlistedFiles(repoRoot) {
   return entries;
 }
 
-function atomicWriteFile(destPath, dataBuffer) {
-  mkdirSync(dirname(destPath), { recursive: true });
+function assertPhysicalContainment(targetDir, relPath) {
+  if (existsSync(targetDir)) {
+    const rootSt = lstatSync(targetDir);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error(`Refusing non-directory or symlink target root: ${targetDir}`);
+    }
+  }
+  const parts = relPath.split('/').filter(Boolean);
+  let cur = targetDir;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = join(cur, parts[i]);
+    if (existsSync(cur)) {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing symlink or non-directory ancestor in destination: ${parts.slice(0, i + 1).join('/')}`);
+      }
+    }
+  }
+  if (existsSync(targetDir)) {
+    const realRoot = realpathSync(targetDir);
+    let checkDir = dirname(join(targetDir, ...parts));
+    while (!existsSync(checkDir) && checkDir !== targetDir && dirname(checkDir) !== checkDir) {
+      checkDir = dirname(checkDir);
+    }
+    if (existsSync(checkDir)) {
+      const realParent = realpathSync(checkDir);
+      if (realParent !== realRoot && !isInsideDir(realRoot, realParent)) {
+        throw new Error(`Destination parent escapes target root: ${relPath}`);
+      }
+    }
+  }
+}
+
+function atomicWriteFile(destPath, dataBuffer, targetDir) {
+  const parentDir = dirname(destPath);
+  mkdirSync(parentDir, { recursive: true });
+  if (targetDir && existsSync(targetDir)) {
+    const realRoot = realpathSync(targetDir);
+    const realParent = realpathSync(parentDir);
+    if (realParent !== realRoot && !isInsideDir(realRoot, realParent)) {
+      throw new Error(`Refusing write outside physical target root: ${destPath}`);
+    }
+  }
   const tmpPath = `${destPath}.sync.${process.pid}.${Date.now()}.tmp`;
   try {
     writeFileSync(tmpPath, dataBuffer);
@@ -216,6 +258,13 @@ export function syncLivePlugin(options = {}) {
       summary.errors.push(`Containment check failed for ${item.rel}`);
       continue;
     }
+    try {
+      assertPhysicalContainment(targetDir, item.rel);
+    } catch (err) {
+      summary.ok = false;
+      summary.errors.push(String(err?.message || err));
+      continue;
+    }
 
     const srcBuf = readFileSync(item.src);
     const srcHash = sha256Buffer(srcBuf);
@@ -257,7 +306,7 @@ export function syncLivePlugin(options = {}) {
       continue;
     }
 
-    atomicWriteFile(destPath, srcBuf);
+    atomicWriteFile(destPath, srcBuf, targetDir);
     const verifiedHash = sha256File(destPath);
     if (verifiedHash !== srcHash) {
       summary.ok = false;

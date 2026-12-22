@@ -7803,6 +7803,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         tmp_root = tempfile.mkdtemp(prefix="foxswarm_t77_")
         orig_cwd = os.getcwd()
         orig_mem_path = arena_core.MEMORY_FILE_PATH
+        orig_mem_env = os.environ.get("FOXSWARM_MEMORY_FILE")
         orig_la_mode = os.environ.get("LESSON_ATTRIBUTION_MODE")
         try:
             # 1. C1: Gate record_injection/record_outcome on save_memory or explicit args.memory_dir
@@ -7825,7 +7826,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             ev_default_path = os.path.join(mem_default, la.EVENTS_FILENAME)
             with open(ev_default_path, encoding="utf-8") as _ef:
                 before_lines = len(_ef.read().splitlines())
-            arena_core.MEMORY_FILE_PATH = os.path.join(mem_default, "lessons_learned.md")
+            os.environ["FOXSWARM_MEMORY_FILE"] = os.path.join(mem_default, "lessons_learned.md")
+            arena_core.MEMORY_FILE_PATH = os.environ["FOXSWARM_MEMORY_FILE"]
             tmp_runs_c1 = os.path.join(tmp_root, "runs_c1")
             r_no_write = self._run_workflow_harness(
                 {
@@ -8262,6 +8264,10 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
             arena_core.MEMORY_FILE_PATH = orig_mem_path
+            if orig_mem_env is None:
+                os.environ.pop("FOXSWARM_MEMORY_FILE", None)
+            else:
+                os.environ["FOXSWARM_MEMORY_FILE"] = orig_mem_env
             if orig_la_mode is None:
                 os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
             else:
