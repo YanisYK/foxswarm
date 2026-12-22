@@ -1385,7 +1385,7 @@
       const isRecovered = Boolean(focusAg.recovered_from_stall && focusAg.status === 'done');
       const isStalled = Boolean(focusAg.stalled && focusAg.status === 'error');
       const isNeeds = Boolean(snap?.status !== 'cancelled' && focusAg.needs_user);
-      const msgKey = `${snap.run_id}|${snap.etag}|${currentRunRoundsCount(snap)}|${focusAg.id}|${focusAg.status || ''}|${isNeeds ? 1 : 0}|${isNeeds ? focusAg.needs_user_reason || '' : ''}|${focusAg.recovered_from_stall ? 1 : 0}|${focusAg.stalled ? 1 : 0}|${stepNumber}|${gState.viewMode}|${scopeMode}|${isSoloMsg ? 1 : 0}|${runNum || 0}/${runsCount}`;
+      const msgKey = `${snap.run_id}|${snap.etag}|${currentRunRoundsCount(snap)}|${focusAg.id}|${focusAg.mascot_key || ''}|${focusAg.status || ''}|${isNeeds ? 1 : 0}|${isNeeds ? focusAg.needs_user_reason || '' : ''}|${focusAg.recovered_from_stall ? 1 : 0}|${focusAg.stalled ? 1 : 0}|${stepNumber}|${gState.viewMode}|${scopeMode}|${isSoloMsg ? 1 : 0}|${runNum || 0}/${runsCount}`;
       if (msgKey === gState.lastMsgKey) return;
       gState.lastMsgKey = msgKey;
 
@@ -2523,7 +2523,8 @@
         (a) => (a.recovered_from_stall && a.status === 'done') || (a.stalled && a.status === 'error')
       ).length;
       const needsUserSigCount = isCancelledRun ? 0 : timelineSteps.filter((a) => Boolean(a.needs_user)).length;
-      const sig = `${snap.run_id}|${snap.status || ''}|${snap.etag}|${currentRunRoundsCount(snap)}|${scopeInfo.scopeMode}|${scopeInfo.isSoloTurn ? 1 : 0}|${scopeInfo.hasMultipleRuns ? 1 : 0}|${upto}|${total}|${isLive}|${applyHideInactive}|${activeSteps.length}|${needsUserSigCount}|${recoverySigCount}|${gState.playing}|${gState.selectedId}|${gState.selectedClusterId}|${gState.hideInactive}|${gState.viewMode}|${W}`;
+      const mascotSig = timelineSteps.map((a) => a.mascot_key || '').join(',');
+      const sig = `${snap.run_id}|${snap.status || ''}|${snap.etag}|${currentRunRoundsCount(snap)}|${scopeInfo.scopeMode}|${scopeInfo.isSoloTurn ? 1 : 0}|${scopeInfo.hasMultipleRuns ? 1 : 0}|${upto}|${total}|${isLive}|${applyHideInactive}|${activeSteps.length}|${needsUserSigCount}|${recoverySigCount}|${mascotSig}|${gState.playing}|${gState.selectedId}|${gState.selectedClusterId}|${gState.hideInactive}|${gState.viewMode}|${W}`;
       if (!force && sig === gState.lastKey) return;
       gState.lastKey = sig;
 
@@ -2559,9 +2560,14 @@
           if (emptyMascot) {
             const sleepM =
               typeof getMascot === 'function'
-                ? getMascot({ id: 'live_lead', raw_stage: 'coordinator', role: 'Orchestrator' }, true)
+                ? getMascot({ id: 'live_lead', raw_stage: 'coordinator', role: 'Orchestrator', mascot_key: 'directeur' }, true)
                 : null;
-            const src = sleepM?.src || window.ARENA_MASCOTS?.directeur_sleep || window.ARENA_MASCOTS?.repos || '';
+            const src =
+              sleepM?.src ||
+              window.ARENA_MASCOTS?.directeur_sleep ||
+              window.ARENA_MASCOTS?.directeur ||
+              window.ARENA_MASCOTS?.repos ||
+              '';
             if (src && emptyMascot.getAttribute('src') !== src) {
               emptyMascot.src = src;
             }
