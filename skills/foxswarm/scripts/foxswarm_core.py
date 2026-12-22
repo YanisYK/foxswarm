@@ -35,6 +35,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -8333,9 +8334,9 @@ def resolve_agent_timeouts(
         init_s = 360.0 if heavy_media else 300.0
         hard_s = 900.0 if heavy_media else 720.0
     elif "improve" in p:
-        stall_s = 360.0 if heavy_media else 270.0
-        init_s = 480.0 if heavy_media else 360.0
-        hard_s = 1800.0 if heavy_media else 1200.0
+        stall_s = 600.0 if heavy_media else 270.0
+        init_s = 720.0 if heavy_media else 360.0
+        hard_s = 2400.0 if heavy_media else 1200.0
     elif "compete" in p:
         stall_s = 600.0 if heavy_media else 420.0
         init_s = 720.0 if heavy_media else 540.0
@@ -8561,8 +8562,42 @@ def scan_agent_transcripts_batch(run_id, requests, brain_dir=None, max_dirs=160,
     return resolved
 
 
+def _scan_task_logs_progress(tasks_dir):
+    """Return (max_mtime_ns, total_size) across regular *.log files in sibling tasks/ without following symlinks."""
+    if (
+        not tasks_dir
+        or not os.path.isdir(tasks_dir)
+        or os.path.islink(tasks_dir)
+        or (hasattr(os.path, "isjunction") and os.path.isjunction(tasks_dir))
+    ):
+        return 0, 0
+    try:
+        with os.scandir(tasks_dir) as it:
+            entries = list(it)
+    except OSError:
+        return 0, 0
+    max_m_ns, total_sz = 0, 0
+    for entry in entries:
+        if not entry.name.lower().endswith(".log"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            # Use os.lstat() rather than entry.stat(follow_symlinks=False): on Windows NTFS,
+            # DirEntry.stat() returns stale cached directory metadata (size=0 / frozen mtime)
+            # while a subprocess holds a task-*.log handle open and flushes output.
+            tst = os.lstat(entry.path)
+            if not stat.S_ISREG(tst.st_mode):
+                continue
+        except OSError:
+            continue
+        max_m_ns = max(max_m_ns, int(tst.st_mtime_ns))
+        total_sz += int(tst.st_size)
+    return max_m_ns, total_sz
+
+
 def read_transcript_progress_signature(transcript_path):
-    """Return lightweight (mtime_ns, size) signature across transcript.jsonl and sibling transcript_full.jsonl."""
+    """Return lightweight (mtime_ns, size) signature across transcript logs and sibling ../tasks/*.log files."""
     if not transcript_path:
         return None
     try:
@@ -8570,7 +8605,8 @@ def read_transcript_progress_signature(transcript_path):
         m_ns, sz = int(st.st_mtime_ns), int(st.st_size)
     except OSError:
         return None
-    full_p = os.path.join(os.path.dirname(transcript_path), "transcript_full.jsonl")
+    logs_dir = os.path.dirname(transcript_path)
+    full_p = os.path.join(logs_dir, "transcript_full.jsonl")
     if full_p != transcript_path:
         try:
             fst = os.stat(full_p)
@@ -8578,6 +8614,11 @@ def read_transcript_progress_signature(transcript_path):
             sz += int(fst.st_size)
         except OSError:
             pass
+    tasks_dir = os.path.join(os.path.dirname(logs_dir), "tasks") if logs_dir else ""
+    task_m_ns, task_sz = _scan_task_logs_progress(tasks_dir)
+    if task_m_ns > m_ns:
+        m_ns = task_m_ns
+    sz += task_sz
     return (m_ns, sz)
 
 
