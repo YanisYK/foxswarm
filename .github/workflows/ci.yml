@@ -41,8 +41,11 @@ jobs:
       - name: Run Node.js backend & UI invariant tests
         run: node --test tests/backend_core.test.mjs
 
-      - name: Run Python orchestrator & Jury test suite
-        run: python skills/foxswarm/scripts/test_foxswarm.py
+      - name: Run Python orchestrator, attribution & harness test suites
+        run: python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
+
+      - name: Run FoxSwarm evaluation fixtures (E1-E7)
+        run: python -B skills/foxswarm/scripts/foxswarm_eval_fixtures.py
 
       - name: Check UI bundle budget, assets & no-bell invariants
         run: |
@@ -414,7 +417,12 @@ jobs:
       - name: Run Node.js backend & UI invariant tests
         run: node --test tests/backend_core.test.mjs
 
-      - name: Run Python orchestrator & Jury test suite
+      - name: Run Python orchestrator, attribution & harness test suites
         env:
           PYTHONUTF8: "1"
-        run: python skills/foxswarm/scripts/test_foxswarm.py
+        run: python -B -m unittest discover -s skills/foxswarm/scripts -p "test_*.py"
+
+      - name: Run FoxSwarm evaluation fixtures (E1-E7)
+        env:
+          PYTHONUTF8: "1"
+        run: python -B skills/foxswarm/scripts/foxswarm_eval_fixtures.py

@@ -135,7 +135,24 @@ if not raw_task and resume_run_id:
 if not raw_task:
     raise ValueError("Missing required 'task' in workflow Args.")
 
-cwd = os.getcwd()
+preplanned_tracks = arena_core.normalize_preplanned_tracks(args.get("tracks"))
+_explicit_work_dir = str(args.get("work_dir") or "").strip()
+if not _explicit_work_dir and resume_run_id:
+    _r_ckpt_args = (_preloaded_resume_ckpt.get("resume_args") or {}) if isinstance(_preloaded_resume_ckpt, dict) else {}
+    _r_st_args = (_preloaded_resume_state.get("resume_args") or {}) if isinstance(_preloaded_resume_state, dict) else {}
+    _cand_rwd = str(
+        _r_st_args.get("work_dir")
+        or _r_ckpt_args.get("work_dir")
+        or (_preloaded_resume_ckpt.get("workspace_cwd") if isinstance(_preloaded_resume_ckpt, dict) else "")
+        or ""
+    ).strip()
+    if _cand_rwd and os.path.isdir(_cand_rwd):
+        _explicit_work_dir = _cand_rwd
+cwd = arena_core.resolve_effective_work_dir(
+    explicit_work_dir=_explicit_work_dir or None,
+    fallback_cwd=os.getcwd(),
+    tracks=preplanned_tracks,
+)
 telemetry = arena_core.TelemetryTracker()
 
 requested_studios = args.get("studios", "auto")
@@ -221,7 +238,6 @@ requested_execution_mode = str(args.get("execution_mode", "auto") or "auto").str
 if requested_execution_mode not in ("auto", "compete", "parallel_builders", "focused"):
     requested_execution_mode = "auto"
 is_explicit_focused = requested_execution_mode == "focused"
-preplanned_tracks = arena_core.normalize_preplanned_tracks(args.get("tracks"))
 fast_start_enabled = len(preplanned_tracks) >= 1
 auto_sharpen = bool(args.get("auto_sharpen", True))
 sharpen_check = arena_core.is_request_already_sharpened(
@@ -276,6 +292,7 @@ enable_grounding = arena_core.resolve_grounding_enabled(
     skip_grounding=args.get("skip_grounding", "auto"),
     fast_start_enabled=fast_start_enabled and not fast_start_needs_sharpen,
     raw_task=raw_task,
+    work_dir=cwd,
 )
 _raw_wall = args.get("max_wall_minutes", preset.get("max_wall_minutes", None))
 try:
@@ -301,6 +318,7 @@ if workspace_mode not in ("inherit", "branch", "share"):
 git_safety = bool(args.get("git_safety", True))
 backup_safety = bool(args.get("backup_safety", True))
 save_memory = bool(args.get("save_memory", True))
+_explicit_mem_dir = str(args.get("memory_dir") or "").strip()
 requires_concrete_proof = bool(args.get("requires_concrete_proof", apply_to_workspace))
 require_visual_proof = bool(
     args.get("require_visual_proof", requires_concrete_proof and apply_to_workspace and is_visual_studio)
@@ -748,6 +766,8 @@ async def await_with_stall_watchdog(
     initial_think_timeout_s=None,
     is_focused=False,
     poller=None,
+    hard_grace_extension_s=300.0,
+    hard_grace_idle_s=60.0,
 ):
     """Await an agent while polling its transcript progress; cancel cleanly on stall or hard timeout."""
     bounds = arena_core.resolve_agent_timeouts(
@@ -763,6 +783,7 @@ async def await_with_stall_watchdog(
     init_lim = bounds["initial_think_timeout_s"]
     hard_lim = bounds["hard_timeout_s"]
     poll_s = bounds["poll_interval_s"]
+    grace_used = False
 
     active_poller = poller if poller is not None else transcript_poller
     task = asyncio.ensure_future(awaitable_obj)
@@ -780,6 +801,27 @@ async def await_with_stall_watchdog(
             idle = now - waiter["last_progress_mono"]
             active_stall_lim = stall_lim if waiter["has_seen_progress"] else init_lim
             if elapsed >= hard_lim:
+                if not grace_used and float(hard_grace_extension_s or 0.0) > 0.0:
+                    tr_p_h = waiter["transcript_path"]
+                    if tr_p_h is not None:
+                        sig_h = arena_core.read_transcript_progress_signature(tr_p_h)
+                        if sig_h is not None and sig_h != waiter["last_sig"]:
+                            if waiter["last_sig"] is not None:
+                                waiter["has_seen_progress"] = True
+                            waiter["last_sig"], waiter["last_progress_mono"] = sig_h, now
+                            idle = 0.0
+                    if waiter["has_seen_progress"] and idle < float(hard_grace_idle_s):
+                        grace_used = True
+                        hard_lim += float(hard_grace_extension_s)
+                        _log_fn = globals().get("log")
+                        if callable(_log_fn):
+                            _log_fn(
+                                f"[WATCHDOG] Agent '{role}' actively writing transcript "
+                                f"(idle {idle:.1f}s < {float(hard_grace_idle_s):.0f}s) at hard timeout; "
+                                f"granting one bounded +{float(hard_grace_extension_s):.0f}s grace extension "
+                                f"(new limit {hard_lim:.1f}s)."
+                            )
+                        continue
                 task.cancel()
                 try:
                     await task
@@ -1629,6 +1671,10 @@ def _build_resume_args():
     }
     if args.get("runs_dir"):
         ra["runs_dir"] = runs_dir
+    if _explicit_work_dir or (cwd and os.path.normcase(os.path.abspath(cwd)) != os.path.normcase(os.path.abspath(os.getcwd()))):
+        ra["work_dir"] = cwd
+    if _explicit_mem_dir:
+        ra["memory_dir"] = _explicit_mem_dir
     if args.get("studio_profiles_path"):
         ra["studio_profiles_path"] = studio_profiles_path
     if args.get("brain_dir"):
@@ -2537,7 +2583,27 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             idx = len(angles) + 1
             angles.append({"name": f"Track {idx}", "strategy": f"Independent specialist approach #{idx}"})
     _active_angles_ref = list(angles)
+    if not _explicit_work_dir and arena_core.is_ide_or_app_install_dir(cwd):
+        _inferred_cwd = arena_core.resolve_effective_work_dir(None, fallback_cwd=cwd, tracks=angles)
+        if _inferred_cwd != cwd and os.path.isdir(_inferred_cwd):
+            cwd = _inferred_cwd
+            if apply_to_workspace and git_safety and not git_enabled:
+                _git_ok2, _git_top2 = arena_core.detect_git_repo_root(cwd)
+                if _git_ok2:
+                    git_enabled = True
+                    git_root = _git_top2
+                    share_ok, share_reason = arena_core.can_use_workspace_share(
+                        cwd, git_enabled=git_enabled, git_root=git_root
+                    )
+                    if not temp_git_dir:
+                        temp_git_dir = tempfile.mkdtemp(prefix="arena_git_")
+                        temp_git_index = os.path.join(temp_git_dir, "index")
+                    if not pre_run_git_tree and _git_snap_task is None:
+                        _git_snap_task = asyncio.create_task(
+                            asyncio.to_thread(arena_core.snapshot_git_tree, git_root, temp_git_index)
+                        )
     shared_contracts = arena_core.normalize_shared_contracts(director_pack.get("shared_contracts"))
+    _prelim_execution_mode = execution_mode
     exec_plan = arena_core.resolve_execution_mode(
         raw_task,
         studio_blend,
@@ -2608,6 +2674,36 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     if comp_workspace == "share" and not share_ok:
         log(f"[FASTPATH] Skipping workspace='share' in 0ms ({share_reason}); using workspace='inherit'.")
         comp_workspace = "inherit"
+    state["execution_mode"] = execution_mode
+    state["execution_mode_reason"] = exec_plan["reason"]
+    state["effective_workspace"] = comp_workspace
+    state["direct_disjoint_write"] = direct_disjoint_write
+    _persist_resume_checkpoint(status="running")
+    if execution_mode != _prelim_execution_mode:
+        emit_live(
+            "execution_mode_updated",
+            {
+                "execution_mode": execution_mode,
+                "previous_execution_mode": _prelim_execution_mode,
+                "execution_mode_reason": exec_plan["reason"],
+                "effective_workspace": comp_workspace,
+                "direct_disjoint_write": direct_disjoint_write,
+            },
+        )
+        arena_core.update_latest_run_pointer(
+            run_id,
+            "running",
+            raw_task=raw_task,
+            extra={
+                "profile": profile_name,
+                "active_studios": active_studios,
+                "execution_mode": execution_mode,
+                "fast_start": fast_start_enabled,
+                **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+                **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+            },
+            runs_dir=runs_dir,
+        )
     heavy_local = apply_to_workspace and comp_workspace in ("branch", "share")
     if len(angles) >= 20:
         free_ram_gb = arena_core.get_free_ram_gb()
@@ -2660,7 +2756,15 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     _mem_lead_cap = 1200 if len(angles) >= 8 else 1800
     _mem_spec_cap = 1200
+    _allow_attr_writes = bool(save_memory) or bool(_explicit_mem_dir)
     _mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)
+    try:
+        _mem_dir_override = _explicit_mem_dir
+    except NameError:
+        _mem_dir_override = ""
+    if _mem_dir_override:
+        _mem_dir_path = _mem_dir_override
+    _mem_file_path = os.path.join(_mem_dir_path, "lessons_learned.md") if _mem_dir_override else arena_core.MEMORY_FILE_PATH
     _attr_mode = "off"
     if _lesson_attr_mod is not None:
         try:
@@ -2712,7 +2816,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 and int(m.get("created_seq", 0) or 0) > 0
             ]
             _cand_ids = [str(m["id"]) for m in _tracked_picked]
-            if _cand_ids and hasattr(_lesson_attr_mod, "record_injection"):
+            if _cand_ids and _allow_attr_writes and hasattr(_lesson_attr_mod, "record_injection"):
                 _tracked_holdout_ids = list(
                     _lesson_attr_mod.record_injection(_mem_dir_path, _cand_ids, task_id=run_id, run_id=run_id) or []
                 )
@@ -2733,6 +2837,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             arena_core.load_memory_lessons(
                 active_studios=active_studios,
                 max_chars=_mem_lead_cap,
+                memory_path=_mem_file_path,
                 raw_task=task,
                 files_touched=_ws_rel_files or None,
                 top_k=5,
@@ -2801,35 +2906,53 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     )
     nongit_inventory_scopes = state.get("nongit_inventory_scopes")
     if apply_to_workspace and backup_safety and not git_enabled and not state.get("champion_v1"):
+        _scoped_nongit_mode = bool(direct_disjoint_write or (is_focused_single and nongit_backup_scopes))
         pre_bak_dir = os.path.join(
             runs_dir,
             run_id,
             "backups",
             "pre_run_disjoint" if direct_disjoint_write else ("pre_run_focused" if (is_focused_single and nongit_backup_scopes) else "pre_run_workspace"),
         )
-        full_inv = arena_core.snapshot_workspace_inventory(
-            cwd,
-            scopes=None,
-            exclude_dirs=[runs_dir],
-        )
-        if len(full_inv) >= 10000 and nongit_backup_scopes:
-            nongit_inventory_scopes = list(nongit_backup_scopes)
-            pre_run_nongit_inventory = arena_core.snapshot_workspace_inventory(
+
+        def _run_pre_run_nongit_backup():
+            if not _scoped_nongit_mode and arena_core.is_ide_or_app_install_dir(cwd):
+                return [], None, None, True
+            full_inv = arena_core.snapshot_workspace_inventory(
                 cwd,
-                scopes=nongit_inventory_scopes,
+                scopes=None,
                 exclude_dirs=[runs_dir],
             )
-        else:
-            nongit_inventory_scopes = None
-            pre_run_nongit_inventory = full_inv
-        if direct_disjoint_write or (is_focused_single and nongit_backup_scopes):
-            pre_run_nongit_backup = arena_core.snapshot_owned_scopes_backup(
-                cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir]
+            if len(full_inv) >= 10000 and nongit_backup_scopes:
+                inv_scopes = list(nongit_backup_scopes)
+                inv = arena_core.snapshot_workspace_inventory(
+                    cwd,
+                    scopes=inv_scopes,
+                    exclude_dirs=[runs_dir],
+                )
+            else:
+                inv_scopes = None
+                inv = full_inv
+            if _scoped_nongit_mode:
+                bak = arena_core.snapshot_owned_scopes_backup(
+                    cwd, nongit_backup_scopes, pre_bak_dir, exclude_dirs=[runs_dir]
+                )
+            else:
+                bak = arena_core.snapshot_workspace_files(cwd, inv, pre_bak_dir)
+            return bak, inv, inv_scopes, False
+
+        (
+            pre_run_nongit_backup,
+            pre_run_nongit_inventory,
+            nongit_inventory_scopes,
+            _refused_ide_backup,
+        ) = await asyncio.to_thread(_run_pre_run_nongit_backup)
+        if _refused_ide_backup:
+            log(
+                f"[SAFETY] Refused full-directory non-Git backup of IDE/app install directory '{cwd}'. "
+                "Pass explicit args.work_dir pointing to the target project directory."
             )
-        else:
-            pre_run_nongit_backup = arena_core.snapshot_workspace_files(cwd, pre_run_nongit_inventory, pre_bak_dir)
         best_nongit_backup = best_nongit_backup or list(pre_run_nongit_backup)
-        best_nongit_inventory = list(pre_run_nongit_inventory)
+        best_nongit_inventory = list(pre_run_nongit_inventory) if pre_run_nongit_inventory is not None else None
         state.update({
             "direct_disjoint_write": direct_disjoint_write,
             "nongit_inventory_scopes": nongit_inventory_scopes,
@@ -4350,6 +4473,8 @@ Constraints & Isolation
     express_r3_used = False
     jury_note_extra_rounds = 0
     pending_jury_fix_round = False
+    round1_all_judges_failed = False
+    round1_judge_failure_reason = ""
     round_idx = start_round
     bench_standards_bullet = f"- Reference standards: {bench_standards_line}" if bench_standards_line else ""
     while round_idx <= effective_max_rounds:
@@ -4487,6 +4612,15 @@ Constraints
                         probe_cache=preflight_probe_cache,
                     )
                     log("[PRE-JURY-FIX] Re-probed disk after 1-shot mechanical fix pass.")
+                emit_live(
+                    "phase_started",
+                    {
+                        "stage_id": f"stage_3_r{round_idx}_judge",
+                        "stage_label": f"Local Probes & Jury (Round {round_idx}/{effective_max_rounds})",
+                        "progress_pct": base_pct,
+                        "detail_fr": f"Running independent Jury review after pre-jury mechanical fix (Round {round_idx})",
+                    },
+                )
         last_preflight = preflight
         emit_live("preflight_done", {"round": round_idx, **preflight})
 
@@ -4749,6 +4883,20 @@ Scoring Rules & Constraints
                 v_copy["judge"] = o["label"]
                 raw_verdicts.append(v_copy)
         if not raw_verdicts:
+            if round_idx == 1 and not best_verdicts:
+                round1_all_judges_failed = True
+                _j_errs = [
+                    str(o.get("error") or "judge unavailable").strip()
+                    for o in j_outcomes
+                    if isinstance(o, dict) and not o.get("ok")
+                ]
+                round1_judge_failure_reason = arena_core.strip_long_dashes(
+                    "; ".join(_j_errs[:3]) or "All Round 1 Jury judges failed"
+                )
+                log(
+                    "Round 1: all Jury judges failed; marking run failed while preserving valid workspace edits without rollback."
+                )
+                break
             if round_idx > 1 and apply_to_workspace and workspace_dirty_unverified:
                 preflight_probe_cache.clear()
                 if git_enabled and best_git_tree:
@@ -4836,8 +4984,11 @@ Scoring Rules & Constraints
                     + (list(disjoint_check.get("resolved_paths") or []) if direct_disjoint_write else [])
                     + (list(focused_resolved_paths) if is_focused_single else [])
                 )
-                saved_bak = arena_core.snapshot_owned_scopes_backup(cwd, bak_paths, bak_dir, exclude_dirs=[runs_dir])
-                best_nongit_inventory = arena_core.snapshot_workspace_inventory(
+                saved_bak = await asyncio.to_thread(
+                    arena_core.snapshot_owned_scopes_backup, cwd, bak_paths, bak_dir, exclude_dirs=[runs_dir]
+                )
+                best_nongit_inventory = await asyncio.to_thread(
+                    arena_core.snapshot_workspace_inventory,
                     cwd,
                     scopes=nongit_inventory_scopes,
                     exclude_dirs=[runs_dir],
@@ -5280,7 +5431,9 @@ Constraints & Execution Rule
                 _admitted_lessons.append(_ls)
         _admitted_lessons = [x for x in _admitted_lessons if str(x).strip()]
         if _admitted_lessons:
-            memory_saved = arena_core.append_memory_lessons(raw_task, _admitted_lessons, studios=active_studios)
+            memory_saved = arena_core.append_memory_lessons(
+                raw_task, _admitted_lessons, studios=active_studios, memory_path=_mem_file_path
+            )
             if _lesson_attr_mod is not None and _attr_mode != "off" and hasattr(_lesson_attr_mod, "admit_lesson"):
                 _dom_tag = active_studios[0] if active_studios else "global"
                 for _ls_txt in _admitted_lessons:
@@ -5304,7 +5457,8 @@ Constraints & Execution Rule
                         pass
 
     if (
-        _lesson_attr_mod is not None
+        _allow_attr_writes
+        and _lesson_attr_mod is not None
         and _attr_mode in ("shadow", "enforce")
         and hasattr(_lesson_attr_mod, "record_outcome")
         and (_tracked_injected_ids or _tracked_holdout_ids)
@@ -5314,33 +5468,66 @@ Constraints & Execution Rule
         _inj_cohort = "applied" if _attr_enforced_used else "injected_only"
         for _lid in _tracked_injected_ids:
             try:
-                _lesson_attr_mod.record_outcome(
-                    _mem_dir_path,
-                    _lid,
-                    cohort=_inj_cohort,
-                    error_recurred=not final_approved,
-                    regression=_has_blockers,
-                    isolated=(_n_inj == 1),
-                    outcome_class="prevented" if final_approved else "failed_to_prevent",
-                    n_coapplied=_n_inj,
-                )
+                try:
+                    _lesson_attr_mod.record_outcome(
+                        _mem_dir_path,
+                        _lid,
+                        cohort=_inj_cohort,
+                        error_recurred=not final_approved,
+                        regression=_has_blockers,
+                        isolated=(_n_inj == 1),
+                        outcome_class="prevented" if final_approved else "failed_to_prevent",
+                        n_coapplied=_n_inj,
+                        task_id=run_id,
+                        run_id=run_id,
+                    )
+                except TypeError:
+                    _lesson_attr_mod.record_outcome(
+                        _mem_dir_path,
+                        _lid,
+                        cohort=_inj_cohort,
+                        error_recurred=not final_approved,
+                        regression=_has_blockers,
+                        isolated=(_n_inj == 1),
+                        outcome_class="prevented" if final_approved else "failed_to_prevent",
+                        n_coapplied=_n_inj,
+                    )
             except Exception:
                 pass
         for _lid in _tracked_holdout_ids:
             try:
-                _lesson_attr_mod.record_outcome(
-                    _mem_dir_path,
-                    _lid,
-                    cohort="holdout",
-                    error_recurred=not final_approved,
-                    regression=_has_blockers,
-                    isolated=False,
-                    outcome_class="neutral" if final_approved else "failed_to_prevent",
-                    n_coapplied=1,
-                )
+                try:
+                    _lesson_attr_mod.record_outcome(
+                        _mem_dir_path,
+                        _lid,
+                        cohort="holdout",
+                        error_recurred=not final_approved,
+                        regression=_has_blockers,
+                        isolated=False,
+                        outcome_class="neutral" if final_approved else "failed_to_prevent",
+                        n_coapplied=1,
+                        task_id=run_id,
+                        run_id=run_id,
+                    )
+                except TypeError:
+                    _lesson_attr_mod.record_outcome(
+                        _mem_dir_path,
+                        _lid,
+                        cohort="holdout",
+                        error_recurred=not final_approved,
+                        regression=_has_blockers,
+                        isolated=False,
+                        outcome_class="neutral" if final_approved else "failed_to_prevent",
+                        n_coapplied=1,
+                    )
             except Exception:
                 pass
-    summary_line = f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
+    final_status = "failed" if round1_all_judges_failed else "done"
+    summary_line = (
+        f"FoxSwarm v1.0 ({profile_name}): Round 1 Jury failed (all judges unavailable); edits preserved without rollback."
+        if round1_all_judges_failed
+        else f"FoxSwarm v1.0 ({profile_name}): min score {best_min_score}/100, avg {best_avg_score}/100."
+    )
     blind_audit = {
         "approved": final_approved,
         "final_score": best_min_score,
@@ -5354,6 +5541,8 @@ Constraints & Execution Rule
     telemetry_summary = telemetry.summary()
     result = {
         "engine_version": "foxswarm-1.0-adaptive",
+        "status": final_status,
+        **({"error": round1_judge_failure_reason} if round1_all_judges_failed else {}),
         "profile": profile_name,
         "execution_mode": execution_mode,
         "effective_workspace": comp_workspace,
@@ -5405,13 +5594,23 @@ Constraints & Execution Rule
         **({"diversity_check": _diversity_check} if isinstance(_diversity_check, dict) else {}),
         "telemetry": telemetry_summary,
     }
-    state["phase_completed"] = "done"
-    state["status"] = "done"
+    if final_approved and final_status == "done":
+        _backups_dir = os.path.join(run_dir, "backups")
+        if os.path.isdir(_backups_dir):
+            try:
+                await asyncio.to_thread(shutil.rmtree, _backups_dir, True)
+            except Exception:
+                pass
+    state["phase_completed"] = final_status
+    state["status"] = final_status
+    if round1_all_judges_failed:
+        state["error"] = round1_judge_failure_reason
     state["execution_mode"] = execution_mode
     state["effective_workspace"] = comp_workspace
     state["telemetry"] = telemetry_summary
     state["final_summary"] = {
         "engine_version": "foxswarm-1.0-adaptive",
+        "status": final_status,
         "profile": profile_name,
         "execution_mode": execution_mode,
         "best_min_score": best_min_score,
@@ -5419,10 +5618,12 @@ Constraints & Execution Rule
         "total_agents_spawned": telemetry_summary["total_agents_spawned"],
         "total_wall_s": telemetry_summary["total_wall_s"],
     }
-    _persist_resume_checkpoint(status="done")
+    _persist_resume_checkpoint(status=final_status)
     emit_live(
         "run_finished",
         {
+            "status": final_status,
+            **({"error": round1_judge_failure_reason} if round1_all_judges_failed else {}),
             "execution_mode": execution_mode,
             "effective_workspace": comp_workspace,
             "direct_disjoint_write": direct_disjoint_write,
@@ -5437,14 +5638,16 @@ Constraints & Execution Rule
     )
     arena_core.update_latest_run_pointer(
         run_id,
-        "done",
+        final_status,
         raw_task=raw_task,
         extra={
             "profile": profile_name,
             "active_studios": active_studios,
+            "execution_mode": execution_mode,
             "fast_start": fast_start_enabled,
             "best_min_score": best_min_score,
             "best_avg_score": best_avg_score,
+            **({"error": round1_judge_failure_reason} if round1_all_judges_failed else {}),
             **({"goal_title": effective_goal_title} if effective_goal_title else {}),
             **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
         },
