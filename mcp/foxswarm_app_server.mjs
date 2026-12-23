@@ -19,6 +19,7 @@ import {
   CallToolRequestSchema,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  McpError,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
@@ -47,6 +48,7 @@ const uiHtmlPath = join(pluginRoot, 'ui', 'foxswarm.html');
 
 const APP_URI = 'ui://foxswarm/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
+const RESOURCE_NOT_FOUND_CODE = -32002;
 const MAX_MCP_ARTIFACT_BYTES = 600 * 1024; // 600 KiB raw -> <= 800 KiB base64 (< 1 MiB MCP CallToolResult cap)
 const MCP_RUN_DELTA_MAX_RUNS = 16;
 const MCP_RUN_DELTA_HISTORY_PER_RUN = 4;
@@ -161,7 +163,10 @@ function readUiHtmlCached() {
 
 server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   if (req.params?.uri !== APP_URI) {
-    throw new Error(`Unknown resource URI: ${req.params?.uri}`);
+    throw new McpError(
+      RESOURCE_NOT_FOUND_CODE,
+      `Resource not found: ${sanitizeOneLineLabel(req.params?.uri, '(empty)', 120)}`
+    );
   }
   const html = readUiHtmlCached();
   return {

@@ -37,9 +37,13 @@
   <div id="appShell" class="hidden">
     <header class="header">
       <div class="header-row">
-        <h1 id="sessionTitle" class="session-title">Loading…</h1>
+        <div id="sessionTitleWrap" class="session-title-wrap">
+          <h1 id="sessionTitle" class="session-title">Loading…</h1>
+          <div id="runSwitcherPopover" class="run-switcher-popover hidden" role="listbox" aria-label="Switch FoxSwarm run" hidden></div>
+        </div>
 
         <div class="header-right">
+          <span id="modeBadge" class="mode-badge hidden" aria-hidden="true"></span>
           <span id="liveStatus" class="live-pill">
             <span class="live-dot" aria-hidden="true"></span>
             <span id="liveLabel">Idle</span>
@@ -65,7 +69,7 @@
     </header>
 
     <!-- 1A: Single-surface Apple Dynamic Island below tabs (Option E mascot halo + Option A fox paws) -->
-    <div id="focusIslandShell" class="focus-collapse" aria-live="polite" aria-hidden="true" inert>
+    <div id="focusIslandShell" class="focus-collapse" aria-hidden="true" inert>
       <div class="focus-collapse-inner">
         <section id="focusIsland" class="focus-island" role="button" tabindex="-1" aria-expanded="false" aria-label="Open active agent chat">
           <div class="focus-head">
@@ -149,6 +153,7 @@
         </section>
       </div>
     </div>
+    <div id="liveAnnouncer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
     <main id="mainPanels" class="main">
       <!-- TAB 1: OVERVIEW (GOAL + TASKS + JURY SCORE + ORCHESTRATOR / ACTIVE / PLANNED / INACTIVE) -->
@@ -226,7 +231,7 @@
         </div>
 
         <div class="graph-stage">
-          <svg id="arenaGraphSvg" class="graph-svg" role="img" aria-label="FoxSwarm dynamic agent constellation"></svg>
+          <svg id="arenaGraphSvg" class="graph-svg" role="region" aria-roledescription="interactive graph" aria-label="FoxSwarm dynamic agent constellation"></svg>
           <div id="graphEmptyNote" class="graph-empty-note hidden" role="status" aria-live="polite" aria-hidden="true" inert>
             <img id="graphEmptyMascot" class="graph-empty-mascot" alt="Sleeping fox">
             <p class="graph-empty-title">All agents are sleeping</p>
@@ -275,6 +280,7 @@
                     <img id="juryFinalImg" class="fr-img hidden" alt="Final render preview">
                     <span class="fr-zoom-pill" aria-hidden="true">Expand</span>
                   </button>
+                  <div id="juryFinalError" class="fr-media-box fr-error-box hidden" role="alert"></div>
                 </div>
                 <div id="juryChatShell" class="reveal-collapse reveal-collapse-chat" aria-hidden="true" inert>
                   <div class="reveal-collapse-inner">
@@ -302,6 +308,7 @@
             </div>
           </div>
         </div>
+        <section id="juryPreflightSection" class="jury-preflight-section hidden" aria-label="Preflight checks"></section>
         <div id="juryTimeline" class="timeline-list"></div>
         <section id="juryHistorySection" class="jury-history-section hidden" aria-label="Previous jury runs"></section>
       </section>
