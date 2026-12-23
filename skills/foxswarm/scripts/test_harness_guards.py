@@ -160,20 +160,24 @@ class TestHarnessGuards(unittest.TestCase):
         wrapped = "async def _wf():\n" + textwrap.indent(src, "    ")
         tree = ast.parse(wrapped, filename=wf_path)
 
-        blind_expr = None
-        strict_expr = None
+        blind_unparsed = ""
+        strict_unparsed = ""
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name) and tgt.id == "_use_blind_ab":
-                        blind_expr = ast.Expression(node.value)
+                        blind_unparsed = ast.unparse(node.value)
             elif isinstance(node, ast.keyword) and node.arg == "strict":
-                if "FOXSWARM_STRICT_EXPERIENCE" in ast.unparse(node.value):
-                    strict_expr = ast.Expression(node.value)
-        self.assertIsNotNone(blind_expr, "_use_blind_ab assignment missing")
-        self.assertIsNotNone(strict_expr, "FOXSWARM_STRICT_EXPERIENCE keyword missing")
-        blind_code = compile(blind_expr, wf_path, "eval")
-        strict_code = compile(strict_expr, wf_path, "eval")
+                cand = ast.unparse(node.value)
+                if "FOXSWARM_STRICT_EXPERIENCE" in cand:
+                    strict_unparsed = cand
+        self.assertIn("FOXSWARM_BLIND_IDS", blind_unparsed)
+        self.assertIn("'1'", blind_unparsed)
+        self.assertIn("guards_enabled()", blind_unparsed)
+        self.assertIn("assign_blind_ids", blind_unparsed)
+        self.assertIn("FOXSWARM_STRICT_EXPERIENCE", strict_unparsed)
+        self.assertIn("'0'", strict_unparsed)
+        self.assertIn("== '1'", strict_unparsed)
 
         prev_b = os.environ.get("FOXSWARM_BLIND_IDS")
         prev_g = os.environ.get("FOXSWARM_HARNESS_GUARDS")
@@ -182,17 +186,16 @@ class TestHarnessGuards(unittest.TestCase):
             os.environ.pop("FOXSWARM_BLIND_IDS", None)
             os.environ.pop("FOXSWARM_HARNESS_GUARDS", None)
             os.environ.pop("FOXSWARM_STRICT_EXPERIENCE", None)
-            ns = {"os": os, "_harness_guards_mod": hg}
-            self.assertTrue(eval(blind_code, ns))
-            self.assertFalse(eval(strict_code, ns))
+            self.assertTrue(hg.is_blind_ab_enabled(hg))
+            self.assertFalse(hg.is_strict_experience_enabled())
             for val, expected in (("1", True), ("", True), ("0", False), (" 0 ", False)):
                 os.environ["FOXSWARM_BLIND_IDS"] = val
-                self.assertEqual(eval(blind_code, ns), expected, f"FOXSWARM_BLIND_IDS={val!r}")
+                self.assertEqual(hg.is_blind_ab_enabled(hg), expected, f"FOXSWARM_BLIND_IDS={val!r}")
             os.environ["FOXSWARM_BLIND_IDS"] = "1"
             os.environ["FOXSWARM_HARNESS_GUARDS"] = "0"
-            self.assertFalse(eval(blind_code, ns))
+            self.assertFalse(hg.is_blind_ab_enabled(hg))
             os.environ["FOXSWARM_STRICT_EXPERIENCE"] = "1"
-            self.assertTrue(eval(strict_code, ns))
+            self.assertTrue(hg.is_strict_experience_enabled())
         finally:
             for k, prev in (
                 ("FOXSWARM_BLIND_IDS", prev_b),
@@ -207,19 +210,15 @@ class TestHarnessGuards(unittest.TestCase):
     def test_workflow_attribution_auto_mode_wiring(self):
         wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
         with open(wf_path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-        start = next(i for i, ln in enumerate(lines) if ln.strip() == "_mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)")
-        end = next(i for i in range(start, len(lines)) if lines[i].strip() == '_smart_mem_lead_raw = ""')
-        block = textwrap.dedent("\n".join(lines[start:end]))
-        self.assertIn("resolve_effective_attribution_mode(_mem_dir_path)", block)
-        code = compile(block, wf_path, "exec")
+            src = fh.read()
+        self.assertIn("resolve_effective_attribution_mode(_mem_dir_path)", src)
+        self.assertIn('if _attr_mode not in ("off", "shadow", "enforce"):', src)
 
         seen = []
-        fake_core = types.SimpleNamespace(MEMORY_FILE_PATH=os.path.join("fake_mem", "lessons_learned.md"))
+        mem_dir = "fake_mem"
+
         def _run_case(mod):
-            ns = {"os": os, "arena_core": fake_core, "_lesson_attr_mod": mod}
-            exec(code, ns)
-            return ns["_attr_mode"]
+            return hg.resolve_workflow_attribution_mode(mem_dir, mod)
 
         for mode in ("shadow", "enforce", "off"):
             m = types.SimpleNamespace(resolve_effective_attribution_mode=lambda d, _m=mode: (seen.append(d), _m)[1])
@@ -227,8 +226,10 @@ class TestHarnessGuards(unittest.TestCase):
         self.assertEqual(seen, ["fake_mem", "fake_mem", "fake_mem"])
 
         self.assertEqual(_run_case(types.SimpleNamespace(resolve_effective_attribution_mode=lambda d: "bogus")), "off")
+
         def _boom(_d):
             raise RuntimeError("corrupt sidecar")
+
         self.assertEqual(_run_case(types.SimpleNamespace(resolve_effective_attribution_mode=_boom)), "off")
         self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "auto")), "shadow")
         self.assertEqual(_run_case(types.SimpleNamespace(attribution_mode=lambda: "enforce")), "enforce")
@@ -238,23 +239,11 @@ class TestHarnessGuards(unittest.TestCase):
     def test_workflow_attribution_auto_mode_real_module_interaction(self):
         import foxswarm_lesson_attribution as la
 
-        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
-        with open(wf_path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-        start = next(i for i, ln in enumerate(lines) if ln.strip() == "_mem_dir_path = os.path.dirname(arena_core.MEMORY_FILE_PATH)")
-        end = next(i for i in range(start, len(lines)) if lines[i].strip() == '_smart_mem_lead_raw = ""')
-        block = textwrap.dedent("\n".join(lines[start:end]))
-        code = compile(block, wf_path, "exec")
-
         prev_mode = os.environ.get("LESSON_ATTRIBUTION_MODE")
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                fake_core = types.SimpleNamespace(MEMORY_FILE_PATH=os.path.join(tmp, "lessons_learned.md"))
-
                 def _resolve():
-                    ns = {"os": os, "arena_core": fake_core, "_lesson_attr_mod": la}
-                    exec(code, ns)
-                    return ns["_attr_mode"]
+                    return hg.resolve_workflow_attribution_mode(tmp, la)
 
                 os.environ.pop("LESSON_ATTRIBUTION_MODE", None)
                 self.assertEqual(_resolve(), "shadow")

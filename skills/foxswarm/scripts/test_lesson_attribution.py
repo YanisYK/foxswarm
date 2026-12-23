@@ -193,10 +193,20 @@ class TestAutoAttributionMode(unittest.TestCase):
             ev_path = os.path.join(idle_tmp, la.EVENTS_FILENAME)
             with open(ev_path, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps({"seq": 1, "type": "admit", "lesson": {
-                    "id": "L-idle", "cue": "c", "lesson": "l", "error_signature": "sig_i", "approved": True
+                    "id": "L-idle", "cue": "c", "lesson": "l", "error_signature": "sig_i", "approved": True,
+                    "source_run_id": "r0",
                 }}) + "\n")
-                fh.write(json.dumps({"seq": 41, "type": "inject", "task_id": "t41",
-                                     "run_id": "r41", "lesson_ids": ["L-other"]}) + "\n")
+                # 40 raw events sharing ONE task_id/run_id must NOT falsely quarantine L-idle
+                for s in range(2, 42):
+                    fh.write(json.dumps({"seq": s, "type": "inject", "task_id": "single_task",
+                                         "run_id": "single_run", "lesson_ids": ["L-other"]}) + "\n")
+            self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "shadow")
+
+            # 40 distinct task_id/run_id tasks DO quarantine L-idle and graduate auto mode to enforce
+            with open(ev_path, "a", encoding="utf-8") as fh:
+                for i in range(1, 41):
+                    fh.write(json.dumps({"seq": 41 + i, "type": "inject", "task_id": f"t_dist_{i}",
+                                         "run_id": f"r_dist_{i}", "lesson_ids": ["L-other"]}) + "\n")
             self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "enforce")
 
     def test_explicit_env_overrides_and_typo_fallback(self):
@@ -308,6 +318,65 @@ class TestAutoAttributionMode(unittest.TestCase):
             self.assertEqual(la.resolve_effective_attribution_mode(dir_mature), "enforce")
             st = la.rebuild_store(dir_mature)
             self.assertEqual(st["seq"], 5)
+
+    def test_idle_tasks_and_half_life_count_distinct_tasks_not_raw_events(self):
+        os.environ["LESSON_ATTRIBUTION_MODE"] = "enforce"
+        with tempfile.TemporaryDirectory() as tmp:
+            admitted = la.admit_lesson(
+                tmp,
+                {"domain": "code_strategy", "cue": "sync", "lesson": "verify sha256 on copy", "error_signature": "sig_c1"},
+                final_approved=True,
+                run_id="run_seed",
+            )
+            lid = admitted["id"]
+            for _ in range(3):
+                la.record_outcome(
+                    tmp, lid, cohort="applied", error_recurred=False, regression=False,
+                    isolated=True, outcome_class="prevented", task_id="run_seed", run_id="run_seed",
+                )
+            evs0 = la._read_events(os.path.join(tmp, la.EVENTS_FILENAME))
+            _, d0 = la._derive_state(evs0)
+            w_help_initial = d0[lid]["stats"]["w_help"]
+            self.assertEqual(d0[lid]["meta"]["status"], "active")
+            self.assertEqual(d0[lid]["stats"]["idle_tasks"], 0)
+
+            # Burst 50 raw events belonging to the SAME single new task/run -> idle_tasks must be 1, NOT 50
+            for _ in range(50):
+                la.record_injection(tmp, ["L-unrelated"], task_id="run_burst_1", run_id="run_burst_1")
+            evs_burst = la._read_events(os.path.join(tmp, la.EVENTS_FILENAME))
+            _, d_burst = la._derive_state(evs_burst)
+            self.assertEqual(d_burst[lid]["stats"]["idle_tasks"], 1)
+            self.assertEqual(d_burst[lid]["meta"]["status"], "active")
+            self.assertAlmostEqual(
+                d_burst[lid]["stats"]["w_help"],
+                w_help_initial * (0.5 ** (1.0 / la.HALF_LIFE_SEQ)),
+                places=6,
+            )
+
+            # Advance to 15 distinct subsequent tasks total (14 more) -> exact 0.5x half-life decay
+            for idx in range(2, 16):
+                la.record_injection(tmp, ["L-unrelated"], task_id=f"run_step_{idx}", run_id=f"run_step_{idx}")
+                la.record_outcome(
+                    tmp, "L-unrelated", cohort="applied", error_recurred=False, regression=False,
+                    isolated=True, outcome_class="neutral", task_id=f"run_step_{idx}", run_id=f"run_step_{idx}",
+                )
+            evs_15 = la._read_events(os.path.join(tmp, la.EVENTS_FILENAME))
+            _, d_15 = la._derive_state(evs_15)
+            self.assertEqual(d_15[lid]["stats"]["idle_tasks"], 15)
+            self.assertAlmostEqual(d_15[lid]["stats"]["w_help"], w_help_initial * 0.5, places=6)
+
+            # Advance to 20 distinct idle tasks -> probation; 40 distinct idle tasks -> quarantined
+            for idx in range(16, 21):
+                la.record_injection(tmp, ["L-unrelated"], task_id=f"run_step_{idx}", run_id=f"run_step_{idx}")
+            _, d_20 = la._derive_state(la._read_events(os.path.join(tmp, la.EVENTS_FILENAME)))
+            self.assertEqual(d_20[lid]["stats"]["idle_tasks"], 20)
+            self.assertEqual(d_20[lid]["meta"]["status"], "probation")
+
+            for idx in range(21, 41):
+                la.record_injection(tmp, ["L-unrelated"], task_id=f"run_step_{idx}", run_id=f"run_step_{idx}")
+            _, d_40 = la._derive_state(la._read_events(os.path.join(tmp, la.EVENTS_FILENAME)))
+            self.assertEqual(d_40[lid]["stats"]["idle_tasks"], 40)
+            self.assertEqual(d_40[lid]["meta"]["status"], "quarantined")
 
 
 if __name__ == "__main__":

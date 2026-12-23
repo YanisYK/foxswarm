@@ -1691,7 +1691,7 @@ def _extract_string_list_elements(expr: ast.expr) -> set[str]:
 
 
 def _detect_py_dynamic_mutation(node: ast.AST) -> bool:
-    """Detect globals()[...] / globals().update(...) / exec(...) at module scope."""
+    """Detect globals()[...] / globals().update(...) / dynamic code execution at module scope."""
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
             if isinstance(sub.func, ast.Name) and sub.func.id in ("exec", "setattr"):

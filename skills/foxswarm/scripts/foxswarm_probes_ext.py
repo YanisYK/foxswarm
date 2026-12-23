@@ -40,7 +40,7 @@ _TS_PROBE_EXTS = frozenset({".ts", ".tsx", ".mts", ".cts"})
 _MAX_CONFIG_FILES_DEFAULT = 20
 _MAX_CONFIG_FILE_BYTES = 512 * 1024
 _MAX_JS_FILES_DEFAULT = 20
-_MAX_JS_FILE_BYTES = 512 * 1024
+_MAX_JS_FILE_BYTES = 10 * 1024 * 1024
 _MAX_TS_CONFIGS = 3
 _MAX_TSC_TIMEOUT_S = 20.0
 _MAX_TSC_ERRORS = 12
@@ -135,9 +135,10 @@ _LINUX_FS_CUE_RE = re.compile(
 
 _NODE_ERR_LINE_RE = re.compile(r"^\s*(SyntaxError|ReferenceError|TypeError|Error)\s*:\s*(.+)$")
 _NODE_LOC_LINE_RE = re.compile(r":(\d+)\s*$")
+_ESM_SYNTAX_HINT_MAX_CHARS = 65536
 _ESM_SYNTAX_HINT_RE = re.compile(
-    r"(?m)^\s*(?:export\s+(?:default|const|let|var|function|async\s+function|class|\{|\*)"
-    r"|import\s+(?:[\w*{}\s,]+\s+from\s+[\"']|[\"']))"
+    r"(?m)^[ \t]*(?:export[ \t]+(?:default|const|let|var|function|async[ \t]+function|class|\{|\*)"
+    r"|import[ \t]+(?:[\w*{}, \t\r\n]{1,512}[ \t]+from[ \t]+[\"']|[\"']))"
 )
 _ESM_MODE_ERR_RE = re.compile(
     r"(?:cannot use import statement outside a module"
@@ -626,7 +627,10 @@ def probe_js_syntax_files(
 
         # Choose the highest-signal error message (if ESM syntax failed in CJS mode, report the .mjs parse error).
         chosen_stderr, chosen_stdout = orig_stderr, orig_stdout
-        if ".mjs" in alt_results and (_ESM_MODE_ERR_RE.search(orig_stderr) or _ESM_SYNTAX_HINT_RE.search(text_content)):
+        if ".mjs" in alt_results and (
+            _ESM_MODE_ERR_RE.search(orig_stderr)
+            or _ESM_SYNTAX_HINT_RE.search(text_content[:_ESM_SYNTAX_HINT_MAX_CHARS])
+        ):
             mjs_pr = alt_results[".mjs"]
             if mjs_pr.stderr or mjs_pr.stdout:
                 chosen_stderr, chosen_stdout = mjs_pr.stderr or "", mjs_pr.stdout or ""

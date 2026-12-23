@@ -183,11 +183,50 @@ def _write_store_atomic(store_path: str, store: dict) -> None:
 def _derive_state(events: list, as_of_seq=None):
     lessons = {}
     max_seq = 0
+    seen_task_keys = {}
+    run_to_task_idx = {}
+    task_counter = 0
     for ev in events:
+        if not isinstance(ev, dict):
+            continue
         seq = int(ev.get("seq", 0))
+        if as_of_seq is not None and seq > int(as_of_seq):
+            continue
         if seq > max_seq:
             max_seq = seq
         kind = ev.get("type")
+        tid = str(ev.get("task_id") or "").strip()
+        rid = str(ev.get("run_id") or "").strip()
+        if not rid and kind == "admit" and isinstance(ev.get("lesson"), dict):
+            rid = str(ev["lesson"].get("source_run_id") or "").strip()
+        if tid:
+            if tid in seen_task_keys:
+                ev_task_idx = seen_task_keys[tid]
+            elif rid and rid in run_to_task_idx:
+                ev_task_idx = run_to_task_idx[rid]
+                seen_task_keys[tid] = ev_task_idx
+            else:
+                task_counter += 1
+                seen_task_keys[tid] = task_counter
+                ev_task_idx = task_counter
+            if rid:
+                run_to_task_idx[rid] = ev_task_idx
+        elif rid:
+            if rid in seen_task_keys:
+                ev_task_idx = seen_task_keys[rid]
+            elif rid in run_to_task_idx:
+                ev_task_idx = run_to_task_idx[rid]
+            else:
+                task_counter += 1
+                seen_task_keys[rid] = task_counter
+                run_to_task_idx[rid] = task_counter
+                ev_task_idx = task_counter
+        elif kind in ("inject", "holdout"):
+            task_counter += 1
+            ev_task_idx = task_counter
+        else:
+            ev_task_idx = task_counter
+        obs_task_idx = max(ev_task_idx, task_counter)
         if kind == "admit":
             data = dict(ev.get("lesson") or {})
             lid = data.get("id")
@@ -236,6 +275,9 @@ def _derive_state(events: list, as_of_seq=None):
                 "harmed_count": 0,
                 "last_matched_seq": None,
                 "last_applied_seq": None,
+                "created_task_idx": ev_task_idx,
+                "last_matched_task_idx": None,
+                "last_applied_task_idx": None,
                 "override_reset": False,
                 "superseded_by": "",
             }
@@ -244,14 +286,18 @@ def _derive_state(events: list, as_of_seq=None):
                 if lid in lessons:
                     lessons[lid]["injected_count"] += 1
                     lessons[lid]["last_matched_seq"] = seq
+                    prev_m = lessons[lid]["last_matched_task_idx"]
+                    lessons[lid]["last_matched_task_idx"] = max(prev_m, obs_task_idx) if prev_m is not None else obs_task_idx
         elif kind == "holdout":
             for lid in ev.get("lesson_ids") or ():
                 if lid in lessons:
                     lessons[lid]["last_matched_seq"] = seq
+                    prev_m = lessons[lid]["last_matched_task_idx"]
+                    lessons[lid]["last_matched_task_idx"] = max(prev_m, obs_task_idx) if prev_m is not None else obs_task_idx
         elif kind == "outcome":
             lid = ev.get("lesson_id")
             if lid in lessons:
-                lessons[lid]["events"].append(ev)
+                lessons[lid]["events"].append((ev, obs_task_idx))
                 cls = ev.get("outcome_class")
                 if cls == "prevented":
                     lessons[lid]["helpful_count"] += 1
@@ -263,6 +309,8 @@ def _derive_state(events: list, as_of_seq=None):
                     lessons[lid]["evidence_count"] += 1
                 if ev.get("cohort") == "applied":
                     lessons[lid]["last_applied_seq"] = seq
+                    prev_a = lessons[lid]["last_applied_task_idx"]
+                    lessons[lid]["last_applied_task_idx"] = max(prev_a, obs_task_idx) if prev_a is not None else obs_task_idx
         elif kind == "override":
             lid = ev.get("lesson_id")
             if lid in lessons and ev.get("action") == "reset_candidate":
@@ -270,13 +318,15 @@ def _derive_state(events: list, as_of_seq=None):
                 lessons[lid]["events"] = []
 
     current_seq = int(as_of_seq) if as_of_seq is not None else max_seq
+    future_task_offset = max(0, current_seq - max_seq) if as_of_seq is not None else 0
+    current_task_idx = task_counter + future_task_offset
     derived = {}
     for lid, rec in lessons.items():
         w_help = w_miss = w_harm = 0.0
         n_isolated = n_isolated_harm = n_eligible = n_applied = n_holdout = 0
         app_fail = hol_fail = 0
-        for ev in rec["events"]:
-            dt = max(0, current_seq - int(ev.get("seq", current_seq)))
+        for ev, ev_tidx in rec["events"]:
+            dt = max(0, current_task_idx - int(ev_tidx))
             lam = 0.5 ** (dt / HALF_LIFE_SEQ)
             iso = bool(ev.get("isolated", False))
             cls = str(ev.get("outcome_class", "neutral"))
@@ -312,8 +362,13 @@ def _derive_state(events: list, as_of_seq=None):
         u_lcb = max(0.0, p_hat - 1.28 * math.sqrt(p_hat * (1.0 - p_hat) / (alpha + beta + 1.0)))
         h_hat = (w_harm + 0.5) / (w_help + w_miss + w_harm + 1.0)
         lift = ((hol_fail / n_holdout) - (app_fail / n_applied)) if (n_holdout > 0 and n_applied > 0) else None
-        last_ref = rec["last_matched_seq"] if rec["last_matched_seq"] is not None else rec["meta"]["created_seq"]
-        idle_tasks = max(0, current_seq - int(last_ref))
+        last_ref_task = (
+            rec["last_matched_task_idx"]
+            if rec["last_matched_task_idx"] is not None
+            else rec["created_task_idx"]
+        )
+        idle_tasks = max(0, current_task_idx - int(last_ref_task))
+        age_tasks = max(0, current_task_idx - int(rec["created_task_idx"]))
 
         # Quarantine MUST be evaluated before probation so severe harm never stops at probation.
         quarantined = (
@@ -345,7 +400,7 @@ def _derive_state(events: list, as_of_seq=None):
                          evidence_count=rec["evidence_count"], injected_count=rec["injected_count"],
                          helpful_count=rec["helpful_count"], harmed_count=rec["harmed_count"]),
             "stats": {"w_help": w_help, "w_miss": w_miss, "w_harm": w_harm, "u_lcb": u_lcb,
-                      "h_hat": h_hat, "lift": lift, "idle_tasks": idle_tasks,
+                      "h_hat": h_hat, "lift": lift, "idle_tasks": idle_tasks, "age_tasks": age_tasks,
                       "n_isolated": n_isolated, "n_applied": n_applied, "n_holdout": n_holdout},
         }
 
@@ -463,13 +518,14 @@ def record_injection(memory_dir, lesson_ids, *, task_id: str, run_id: str) -> li
 
 
 def record_outcome(memory_dir, lesson_id: str, *, cohort: str, error_recurred: bool, regression: bool,
-                   isolated: bool, outcome_class: str, n_coapplied: int = 1) -> None:
+                   isolated: bool, outcome_class: str, n_coapplied: int = 1,
+                   task_id: str = "", run_id: str = "") -> None:
     if attribution_mode() == "off":
         return
     events_path, store_path, lock_path, _ = _paths(memory_dir)
     with atomic_lockfile(lock_path):
         events = _read_events(events_path)
-        _append_event(events_path, {
+        ev_payload = {
             "type": "outcome",
             "lesson_id": str(lesson_id),
             "cohort": str(cohort),
@@ -478,7 +534,12 @@ def record_outcome(memory_dir, lesson_id: str, *, cohort: str, error_recurred: b
             "isolated": bool(isolated),
             "outcome_class": str(outcome_class),
             "n_coapplied": int(n_coapplied),
-        }, existing_events=events)
+        }
+        if str(task_id or "").strip():
+            ev_payload["task_id"] = str(task_id).strip()
+        if str(run_id or "").strip():
+            ev_payload["run_id"] = str(run_id).strip()
+        _append_event(events_path, ev_payload, existing_events=events)
         cur_seq, derived = _derive_state(events)
         _write_store_atomic(store_path, {"schema_version": "1.0", "seq": cur_seq,
                                          "lessons": [derived[k]["meta"] for k in sorted(derived)]})
@@ -564,7 +625,11 @@ def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: st
             is_universal = bool(m_tags & {"global", "general"}) or str(m.get("domain") or "").lower() in ("global", "general")
             if overlap <= 0.0 and studio_hit <= 0.0 and not is_universal:
                 continue
-        recency = 0.5 ** (max(0, cur_seq - int(m.get("created_seq", 0))) / HALF_LIFE_SEQ) if cur_seq else 0.5
+        age_tasks = (item.get("stats") or {}).get("age_tasks")
+        if age_tasks is not None:
+            recency = 0.5 ** (max(0, int(age_tasks)) / HALF_LIFE_SEQ)
+        else:
+            recency = 0.5 ** (max(0, cur_seq - int(m.get("created_seq", 0))) / HALF_LIFE_SEQ) if cur_seq else 0.5
         util = float((item.get("stats") or {}).get("u_lcb", 0.5))
         ev_score = min(1.0, float(m.get("evidence_count", 0)) / 5.0)
         score = 0.42 * overlap + 0.22 * studio_hit + 0.14 * recency + 0.12 * util + 0.10 * ev_score

@@ -278,6 +278,42 @@ def check_diversity_collapse(texts, *, threshold: float = 0.85) -> dict:
     return {"mean_line_jaccard": round(mean_sim, 4), "collapsed": mean_sim > float(threshold), "pairs": pairs}
 
 
+def is_blind_ab_enabled(guards_mod=None, env=None) -> bool:
+    """Return True when blind A..Z visual A/B IDs are active (default ON unless explicitly disabled)."""
+    e = os.environ if env is None else env
+    if str(e.get("FOXSWARM_BLIND_IDS", "1")).strip() == "0":
+        return False
+    mod = guards_mod
+    if mod is None:
+        return guards_enabled(env=e)
+    try:
+        enabled = mod.guards_enabled(env=e) if env is not None else mod.guards_enabled()
+    except TypeError:
+        enabled = mod.guards_enabled()
+    return bool(enabled and hasattr(mod, "assign_blind_ids"))
+
+
+def is_strict_experience_enabled(env=None) -> bool:
+    """Return True when FOXSWARM_STRICT_EXPERIENCE=1 enforces strict lesson admission."""
+    e = os.environ if env is None else env
+    return str(e.get("FOXSWARM_STRICT_EXPERIENCE", "0")).strip() == "1"
+
+
+def resolve_workflow_attribution_mode(mem_dir_path: str, lesson_attr_mod) -> str:
+    """Resolve effective attribution mode ('off' | 'shadow' | 'enforce') fail-closed for a memory dir."""
+    mode = "off"
+    if lesson_attr_mod is not None:
+        try:
+            if hasattr(lesson_attr_mod, "resolve_effective_attribution_mode"):
+                mode = lesson_attr_mod.resolve_effective_attribution_mode(mem_dir_path)
+            elif hasattr(lesson_attr_mod, "attribution_mode"):
+                raw = lesson_attr_mod.attribution_mode()
+                mode = "shadow" if raw == "auto" else raw
+        except Exception:
+            mode = "off"
+    return mode if mode in ("off", "shadow", "enforce") else "off"
+
+
 def parse_optional_score(val):
     """Parse an integer score in [0, 100]; return None for None/bool/NaN/non-numeric."""
     if val is None or isinstance(val, bool):

@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 
 # ---------------------------------------------------------------------------
 # SIBLING MODULE LOADER (CWD-INDEPENDENT VIA Path(__file__).resolve().parent)
@@ -3026,7 +3027,86 @@ def resolve_goal_update_payload(arg_goal_title="", arg_goal_subtitle="", directo
     return eff_title, eff_sub, None
 
 
-def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding=None, skip_grounding="auto", fast_start_enabled=False, raw_task=""):
+_LOCAL_GROUNDING_HOSTS = frozenset({
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "workspace",
+    "host.docker.internal",
+})
+_LOCAL_GROUNDING_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"')\]}`]+", re.IGNORECASE)
+_BARE_EXT_REF_RE = re.compile(r"(?<![a-z0-9._-])(?:arxiv\.org|github\.com)(?:/|\b)", re.IGNORECASE)
+
+
+def _is_local_or_workspace_url(url_str, workspace_repo_slugs=None):
+    try:
+        parsed = urllib.parse.urlparse(str(url_str or "").strip())
+    except ValueError:
+        return True
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in _LOCAL_GROUNDING_HOSTS or host.startswith("127.") or host.startswith("workspace."):
+        return True
+    if any(host.endswith(suf) for suf in _LOCAL_GROUNDING_HOST_SUFFIXES):
+        return True
+    if workspace_repo_slugs and host in ("github.com", "www.github.com"):
+        parts = [p for p in (parsed.path or "").strip("/").split("/") if p]
+        if len(parts) >= 2:
+            slug = f"{parts[0].lower()}/{parts[1].lower().removesuffix('.git')}"
+            if slug in workspace_repo_slugs:
+                return True
+    return False
+
+
+def _read_workspace_git_repo_slugs(work_dir):
+    if not work_dir or not os.path.isdir(work_dir):
+        return set()
+    cfg = os.path.join(work_dir, ".git", "config")
+    if not os.path.isfile(cfg):
+        return set()
+    slugs = set()
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read(16384)
+        for m in re.finditer(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:\s|$)", txt, re.IGNORECASE):
+            slugs.add(m.group(1).strip().lower())
+    except OSError:
+        pass
+    return slugs
+
+
+def _has_external_reference_url(raw_task, work_dir=None):
+    txt = str(raw_task or "")
+    if not txt:
+        return False
+    ws_slugs = _read_workspace_git_repo_slugs(work_dir)
+    stripped_parts = []
+    pos = 0
+    for m in _HTTP_URL_RE.finditer(txt):
+        stripped_parts.append(txt[pos : m.start()])
+        pos = m.end()
+        if not _is_local_or_workspace_url(m.group(0), workspace_repo_slugs=ws_slugs):
+            return True
+    stripped_parts.append(txt[pos:])
+    remainder = " ".join(stripped_parts)
+    for m in _BARE_EXT_REF_RE.finditer(remainder):
+        matched_end = m.end()
+        tail = remainder[m.start() : matched_end + 120]
+        if ws_slugs and tail.lower().startswith("github.com/"):
+            suffix_tokens = tail[len("github.com/") :].split()
+            if suffix_tokens:
+                after = suffix_tokens[0].strip("/.,;:)]}>'\"")
+                segs = [s for s in after.split("/") if s]
+                if len(segs) >= 2 and f"{segs[0].lower()}/{segs[1].lower().removesuffix('.git')}" in ws_slugs:
+                    continue
+        return True
+    return False
+
+
+def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding=None, skip_grounding="auto", fast_start_enabled=False, raw_task="", work_dir=None):
     """Resolve Stage 1 grounding flag for Fast-Start (skip_grounding='auto') and legacy runs."""
     if isinstance(skip_grounding, bool):
         return False if skip_grounding else (True if explicit_enable_grounding is None else bool(explicit_enable_grounding))
@@ -3038,7 +3118,7 @@ def resolve_grounding_enabled(preset_enable_grounding, explicit_enable_grounding
     if fast_start_enabled:
         if explicit_enable_grounding is True:
             return True
-        if raw_task and re.search(r"(?:https?://|arxiv\.org|github\.com)", str(raw_task), re.IGNORECASE):
+        if raw_task and _has_external_reference_url(raw_task, work_dir=work_dir):
             return explicit_enable_grounding is not False
         return False
     return bool(preset_enable_grounding) if explicit_enable_grounding is None else bool(explicit_enable_grounding)
@@ -3109,6 +3189,10 @@ _SCOPE_GENERIC_NON_PATHS = frozenset({
     "whole workspace", "entire project", "whole project", "none", "n/a", "na", "tbd", "todo",
 })
 _SCOPE_PURE_WILDCARD_RE = re.compile(r"^(?:\./)*[*?]+(?:/[*?.]+)*$")
+_SCOPE_SIMPLE_EXT_GLOB_RE = re.compile(
+    r"^(?P<dir>.+?)(?:/\*\*)?/[A-Za-z0-9._-]*\*(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})+$"
+)
+_IDE_UNINSTALL_EXE_RE = re.compile(r"^uninstall(?:[\s._-].*)?\.exe$", re.IGNORECASE)
 _SHARPEN_CONV_RE = re.compile(
     r"^(?:hey|hi|hello|salut|bonjour|coucou|yo|please|stp|svp|"
     r"can\s+you|could\s+you|would\s+you|peux[\s-]+tu|pourrais[\s-]+tu|est[\s-]+ce\s+que|"
@@ -3170,6 +3254,84 @@ def _split_scope_tokens(raw_scope):
     return out
 
 
+def is_ide_or_app_install_dir(dir_path):
+    """Return True when dir_path looks like an Electron/IDE install directory (app.asar or Uninstall *.exe)."""
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    try:
+        if os.path.isfile(os.path.join(dir_path, "resources", "app.asar")):
+            return True
+        for name in os.listdir(dir_path):
+            if _IDE_UNINSTALL_EXE_RE.match(name) and os.path.isfile(os.path.join(dir_path, name)):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _strip_scope_glob_tail(raw_token):
+    tok = strip_long_dashes(str(raw_token or "")).strip().strip("`'\" ").strip()
+    if not tok:
+        return ""
+    slash_tok = tok.replace("\\", "/")
+    m_glob = _SCOPE_SIMPLE_EXT_GLOB_RE.fullmatch(slash_tok)
+    if m_glob:
+        return m_glob.group("dir").rstrip("/")
+    return re.sub(r"(?:/\*\*|/\*)+$", "", slash_tok).rstrip("/")
+
+
+def resolve_effective_work_dir(explicit_work_dir=None, fallback_cwd=None, tracks=None):
+    """Resolve effective workspace directory: explicit work_dir > inferred owned_scope parent when cwd is an IDE install dir > cwd."""
+    if explicit_work_dir:
+        exp = os.path.abspath(os.path.expanduser(str(explicit_work_dir).strip()))
+        if os.path.isdir(exp):
+            return exp
+    base = os.path.abspath(str(fallback_cwd or os.getcwd()))
+    if not is_ide_or_app_install_dir(base) or not tracks:
+        return base
+
+    parent_dirs = []
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        for raw_tok in _split_scope_tokens(tr.get("owned_scope")):
+            cleaned = _strip_scope_glob_tail(raw_tok)
+            if not cleaned or any(ch in cleaned for ch in ("*", "?", "[", "]")):
+                continue
+            cand_os = cleaned.replace("/", os.sep)
+            if not os.path.isabs(cand_os):
+                continue
+            cur = os.path.abspath(cand_os)
+            if os.path.isfile(cur):
+                cur = os.path.dirname(cur)
+            else:
+                while cur and not os.path.isdir(cur):
+                    nxt = os.path.dirname(cur)
+                    if not nxt or nxt == cur:
+                        cur = ""
+                        break
+                    cur = nxt
+            if cur and os.path.isdir(cur) and not is_ide_or_app_install_dir(cur):
+                parent_dirs.append(cur)
+
+    if not parent_dirs:
+        return base
+    try:
+        common = os.path.commonpath(parent_dirs)
+    except ValueError:
+        return base
+    if os.path.isfile(common):
+        common = os.path.dirname(common)
+    if (
+        common
+        and os.path.isdir(common)
+        and os.path.dirname(common) != common
+        and not is_ide_or_app_install_dir(common)
+    ):
+        return common
+    return base
+
+
 def _normalize_scope_path(raw_token, cwd=None):
     tok = strip_long_dashes(str(raw_token or "")).strip().strip("`'\" ").strip()
     if not tok:
@@ -3179,7 +3341,11 @@ def _normalize_scope_path(raw_token, cwd=None):
     slash_tok = tok.replace("\\", "/")
     if _SCOPE_PURE_WILDCARD_RE.match(slash_tok):
         return None, "wildcard_only_scope"
-    stripped = re.sub(r"(?:/\*\*|/\*)+$", "", slash_tok).rstrip("/")
+    m_glob = _SCOPE_SIMPLE_EXT_GLOB_RE.fullmatch(slash_tok)
+    if m_glob:
+        stripped = m_glob.group("dir").rstrip("/")
+    else:
+        stripped = re.sub(r"(?:/\*\*|/\*)+$", "", slash_tok).rstrip("/")
     if not stripped or stripped in (".", "./"):
         return None, "root_or_wildcard_scope"
     if any(ch in stripped for ch in ("*", "?", "[", "]")):
@@ -4322,10 +4488,15 @@ def load_jury_notes(run_dir, statuses=None):
         if not isinstance(obj, dict):
             continue
         nid = str(obj.get("id") or "").strip() or f"note_{idx}"
-        if obj.get("deleted") is True:
+        if obj.get("deleted") is True or str(obj.get("status") or "").strip().lower() == "deleted":
             by_id.pop(nid, None)
             if nid in ordered_ids:
                 ordered_ids.remove(nid)
+            continue
+        if str(obj.get("type") or "").strip().lower() == "status_update":
+            raw_upd = str(obj.get("status") or "").strip().lower()
+            if nid in by_id and raw_upd in JURY_NOTE_STATUSES:
+                by_id[nid]["status"] = raw_upd
             continue
 
         raw_status = str(obj.get("status") or "queued").strip().lower()
@@ -4384,7 +4555,7 @@ def load_jury_notes(run_dir, statuses=None):
 
 
 def mark_jury_notes_status(run_dir, ids, status):
-    """Atomically update status for matching note IDs in <run_dir>/jury_notes.jsonl; return count updated."""
+    """Concurrency-safe append-only status_update writer for <run_dir>/jury_notes.jsonl; return count updated."""
     target_status = str(status or "").strip().lower()
     if target_status not in JURY_NOTE_STATUSES:
         raise ValueError(f"Invalid jury note status: {status!r}")
@@ -4400,54 +4571,87 @@ def mark_jury_notes_status(run_dir, ids, status):
     notes_path = os.path.join(str(run_dir), "jury_notes.jsonl")
     if not os.path.isfile(notes_path):
         return 0
-    try:
-        with open(notes_path, "r", encoding="utf-8-sig", errors="replace") as f:
-            raw_lines = f.readlines()
-    except OSError:
-        return 0
 
-    ordered_ids = []
-    records_by_id = {}
-    for idx, line in enumerate(raw_lines, start=1):
-        s = line.strip()
-        if not s:
-            continue
+    guards_mod = load_sibling_module("foxswarm_harness_guards")
+    lock_ctx_fn = getattr(guards_mod, "atomic_lockfile", None) if guards_mod is not None else None
+    lock_path = os.path.join(str(run_dir), ".jury_notes.lock")
+
+    def _do_mark():
+        if not os.path.isfile(notes_path):
+            return 0
         try:
-            obj = json.loads(s)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        nid = str(obj.get("id") or "").strip() or f"note_{idx}"
-        if obj.get("deleted") is True:
-            records_by_id.pop(nid, None)
-            if nid in ordered_ids:
-                ordered_ids.remove(nid)
-            continue
-        if nid not in records_by_id:
-            ordered_ids.append(nid)
-        records_by_id[nid] = obj
+            with open(notes_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                raw_lines = f.readlines()
+        except OSError:
+            return 0
 
-    updated = 0
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
-    for nid in ordered_ids:
-        rec = records_by_id[nid]
-        if nid in id_set:
-            cur_status = str(rec.get("status") or "queued").strip().lower()
-            if cur_status != target_status:
-                if not str(rec.get("id") or "").strip():
-                    rec["id"] = nid
-                rec["status"] = target_status
-                rec["updated_at"] = now_iso
-                updated += 1
+        ordered_ids = []
+        status_by_id = {}
+        for idx, line in enumerate(raw_lines, start=1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            nid = str(obj.get("id") or "").strip() or f"note_{idx}"
+            if obj.get("deleted") is True or str(obj.get("status") or "").strip().lower() == "deleted":
+                status_by_id.pop(nid, None)
+                if nid in ordered_ids:
+                    ordered_ids.remove(nid)
+                continue
+            raw_st = str(obj.get("status") or "").strip().lower()
+            if str(obj.get("type") or "").strip().lower() == "status_update":
+                if nid in status_by_id and raw_st in JURY_NOTE_STATUSES:
+                    status_by_id[nid] = raw_st
+                continue
+            st_val = raw_st if raw_st in JURY_NOTE_STATUSES else "queued"
+            if nid not in status_by_id:
+                ordered_ids.append(nid)
+            status_by_id[nid] = st_val
 
-    if updated == 0:
-        return 0
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+        append_records = []
+        for nid in ordered_ids:
+            if nid in id_set and status_by_id.get(nid) != target_status:
+                append_records.append({
+                    "id": nid,
+                    "type": "status_update",
+                    "status": target_status,
+                    "updated_at": now_iso,
+                })
+                status_by_id[nid] = target_status
 
-    final_records = [records_by_id[nid] for nid in ordered_ids]
-    serialized = "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in final_records) + "\n"
-    _atomic_write_text(notes_path, serialized)
-    return updated
+        if not append_records:
+            return 0
+
+        needs_leading_newline = False
+        try:
+            with open(notes_path, "rb") as bf:
+                bf.seek(0, os.SEEK_END)
+                if bf.tell() > 0:
+                    bf.seek(-1, os.SEEK_END)
+                    if bf.read(1) != b"\n":
+                        needs_leading_newline = True
+        except OSError:
+            pass
+
+        payload = (
+            ("\n" if needs_leading_newline else "")
+            + "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in append_records)
+            + "\n"
+        )
+        with open(notes_path, "a", encoding="utf-8", newline="\n") as af:
+            af.write(payload)
+        return len(append_records)
+
+    if callable(lock_ctx_fn):
+        with lock_ctx_fn(lock_path):
+            return _do_mark()
+    return _do_mark()
 
 
 def format_jury_notes_block(notes, include_resolved=False):
@@ -4617,6 +4821,7 @@ def is_greenfield_visual_task(task, work_dir=None):
     refactor_signals = (
         "refonte", "bug", "corrige", "fix", "audit", "optimis", "refactor",
         "repare", "migre", "nettoie", "deploi", "packaging", "backend", "sqlite", "api ",
+        "install", "setup", "upgrade", "resume", "finalize",
     )
     greenfield_signals = (
         "from scratch", "nouveau", "nouvelle", "cree un", "cree une", "creer un", "creer une",
@@ -6104,17 +6309,40 @@ def run_local_preflight_probes(
         checked_files.append(raw_p)
         if ext_low not in TEXT_SCAN_EXTS:
             continue
+        raw_norm_low = str(raw_p or "").replace("\\", "/").lower()
+        base_low = os.path.basename(raw_norm_low)
+        is_generated_bundle = (
+            base_low in _DIFF_SKIP_BASENAMES
+            or raw_norm_low.endswith((".min.js", ".min.css", ".bundle.js", ".bundle.mjs", ".map"))
+            or ext_low in (".html", ".htm")
+        )
+        is_real_code_source = (
+            not is_generated_bundle
+            and ext_low in (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+            and (fp is None or fp[2] <= 10 * 1024 * 1024)
+        )
+        if is_real_code_source:
+            if ext_low == ".py":
+                py_files_for_ruff.append((abs_p, fp))
+            elif ext_low in (".js", ".mjs", ".cjs"):
+                js_files_for_node.append((raw_p, abs_p, fp))
+            elif ext_low in (".ts", ".tsx", ".mts", ".cts"):
+                ts_files_for_tsc.append((raw_p, abs_p, fp))
         if fp is not None and fp[2] > 512 * 1024:
             skipped_oversized_text.append(raw_p)
+            if ext_low == ".py" and is_real_code_source:
+                try:
+                    with open(abs_p, "r", encoding="utf-8", errors="ignore") as f:
+                        ast.parse(f.read(), filename=abs_p)
+                except (SyntaxError, ValueError) as exc:
+                    lineno = getattr(exc, "lineno", None) or 1
+                    msg = getattr(exc, "msg", None) or str(exc)
+                    py_syntax_errors.append(f"{raw_p}:{lineno}: {str(msg)[:140]}")
+                except OSError:
+                    pass
             continue
-        if ext_low == ".py":
-            py_files_for_ruff.append((abs_p, fp))
-        elif ext_low in (".js", ".mjs", ".cjs"):
-            js_files_for_node.append((raw_p, abs_p, fp))
-        elif ext_low in (".toml", ".yml", ".yaml"):
+        if ext_low in (".toml", ".yml", ".yaml"):
             config_files_for_probe.append((raw_p, abs_p, fp))
-        elif ext_low in (".ts", ".tsx", ".mts", ".cts"):
-            ts_files_for_tsc.append((raw_p, abs_p, fp))
         if text_cache is not None and fp is not None and text_cache.get(fp) is True:
             by_probe["text_scan"]["hits"] += 1
             continue
@@ -7876,11 +8104,19 @@ def wait_for_quota_reset_sync(*args, **kwargs):
 # ---------------------------------------------------------------------------
 # NON-GIT FILE BACKUP & ROLLBACK (SAFE FALLBACK OUTSIDE GIT REPOS)
 # ---------------------------------------------------------------------------
+BACKUP_EXCLUDED_EXTS = frozenset({
+    ".pak", ".dll", ".exe", ".dat", ".asar", ".mp4", ".wav", ".mov",
+})
+BACKUP_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+
 def snapshot_workspace_inventory(work_dir, scopes=None, exclude_dirs=None, max_files=10000):
     """Capture bounded sorted list of existing files in work_dir (or scoped subpaths) for non-Git rollback."""
     if not work_dir or not os.path.isdir(work_dir):
         return []
     real_cwd = os.path.realpath(os.path.abspath(work_dir))
+    if not scopes and is_ide_or_app_install_dir(real_cwd):
+        return []
     excluded_real = []
     for ex in exclude_dirs or ():
         if ex:
@@ -7940,7 +8176,14 @@ def snapshot_workspace_inventory(work_dir, scopes=None, exclude_dirs=None, max_f
     return found
 
 
-def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50 * 1024 * 1024):
+def snapshot_workspace_files(
+    work_dir,
+    file_paths,
+    backup_dir,
+    max_file_bytes=50 * 1024 * 1024,
+    max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+    omitted_out=None,
+):
     """Save lightweight copies of touched files so Discard rollback works even outside Git repos."""
     saved = []
     if not file_paths or not backup_dir:
@@ -7948,6 +8191,7 @@ def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50
     os.makedirs(backup_dir, exist_ok=True)
     real_bak = os.path.realpath(os.path.abspath(backup_dir))
     seen = set()
+    total_bytes = 0
     for raw_p in file_paths:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p) or os.path.islink(abs_p):
@@ -7958,7 +8202,19 @@ def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50
             if key in seen or _path_within(real_bak, real_p):
                 continue
             seen.add(key)
-            if max_file_bytes and os.path.getsize(real_p) > max_file_bytes:
+            _, ext = os.path.splitext(real_p)
+            if ext.lower() in BACKUP_EXCLUDED_EXTS:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
+                continue
+            fsize = os.path.getsize(real_p)
+            if max_file_bytes and fsize > max_file_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
+                continue
+            if max_total_bytes and (total_bytes + fsize) > max_total_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_p)
                 continue
             try:
                 rel = os.path.relpath(real_p, work_dir)
@@ -7969,13 +8225,22 @@ def snapshot_workspace_files(work_dir, file_paths, backup_dir, max_file_bytes=50
             dst = os.path.join(backup_dir, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(real_p, dst)
+            total_bytes += fsize
             saved.append({"src": abs_p, "backup": dst})
         except (OSError, ValueError):
             continue
     return saved
 
 
-def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 1024 * 1024, exclude_dirs=None):
+def snapshot_owned_scopes_backup(
+    cwd,
+    paths,
+    backup_dir,
+    max_file_bytes=50 * 1024 * 1024,
+    exclude_dirs=None,
+    max_total_bytes=BACKUP_MAX_TOTAL_BYTES,
+    omitted_out=None,
+):
     """Snapshot existing files across concrete file/directory scopes into backup_dir for restore_workspace_files()."""
     saved = []
     if not cwd or not paths or not backup_dir or not os.path.isdir(cwd):
@@ -7991,6 +8256,7 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 102
             except OSError:
                 pass
     seen = set()
+    total_bytes = [0]
 
     def _is_excluded(abs_p):
         return any(_path_within(ex_d, abs_p) for ex_d in excluded_real)
@@ -8004,7 +8270,19 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 102
             return
         seen.add(key)
         try:
-            if max_file_bytes and os.path.getsize(real_f) > max_file_bytes:
+            _, ext = os.path.splitext(real_f)
+            if ext.lower() in BACKUP_EXCLUDED_EXTS:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
+                return
+            fsize = os.path.getsize(real_f)
+            if max_file_bytes and fsize > max_file_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
+                return
+            if max_total_bytes and (total_bytes[0] + fsize) > max_total_bytes:
+                if isinstance(omitted_out, list):
+                    omitted_out.append(real_f)
                 return
             rel = os.path.relpath(real_f, real_cwd)
             if rel.startswith(".."):
@@ -8012,6 +8290,7 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 102
             dst = os.path.join(backup_dir, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(real_f, dst)
+            total_bytes[0] += fsize
             saved.append({"src": real_f, "backup": dst})
         except (OSError, ValueError):
             return
@@ -8021,6 +8300,8 @@ def snapshot_owned_scopes_backup(cwd, paths, backup_dir, max_file_bytes=50 * 102
         cand = os.path.abspath(raw_os) if os.path.isabs(raw_os) else os.path.abspath(os.path.join(real_cwd, raw_os))
         real_cand = os.path.realpath(cand)
         if not _path_within(real_cwd, real_cand) or _is_excluded(real_cand):
+            continue
+        if real_cand == real_cwd and is_ide_or_app_install_dir(real_cwd):
             continue
         if os.path.isfile(real_cand):
             _backup_one(cand)
@@ -8060,11 +8341,18 @@ def restore_workspace_files(
     candidate_files=None,
     exclude_dirs=None,
     inventory_limit=10000,
+    omitted_files=None,
 ):
     """Restore backed-up files and delete newly created stray files when a baseline inventory is supplied."""
     ok = True
     real_cwd = os.path.realpath(os.path.abspath(work_dir)) if work_dir and os.path.isdir(work_dir) else None
     restored_norm = set()
+    omitted_norm = set()
+    for om in omitted_files or ():
+        if om:
+            abs_om = _resolve_workspace_file(om, real_cwd) if real_cwd else os.path.abspath(str(om))
+            if abs_om:
+                omitted_norm.add(os.path.normcase(os.path.realpath(abs_om)))
 
     for entry in saved_entries or []:
         if not isinstance(entry, dict):
@@ -8140,7 +8428,7 @@ def restore_workspace_files(
 
         for cur_f in to_inspect:
             k = os.path.normcase(os.path.realpath(cur_f))
-            if k in baseline_norm:
+            if k in baseline_norm or k in omitted_norm:
                 continue
             if not _path_within(real_cwd, os.path.realpath(cur_f)):
                 continue
@@ -8150,6 +8438,19 @@ def restore_workspace_files(
                     _prune_empty_parent_dirs(cur_f, real_cwd)
             except OSError:
                 ok = False
+
+    if omitted_norm:
+        # Partial backup: never report full rollback success if a touched/scoped file was omitted from backup.
+        touched_omitted = False
+        for raw_c in candidate_files or ():
+            abs_c = _resolve_workspace_file(raw_c, real_cwd) if real_cwd else os.path.abspath(str(raw_c))
+            if abs_c:
+                kc = os.path.normcase(os.path.realpath(abs_c))
+                if kc in omitted_norm and kc not in restored_norm:
+                    touched_omitted = True
+                    break
+        if touched_omitted or not (candidate_files or ()):
+            ok = False
 
     return ok
 
