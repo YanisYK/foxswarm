@@ -122,6 +122,14 @@
   syncHostTheme();
   _themeBooted = true;
   window.__ARENA_SYNC_THEME__ = syncHostTheme;
+  let _themeSyncTimer = 0;
+  function scheduleHostThemeSync() {
+    if (_themeSyncTimer) return;
+    _themeSyncTimer = setTimeout(() => {
+      _themeSyncTimer = 0;
+      syncHostTheme();
+    }, 50);
+  }
   const themeObserver = new MutationObserver((mutations) => {
     let shouldSync = false;
     for (const m of mutations) {
@@ -138,7 +146,7 @@
         }
       }
     }
-    if (shouldSync) syncHostTheme();
+    if (shouldSync) scheduleHostThemeSync();
   });
   themeObserver.observe(document.documentElement, {
     attributes: true,
@@ -229,11 +237,43 @@
     return '';
   }
 
-  function mascotMediaHtml(m, alt) {
-    if (m && m.videoSrc) {
-      return `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(alt)}"></video>`;
+  function isSafeMediaUrl(url, kind = 'any') {
+    if (typeof url !== 'string') return false;
+    const raw = url.trim();
+    if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+    const k = String(kind || 'any').toLowerCase();
+    if (/^(?:https?:|\/\/|javascript:|vbscript:|file:|ftp:|blob:)/i.test(raw)) {
+      return false;
     }
-    return `<img src="${esc(m?.src || '')}" alt="${esc(alt)}">`;
+    if (raw.startsWith('/')) {
+      if (raw.startsWith('//') || raw.includes('\\') || raw.includes('..')) return false;
+      if (/^\/api\/artifact(?:\?|$)/i.test(raw)) return true;
+      if (/^\/mascots\/[a-z0-9._-]+(?:\?[^\s#]*)?$/i.test(raw)) {
+        if (k === 'image') return /\.(?:webp|png|jpe?g|gif|avif)(?:\?|$)/i.test(raw);
+        if (k === 'video') return /\.(?:webm|mp4)(?:\?|$)/i.test(raw);
+        return /\.(?:webp|png|jpe?g|gif|avif|webm|mp4)(?:\?|$)/i.test(raw);
+      }
+      return false;
+    }
+    if (/^data:/i.test(raw)) {
+      if (/^data:image\/svg\+xml/i.test(raw)) return false;
+      const imgRe = /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|avif);base64,[a-z0-9+/=\s]+$/i;
+      const vidRe = /^data:video\/(?:mp4|webm|quicktime|ogg);base64,[a-z0-9+/=\s]+$/i;
+      if (k === 'image') return imgRe.test(raw);
+      if (k === 'video') return vidRe.test(raw);
+      return imgRe.test(raw) || vidRe.test(raw);
+    }
+    return false;
+  }
+
+  function mascotMediaHtml(m, alt, opts = {}) {
+    const allowVideo = opts.allowVideo !== false && !prefersReducedMotion();
+    const vid = m && typeof m.videoSrc === 'string' && isSafeMediaUrl(m.videoSrc, 'video') ? m.videoSrc : '';
+    const img = m && typeof m.src === 'string' && isSafeMediaUrl(m.src, 'image') ? m.src : '';
+    if (allowVideo && vid) {
+      return `<video src="${esc(vid)}" poster="${esc(img)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(alt)}"></video>`;
+    }
+    return `<img src="${esc(img)}" alt="${esc(alt)}">`;
   }
 
   if (!window.ArenaBridge) {
@@ -438,7 +478,7 @@
           cache: 'no-store',
         });
         const json = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(json?.error || `HTTP ${r.status}`);
+        if (!r.ok) throw new Error(json?.message || json?.error || `HTTP ${r.status}`);
         return json;
       },
       async deleteJuryNote(runIdOrPayload, maybeNoteId) {
@@ -457,7 +497,7 @@
           r = await httpFetch()('/api/jury-note/delete', { ...reqInit, method: 'POST' });
         }
         const json = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(json?.error || `HTTP ${r.status}`);
+        if (!r.ok) throw new Error(json?.message || json?.error || `HTTP ${r.status}`);
         return json;
       },
       async getPrefs() {
@@ -467,12 +507,17 @@
         return json?.prefs || null;
       },
       async setPrefs(patch = {}) {
-        const p = new URLSearchParams();
-        if (typeof patch.showSubagents === 'boolean') p.set('showSubagents', patch.showSubagents ? '1' : '0');
-        if (typeof patch.focusMode === 'boolean') p.set('focusMode', patch.focusMode ? '1' : '0');
-        if (typeof patch.hideInactive === 'boolean') p.set('hideInactive', patch.hideInactive ? '1' : '0');
-        if (patch.graphView === 'steps' || patch.graphView === 'network') p.set('graphView', patch.graphView);
-        const r = await httpFetch()(`/api/prefs?${p.toString()}`, { cache: 'no-store' });
+        const body = {};
+        if (typeof patch.showSubagents === 'boolean') body.showSubagents = patch.showSubagents;
+        if (typeof patch.focusMode === 'boolean') body.focusMode = patch.focusMode;
+        if (typeof patch.hideInactive === 'boolean') body.hideInactive = patch.hideInactive;
+        if (patch.graphView === 'steps' || patch.graphView === 'network') body.graphView = patch.graphView;
+        const r = await httpFetch()('/api/prefs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FoxSwarm-CSRF': '1' },
+          body: JSON.stringify(body),
+          cache: 'no-store',
+        });
         if (!r.ok) return null;
         const json = await r.json();
         return json?.prefs || null;
@@ -480,7 +525,13 @@
       subscribe(opts = {}, onEvent) {
         const cb = typeof opts === 'function' ? opts : onEvent;
         const o = typeof opts === 'function' ? {} : opts || {};
-        if (typeof EventSource !== 'function' || typeof cb !== 'function') return () => {};
+        if (
+          (typeof window !== 'undefined' && Boolean(window.sidecar)) ||
+          typeof EventSource !== 'function' ||
+          typeof cb !== 'function'
+        ) {
+          return () => {};
+        }
         const p = new URLSearchParams();
         if (o.runId) p.set('runId', String(o.runId).trim());
         if (o.convId) p.set('convId', String(o.convId).trim());
@@ -531,6 +582,7 @@
       canCallServerTools() {
         return false;
       },
+      isSafeMediaUrl,
     };
   }
 
@@ -613,7 +665,24 @@
     jurySending: false,
     juryDeletingIds: new Set(),
     lightboxOpen: false,
+    lightboxReturnFocusEl: null,
+    dirtyTabs: { overview: false, members: false, graph: false, jury: false },
+    tabFirstMount: { overview: true, members: true, graph: true, jury: true },
+    juryPreflightOpen: false,
+    lastJuryPreflightSig: '',
+    runSwitcherOpen: false,
+    userPinnedRunId: null,
+    lastAnnouncedRunStatus: '',
   };
+
+  let _lastAnnouncedMsg = '';
+  function announceStatus(msg) {
+    const el = $('liveAnnouncer');
+    const clean = stripLongDashes(String(msg || '').trim());
+    if (!el || !clean || clean === _lastAnnouncedMsg) return;
+    _lastAnnouncedMsg = clean;
+    el.textContent = clean;
+  }
 
   function prefersReducedMotion() {
     return Boolean(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -705,6 +774,7 @@
 
   function shortHeadline(snap) {
     if (snap?.status === 'cancelled') return 'Run cancelled';
+    if (snap?.status === 'failed') return 'Run failed';
     if (snap?.status === 'paused_quota') return 'Paused for quota reset';
     const raw = String(snap?.live_bar?.headline_fr || snap?.live_headline_fr || '').trim();
     if (!raw) return snap?.status === 'running' ? 'Running…' : snap?.status === 'done' ? 'Run completed' : 'Idle';
@@ -754,6 +824,10 @@
   function isNonJudgeMascotStage(r, st, rawSt) {
     if (
       rawSt.includes('compete') ||
+      rawSt.includes('focused') ||
+      rawSt.includes('single') ||
+      rawSt.includes('builder') ||
+      rawSt.includes('specialist') ||
       rawSt.includes('semi') ||
       rawSt.includes('synth') ||
       rawSt.includes('improve') ||
@@ -763,6 +837,9 @@
       rawSt === 'stage_0' ||
       st === 's0_init' ||
       st === 's1_director' ||
+      st === 's2_focused' ||
+      st === 's2_single' ||
+      st === 's2_builder' ||
       st === 'v4_2_tournoi' ||
       st === 's3_fusion_ab' ||
       st === 'v4_3_finale' ||
@@ -1079,12 +1156,12 @@
 
   function isAgentNeedsUser(ag, snap) {
     if (!ag || typeof ag !== 'object') return false;
-    if (snap?.status === 'cancelled' || snap?.status === 'paused_quota') return false;
+    if (snap?.status === 'cancelled' || snap?.status === 'failed' || snap?.status === 'paused_quota') return false;
     return Boolean(ag.needs_user);
   }
 
   function getNeedsUserCount(snap) {
-    if (!snap || typeof snap !== 'object' || snap.status === 'cancelled' || snap.status === 'paused_quota') return 0;
+    if (!snap || typeof snap !== 'object' || snap.status === 'cancelled' || snap.status === 'failed' || snap.status === 'paused_quota') return 0;
     const agents = Array.isArray(snap.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
     const counted = agents.filter((a) => Boolean(a.needs_user)).length;
     const reported = Number(snap.needs_user_count || 0);
@@ -1104,7 +1181,7 @@
 
   function isAgentActivelyRunning(ag, snap) {
     if (!ag) return false;
-    if (snap?.status === 'cancelled' || snap?.status === 'paused_quota') return false;
+    if (snap?.status === 'cancelled' || snap?.status === 'failed' || snap?.status === 'paused_quota') return false;
     return ag.status === 'running';
   }
 
@@ -1269,6 +1346,10 @@
     const detail = String(ag.detail_fr || '').trim();
     const summary = String(ag.summary_fr || '').trim();
     const liveAct = String(ag.live_action_fr || '').trim();
+    const errText = ag.status === 'error' ? stripLongDashes(String(ag.error || '').trim()) : '';
+    if (errText) {
+      return errText.length > 210 ? errText.slice(0, 209) + '…' : errText;
+    }
     const looksRawPathOrCmd = (s) =>
       /^[A-Za-z]:\\/.test(s) ||
       /^\/[a-z]/i.test(s) ||
@@ -1278,9 +1359,10 @@
       liveAct ||
       (!looksRawPathOrCmd(detail) && !isGenericWorking(detail) && detail ? detail : '') ||
       (!looksRawPathOrCmd(summary) && summary ? summary : '') ||
+      errText ||
       (!isGenericWorking(detail) ? detail : '') ||
       summary;
-    if (!chosen) return 'Completed its stage and handed off results.';
+    if (!chosen) return ag.status === 'error' ? 'Failed with an error.' : 'Completed its stage and handed off results.';
     const clean = chosen
       .replace(/^\[ARENA_TAG[^\]]*\]\s*/i, '')
       .replace(/^(APPROVE|REVISE|REJECT)\s*:\s*/i, '')
@@ -1354,8 +1436,13 @@
     state.openAgentId = ag.id;
     state.lastGroupsHtml = '';
     state.lastMembersHtml = '';
-    renderAgentGroups(state.snap);
-    renderMembersTab(state.snap);
+    if (state.tab === 'members') {
+      state.dirtyTabs.overview = true;
+      renderMembersTab(state.snap);
+    } else {
+      state.dirtyTabs.members = true;
+      renderAgentGroups(state.snap);
+    }
     requestAnimationFrame(() => {
       const scope = state.tab === 'members' ? $('membersRoot') : $('agentGroups');
       const wrap = scope?.querySelector(`[data-row-wrap="${CSS.escape(ag.id)}"]`);
@@ -1378,8 +1465,13 @@
     state.openAgentId = state.openAgentId === ag.id ? null : ag.id;
     state.lastGroupsHtml = '';
     state.lastMembersHtml = '';
-    renderAgentGroups(state.snap);
-    renderMembersTab(state.snap);
+    if (state.tab === 'members') {
+      state.dirtyTabs.overview = true;
+      renderMembersTab(state.snap);
+    } else {
+      state.dirtyTabs.members = true;
+      renderAgentGroups(state.snap);
+    }
   }
 
   async function hydrateInlinePreview(ag, container) {
@@ -1407,6 +1499,10 @@
                   : 'Done';
     const clkPart = agentClock(ag) ? ` · ${agentClock(ag)}` : '';
     const durPart = ag.duration_s ? ` · ${Math.round(ag.duration_s)}s` : '';
+    const rawErr = typeof ag.error === 'string' ? stripLongDashes(ag.error.trim()) : '';
+    const errHtml = rawErr
+      ? `<div class="drawer-error" role="note"><span class="drawer-error-label">Error</span><p class="drawer-error-text">${esc(rawErr)}</p></div>`
+      : '';
     const hasNative = Boolean(ag.conversation_id && window.ArenaBridge.canOpenNativeConversation());
     const footHtml = `
       <div class="drawer-foot">
@@ -1419,7 +1515,7 @@
     const tok = String(++state.previewSeq);
     const rid = state.snap.run_id;
     container.dataset.previewToken = tok;
-    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${footHtml}`;
+    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${errHtml}${footHtml}`;
 
     const cacheKey = `${rid}|${ag.id}|${ag.conversation_id || ''}`;
     let chat = state.chatCache.get(cacheKey);
@@ -1464,7 +1560,7 @@
       ? `<ul class="drawer-bullets">${bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>`
       : '';
 
-    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${bulletsHtml}${footHtml}`;
+    container.innerHTML = `<p class="drawer-mission">${esc(mission)}</p>${errHtml}${bulletsHtml}${footHtml}`;
   }
 
   const graphCtrl = window.ArenaGraph
@@ -1519,7 +1615,8 @@
 
     if (state.snap && subsChanged) {
       state.lastGroupsHtml = '';
-      renderAgentGroups(state.snap);
+      if (state.tab === 'overview') renderAgentGroups(state.snap);
+      else state.dirtyTabs.overview = true;
     }
   }
 
@@ -1579,10 +1676,11 @@
     }
   }
 
-  // Pause 30fps VP9-alpha mascot videos inside hidden tabs, closed Dynamic Island, or non-current crossfade layers
+  // Pause 30fps VP9-alpha mascot videos inside hidden tabs, closed Dynamic Island, non-current crossfade layers, or reduced motion
   function syncVisibleVideos() {
     const appVisible = !$('appShell')?.classList.contains('hidden');
     const islandOpen = Boolean($('focusIslandShell')?.classList.contains('is-open'));
+    const reduced = prefersReducedMotion();
     document.querySelectorAll('video').forEach((v) => {
       if (v.id === 'juryFinalVideo' || v.hasAttribute('controls')) {
         const panel = v.closest('.panel');
@@ -1594,6 +1692,10 @@
           !v.classList.contains('hidden') &&
           !v.closest('.hidden');
         if (!renderVisible && !v.paused) v.pause();
+        return;
+      }
+      if (reduced) {
+        if (!v.paused) v.pause();
         return;
       }
       const inIsland = Boolean(v.closest('#focusIslandShell'));
@@ -1668,29 +1770,48 @@
     if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
       activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
     }
+    if (state.snap) {
+      if (name === 'overview' && state.dirtyTabs.overview) {
+        state.dirtyTabs.overview = false;
+        const tabOpts = state.tabFirstMount.overview ? { instant: true } : {};
+        state.tabFirstMount.overview = false;
+        renderGoalCard(state.snap, tabOpts);
+        renderHero(state.snap, tabOpts);
+        renderAgentGroups(state.snap);
+      } else if (name === 'members' && state.dirtyTabs.members) {
+        state.dirtyTabs.members = false;
+        state.tabFirstMount.members = false;
+        renderMembersTab(state.snap);
+      } else if (name === 'graph' && graphCtrl) {
+        if (state.dirtyTabs.graph) {
+          state.dirtyTabs.graph = false;
+          state.tabFirstMount.graph = false;
+          graphCtrl.update(state.snap);
+        }
+        requestAnimationFrame(() => graphCtrl.resize());
+      } else if (name === 'jury') {
+        const fr = state.snap.final_render;
+        const frRev =
+          fr && fr.ready === true
+            ? String(fr.revision || fr.primary?.id || fr.primary?.name || 'ready').trim()
+            : '';
+        if (frRev && state.seenFinalRenderRev !== frRev) {
+          state.seenFinalRenderRev = frRev;
+          renderFocusIsland(state.snap);
+          applyFocusVisibility();
+        }
+        if (state.dirtyTabs.jury) {
+          state.dirtyTabs.jury = false;
+          const tabOpts = state.tabFirstMount.jury ? { instant: true } : {};
+          state.tabFirstMount.jury = false;
+          renderJury(state.snap, tabOpts);
+        }
+      }
+    }
     requestAnimationFrame(() => {
       updateTabIndicator(false);
       syncVisibleVideos();
     });
-    if (name === 'members' && state.snap) {
-      renderMembersTab(state.snap);
-    }
-    if (name === 'graph' && graphCtrl && state.snap) {
-      requestAnimationFrame(() => graphCtrl.resize());
-    }
-    if (name === 'jury' && state.snap) {
-      const fr = state.snap.final_render;
-      const frRev =
-        fr && fr.ready === true
-          ? String(fr.revision || fr.primary?.id || fr.primary?.name || 'ready').trim()
-          : '';
-      if (frRev && state.seenFinalRenderRev !== frRev) {
-        state.seenFinalRenderRev = frRev;
-        renderFocusIsland(state.snap);
-        applyFocusVisibility();
-      }
-      requestAnimationFrame(() => renderJury(state.snap));
-    }
   }
 
   function resetRunScopedState(nextRunId = null) {
@@ -1702,7 +1823,13 @@
     state.lastMembersHtml = '';
     state.lastMembersStructSig = '';
     state.lastJuryHistorySig = '';
+    state.lastJuryPreflightSig = '';
+    state.juryPreflightOpen = false;
     state.lastJuryCurveHtml = '';
+    state.dirtyTabs = { overview: true, members: true, graph: true, jury: true };
+    state.tabFirstMount = { overview: true, members: true, graph: true, jury: true };
+    state.lastAnnouncedRunStatus = '';
+    closeRunSwitcher(false);
     if ($('juryCurveCard')?.dataset) delete $('juryCurveCard').dataset.juryScopeKey;
     $('juryCurveCard')?.classList.remove('is-pending', 'is-scored', 'is-settling');
     if ($('juryTimeline')?.dataset) delete $('juryTimeline').dataset.tlMode;
@@ -2151,8 +2278,9 @@
     };
 
     const allAgents = Array.isArray(snap?.agents) ? snap.agents.filter((a) => a && !a.is_planned) : [];
-    const needsUserAgents = snap?.status === 'cancelled' ? [] : allAgents.filter((a) => Boolean(a.needs_user));
-    const runningAgents = snap?.status === 'cancelled' ? [] : allAgents.filter((a) => a.status === 'running');
+    const stoppedRun = snap?.status === 'cancelled' || snap?.status === 'failed';
+    const needsUserAgents = stoppedRun ? [] : allAgents.filter((a) => Boolean(a.needs_user));
+    const runningAgents = stoppedRun ? [] : allAgents.filter((a) => a.status === 'running');
     const runningSubs = runningAgents.filter((a) => a.id !== 'live_lead' && a.raw_stage !== 'coordinator');
 
     let activeAg = null;
@@ -2181,19 +2309,19 @@
 
     const reportedNeeds = Number(snap?.needs_user_count || 0);
     const needsUserCount =
-      snap?.status === 'cancelled'
+      stoppedRun
         ? 0
         : Math.max(
             needsUserAgents.length,
             Number.isFinite(reportedNeeds) && reportedNeeds > 0 ? Math.floor(reportedNeeds) : 0
           );
-    const needsUser = Boolean(snap?.status !== 'cancelled' && activeAg && activeAg.needs_user);
+    const needsUser = Boolean(!stoppedRun && activeAg && activeAg.needs_user);
     const needsUserReason = needsUser ? cleanCopy(activeAg?.needs_user_reason, 72) : '';
 
     const reportedActive = Number(snap?.live_bar?.active_agents_count || 0);
     const isLive = Boolean(
       snap &&
-        snap.status !== 'cancelled' &&
+        !stoppedRun &&
         (needsUserCount > 0 || snap.status === 'running' || runningAgents.length > 0)
     );
     const fr = snap?.final_render && typeof snap.final_render === 'object' ? snap.final_render : null;
@@ -2270,6 +2398,8 @@
     let stageLabel = 'Idle';
     if (snap?.status === 'cancelled') {
       stageLabel = 'Cancelled';
+    } else if (snap?.status === 'failed') {
+      stageLabel = 'Failed';
     } else if (needsUser) {
       stageLabel = 'Needs you';
     } else if (isLive) {
@@ -2292,6 +2422,16 @@
           rLow.includes('synthesiz')
         ) {
           stageLabel = 'Champion';
+        } else if (
+          rawSt.includes('stage_2_focused') ||
+          rawSt.includes('stage_2_single') ||
+          rawSt.includes('stage_2_builder') ||
+          rawSt.includes('stage_2_specialist') ||
+          stId === 's2_focused' ||
+          stId === 's2_single' ||
+          stId === 's2_builder'
+        ) {
+          stageLabel = 'Focused';
         } else if (rawSt === 'subagent' || rawSt === 'subagent_pending') {
           stageLabel = 'Sub-agent';
         } else if (rawSt.includes('stage_2_compete') || stId === 's2_tournoi' || stId === 'v4_2_tournoi' || /^[wv]\d+\s*·/.test(rLow)) {
@@ -2334,6 +2474,8 @@
     let title = '';
     if (snap?.status === 'cancelled') {
       title = 'Run cancelled';
+    } else if (snap?.status === 'failed') {
+      title = 'Run failed';
     } else if (needsUser) {
       title = needsUserReason || 'Action needed';
     } else if (rawLiveAct && !isGenericAction(rawLiveAct)) {
@@ -3026,6 +3168,7 @@
     const isPausedQuota = state.snap.status === 'paused_quota';
     const isLiveNow =
       state.snap.status !== 'cancelled' &&
+      state.snap.status !== 'failed' &&
       (isPausedQuota || needsUserCount > 0 || state.snap.status === 'running' || runningAgents.length > 0);
     setFocusIslandOpen(isLiveNow);
     syncQuotaEtaTimer();
@@ -3170,6 +3313,13 @@
       }
     }
 
+    if (payload.isLive) {
+      if (payload.pausedQuota) announceStatus('FoxSwarm paused for quota reset.');
+      else if (payload.needsUser) announceStatus(`${payload.role} needs your input: ${payload.actionTitle}`);
+      else if (payload.renderReady) announceStatus('Final render ready in Jury tab.');
+      else if (payload.actionTitle) announceStatus(`${payload.role}: ${payload.actionTitle}`);
+    }
+
     syncVisibleVideos();
   }
 
@@ -3277,8 +3427,13 @@
     state.lastGroupsHtml = '';
     state.lastMembersHtml = '';
     if (state.snap) {
-      renderAgentGroups(state.snap);
-      renderMembersTab(state.snap);
+      if (state.tab === 'members') {
+        state.dirtyTabs.overview = true;
+        renderMembersTab(state.snap);
+      } else {
+        state.dirtyTabs.members = true;
+        renderAgentGroups(state.snap);
+      }
     }
     requestAnimationFrame(() => {
       const scope = state.tab === 'members' ? $('membersRoot') : $('agentGroups');
@@ -3507,15 +3662,195 @@
   });
 
   // -------------------------------------------------------------------------
-  // HEADER (STATIC SWARM TITLE + LIVE STATUS PILL)
+  // HEADER (STATIC SWARM TITLE IN SIDECAR + GLOBAL MCP APP RUN SWITCHER + LIVE STATUS PILL)
   // -------------------------------------------------------------------------
+  function canShowGlobalRunSwitcher() {
+    const mode = typeof window.ArenaBridge?.getMode === 'function' ? window.ArenaBridge.getMode() : 'http';
+    if (mode !== 'mcp-app') return false;
+    if (typeof window !== 'undefined' && Boolean(window.sidecar)) return false;
+    const cid = currentConversationId() || String(state.convId || '').trim();
+    if (isStrictConversationScope(cid)) return false;
+    return Array.isArray(state.runs) && state.runs.length > 1;
+  }
+
+  function closeRunSwitcher(restoreFocus = false) {
+    const wasOpen = state.runSwitcherOpen;
+    state.runSwitcherOpen = false;
+    const pop = $('runSwitcherPopover');
+    if (pop) {
+      pop.classList.add('hidden');
+      pop.hidden = true;
+      pop.innerHTML = '';
+    }
+    const btn = $('runSwitcherBtn');
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'false');
+      btn.removeAttribute('aria-controls');
+      if (wasOpen && restoreFocus) {
+        btn.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function renderRunSwitcherPopover() {
+    const pop = $('runSwitcherPopover');
+    if (!pop) return;
+    if (!state.runSwitcherOpen || !canShowGlobalRunSwitcher()) {
+      pop.classList.add('hidden');
+      pop.hidden = true;
+      pop.innerHTML = '';
+      return;
+    }
+    const itemsHtml = state.runs
+      .map((r) => {
+        const rid = String(r?.run_id || '');
+        if (!rid) return '';
+        const isCurrent = rid === state.runId;
+        const st = String(r?.status || '').toLowerCase();
+        const dotCls =
+          st === 'running'
+            ? 'is-running'
+            : st === 'done'
+              ? 'is-done'
+              : st === 'paused_quota'
+                ? 'is-paused-quota'
+                : st === 'failed'
+                  ? 'is-failed'
+                  : st === 'cancelled'
+                    ? 'is-cancelled'
+                    : '';
+        const title = displayChatTitle(null, r) || cleanTitle(r?.raw_task || rid);
+        const scoreNum =
+          r?.best_min_score != null && r.best_min_score !== '' && Number.isFinite(Number(r.best_min_score))
+            ? Math.round(Number(r.best_min_score))
+            : null;
+        const target = Number(r?.target_score || 93);
+        const scoreTone = scoreNum == null ? '' : scoreNum >= target ? 'ok' : scoreNum >= 78 ? 'warn' : 'bad';
+        const execMode = String(r?.execution_mode || '').toLowerCase();
+        const modeText =
+          execMode === 'focused'
+            ? 'Focused'
+            : execMode === 'parallel_builders' || execMode === 'parallel' || execMode === 'full'
+              ? 'Parallel'
+              : r?.is_continuous_chat
+                ? 'Continuous'
+                : '';
+        const tsText = formatHistoryTimestamp(r?.updated_at || r?.finished_at || r?.started_at || r?.mtimeMs);
+        return `
+          <button type="button" class="run-switcher-item" role="option" aria-selected="${String(isCurrent)}" data-global-run-id="${esc(rid)}">
+            <span class="run-switcher-dot ${dotCls}" aria-hidden="true"></span>
+            <span class="run-switcher-main">
+              <span class="run-switcher-name">${esc(title)}</span>
+              <span class="run-switcher-meta">
+                ${modeText ? `<span class="run-switcher-mode">${esc(modeText)}</span>` : ''}
+                ${tsText ? `<span class="run-switcher-time tnum">${esc(tsText)}</span>` : ''}
+              </span>
+            </span>
+            <span class="run-switcher-right">
+              ${scoreNum != null ? `<span class="run-switcher-score ${scoreTone} tnum">${scoreNum}/100</span>` : ''}
+            </span>
+          </button>
+        `;
+      })
+      .join('');
+    pop.innerHTML = itemsHtml;
+    pop.classList.remove('hidden');
+    pop.hidden = false;
+  }
+
+  function toggleRunSwitcher(focusTarget = 'selected') {
+    if (!canShowGlobalRunSwitcher()) {
+      closeRunSwitcher(false);
+      return;
+    }
+    if (state.runSwitcherOpen) {
+      closeRunSwitcher(true);
+      return;
+    }
+    state.runSwitcherOpen = true;
+    const btn = $('runSwitcherBtn');
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'true');
+      btn.setAttribute('aria-controls', 'runSwitcherPopover');
+    }
+    renderRunSwitcherPopover();
+    requestAnimationFrame(() => {
+      const pop = $('runSwitcherPopover');
+      if (!pop || pop.classList.contains('hidden')) return;
+      const target =
+        focusTarget === 'first'
+          ? pop.querySelector('.run-switcher-item')
+          : pop.querySelector('.run-switcher-item[aria-selected="true"]') || pop.querySelector('.run-switcher-item');
+      target?.focus?.({ preventScroll: true });
+    });
+  }
+
+  function selectGlobalRun(nextRunId) {
+    const rid = String(nextRunId || '').trim();
+    closeRunSwitcher(true);
+    if (!rid || rid === state.runId) return;
+    const picked = state.runs.find((r) => r && r.run_id === rid) || null;
+    state.userPinnedRunId = rid;
+    resetRunScopedState(rid);
+    announceStatus(`Switched to run: ${displayChatTitle(null, picked) || rid}`);
+    refresh(true);
+  }
+
   function renderHeader(snap) {
     const curRun = state.runs.find((r) => r.run_id === state.runId) || null;
     const fullTitle = displayChatTitle(snap, curRun) || 'FoxSwarm Session';
     const titleEl = $('sessionTitle');
+    const showSwitcher = canShowGlobalRunSwitcher();
     if (titleEl) {
-      if (titleEl.textContent !== fullTitle) titleEl.textContent = fullTitle;
-      if (titleEl.title !== fullTitle) titleEl.title = fullTitle;
+      if (showSwitcher) {
+        titleEl.classList.add('is-switcher');
+        let btn = $('runSwitcherBtn');
+        if (!btn || !titleEl.contains(btn)) {
+          titleEl.innerHTML = `
+            <button type="button" id="runSwitcherBtn" class="run-switcher-btn" aria-expanded="${String(state.runSwitcherOpen)}"${state.runSwitcherOpen ? ' aria-controls="runSwitcherPopover"' : ''}>
+              <span class="run-switcher-title">${esc(fullTitle)}</span>
+              <svg class="run-switcher-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M4.5 6.5 8 10l3.5-3.5"/>
+              </svg>
+            </button>
+          `;
+          btn = $('runSwitcherBtn');
+        } else {
+          const span = btn.querySelector('.run-switcher-title');
+          if (span && span.textContent !== fullTitle) span.textContent = fullTitle;
+          btn.setAttribute('aria-expanded', String(state.runSwitcherOpen));
+          if (state.runSwitcherOpen) btn.setAttribute('aria-controls', 'runSwitcherPopover');
+          else btn.removeAttribute('aria-controls');
+        }
+        if (btn && btn.title !== fullTitle) btn.title = fullTitle;
+        if (titleEl.title !== fullTitle) titleEl.title = fullTitle;
+        if (state.runSwitcherOpen) renderRunSwitcherPopover();
+      } else {
+        if (titleEl.classList.contains('is-switcher')) {
+          titleEl.classList.remove('is-switcher');
+          titleEl.textContent = fullTitle;
+        } else if (titleEl.textContent !== fullTitle) {
+          titleEl.textContent = fullTitle;
+        }
+        if (titleEl.title !== fullTitle) titleEl.title = fullTitle;
+        if (state.runSwitcherOpen) closeRunSwitcher(false);
+      }
+    }
+
+    const modeBadgeEl = $('modeBadge');
+    if (modeBadgeEl) {
+      const isFocusedMode = String(snap?.execution_mode || '').toLowerCase() === 'focused';
+      modeBadgeEl.classList.toggle('hidden', !isFocusedMode);
+      modeBadgeEl.setAttribute('aria-hidden', String(!isFocusedMode));
+      if (isFocusedMode) {
+        if (modeBadgeEl.textContent !== 'Focused') modeBadgeEl.textContent = 'Focused';
+        modeBadgeEl.dataset.executionMode = 'focused';
+        modeBadgeEl.title = 'Focused single-specialist execution mode';
+      } else {
+        if (modeBadgeEl.textContent) modeBadgeEl.textContent = '';
+        delete modeBadgeEl.dataset.executionMode;
+        modeBadgeEl.removeAttribute('title');
+      }
     }
 
     const stEl = $('liveStatus');
@@ -3524,6 +3859,7 @@
     stEl.classList.toggle('is-paused-quota', st === 'paused_quota');
     stEl.classList.toggle('is-done', st === 'done');
     stEl.classList.toggle('is-cancelled', st === 'cancelled');
+    stEl.classList.toggle('is-failed', st === 'failed');
     const nextLiveLbl =
       st === 'running'
         ? 'Live'
@@ -3533,9 +3869,21 @@
             ? 'Done'
             : st === 'cancelled'
               ? 'Cancelled'
-              : 'Idle';
+              : st === 'failed'
+                ? 'Failed'
+                : 'Idle';
     const liveLblEl = $('liveLabel');
     if (liveLblEl && liveLblEl.textContent !== nextLiveLbl) liveLblEl.textContent = nextLiveLbl;
+    if (st && st !== state.lastAnnouncedRunStatus) {
+      const prevSt = state.lastAnnouncedRunStatus;
+      state.lastAnnouncedRunStatus = st;
+      if (prevSt) {
+        if (st === 'done') announceStatus('FoxSwarm run completed.');
+        else if (st === 'failed') announceStatus('FoxSwarm run failed.');
+        else if (st === 'cancelled') announceStatus('FoxSwarm run cancelled.');
+        else if (st === 'paused_quota') announceStatus('FoxSwarm run paused for quota reset.');
+      }
+    }
 
     const realAgents = (snap.agents || []).filter((a) => a && !a.is_planned);
     const membersCountEl = $('membersTabCount');
@@ -3613,7 +3961,18 @@
     builders: 'builders',
     tracks: 'builders',
     compete: 'builders',
+    focused: 'builders',
+    single: 'builders',
+    builder: 'builders',
+    specialist: 'builders',
     stage_2_compete: 'builders',
+    stage_2_focused: 'builders',
+    stage_2_single: 'builders',
+    stage_2_builder: 'builders',
+    stage_2_specialist: 'builders',
+    s2_focused: 'builders',
+    s2_single: 'builders',
+    s2_builder: 'builders',
     groups: 'groups',
     semi: 'groups',
     group_synth: 'groups',
@@ -3866,7 +4225,7 @@
     }
 
     if (
-      /stage_2_compete|s2_tournoi|v4_2_tournoi|planned_track_/.test(tStageLow + ' ' + tId + ' ' + aStage) ||
+      /stage_2_compete|stage_2_focused|stage_2_single|stage_2_builder|stage_2_specialist|s2_tournoi|s2_focused|s2_single|s2_builder|v4_2_tournoi|planned_track_/.test(tStageLow + ' ' + tId + ' ' + aStage) ||
       /^[wv]\d+\s*\u00b7/.test(tRole.trim()) ||
       /^[wv]\d+\s*\u00b7/.test(tTitle.trim()) ||
       /^[wv]\d+\s*\u00b7/.test(aRole.trim())
@@ -3896,7 +4255,7 @@
     if (/\bjuge\b|\bjudge\b|\bjury\b|avocat|diable|\bdevil\b|\badvocate\b|world benchmark|benchmark mondial|\bverdict\b|\baudit\b/.test(tText)) {
       return 'jury';
     }
-    if (/\bbuilder\b|\btrack\b|\bpiste\b|sub-?agent|parallel module/.test(tText) || /compete|tournoi|subagent/.test(tStageLow)) {
+    if (/\bbuilder\b|\btrack\b|\bpiste\b|\bspecialist\b|\bfocused\b|sub-?agent|parallel module/.test(tText) || /compete|tournoi|subagent|focused|builder|specialist|single/.test(tStageLow)) {
       return 'builders';
     }
     if (/directeur|director|orchestr|routeur|\brouter\b|d\u00e9tecteur|detecteur|studios|\bground(?:ing)?\b|ancrage|research|r\u00e9f\u00e9rence|reference|sharpen|aff\u00fbt|affut|\bbrief\b|\bplan\b|preflight|architect/.test(tText)) {
@@ -4260,7 +4619,7 @@
     return '';
   }
 
-  function renderAgentRow(ag, snap) {
+  function renderAgentRow(ag, snap, opts = {}) {
     const needsUser = isAgentNeedsUser(ag, snap);
     const sleeping = isAgentSleeping(ag, snap);
     const isWorking = isAgentActivelyRunning(ag, snap);
@@ -4323,27 +4682,30 @@
           ? '<span class="row-dot error"></span>'
           : '';
 
+    const drawerId = `drawer-${ag.id}`;
     return `
       <div class="agent-row-wrap" data-row-wrap="${esc(ag.id)}">
-        <div class="agent-row ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
-          <span class="row-tile ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
-            ${mascotMediaHtml(m, m.shortRole)}
-            ${rowDotHtml}
-          </span>
-          <span class="row-main">
-            <span class="row-name-line">
-              <span class="row-name">${esc(displayName)}</span>
-              ${needsBadgeHtml}
-              ${recoveryTagHtml}
+        <div class="agent-row ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}${openLinkHtml ? ' has-link' : ''}">
+          <button type="button" class="agent-row-toggle" aria-expanded="${String(isOpen)}"${isOpen ? ` aria-controls="${esc(drawerId)}"` : ''} data-click-agent="${esc(ag.id)}">
+            <span class="row-tile ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
+              ${mascotMediaHtml(m, m.shortRole, opts)}
+              ${rowDotHtml}
             </span>
-            <span class="row-line${isWorking ? ' is-shimmer' : ''}">${esc(line)}</span>
-            ${openLinkHtml}
-          </span>
-          <span class="row-right">
-            ${rightMetaHtml}
-          </span>
+            <span class="row-main">
+              <span class="row-name-line">
+                <span class="row-name">${esc(displayName)}</span>
+                ${needsBadgeHtml}
+                ${recoveryTagHtml}
+              </span>
+              <span class="row-line${isWorking ? ' is-shimmer' : ''}">${esc(line)}</span>
+            </span>
+            <span class="row-right">
+              ${rightMetaHtml}
+            </span>
+          </button>
+          ${openLinkHtml ? `<div class="row-actions">${openLinkHtml}</div>` : ''}
         </div>
-        ${isOpen ? `<div class="row-drawer" id="drawer-${esc(ag.id)}"><div class="card-sub">Loading summary…</div></div>` : ''}
+        ${isOpen ? `<div class="row-drawer" id="${esc(drawerId)}"><div class="card-sub">Loading summary…</div></div>` : ''}
       </div>
     `;
   }
@@ -4363,8 +4725,15 @@
       const r = String(a.role || '').toLowerCase();
       return (
         rawSt.includes('stage_2_compete') ||
+        rawSt.includes('stage_2_focused') ||
+        rawSt.includes('stage_2_single') ||
+        rawSt.includes('stage_2_builder') ||
+        rawSt.includes('stage_2_specialist') ||
         rawSt.includes('stage_2_semi') ||
         stId === 's2_tournoi' ||
+        stId === 's2_focused' ||
+        stId === 's2_single' ||
+        stId === 's2_builder' ||
         stId === 'v4_2_tournoi' ||
         /^[wv]\d+\s*·/i.test(r)
       );
@@ -4406,8 +4775,19 @@
     }
     if (
       rawSt.includes('stage_2_compete') ||
+      rawSt.includes('stage_2_focused') ||
+      rawSt.includes('stage_2_single') ||
+      rawSt.includes('stage_2_builder') ||
+      rawSt.includes('stage_2_specialist') ||
       stId === 's2_tournoi' ||
+      stId === 's2_focused' ||
+      stId === 's2_single' ||
+      stId === 's2_builder' ||
       stId === 'v4_2_tournoi' ||
+      id.startsWith('stage_2_focused') ||
+      id.startsWith('stage_2_single') ||
+      id.startsWith('stage_2_builder') ||
+      id.startsWith('stage_2_specialist') ||
       id.startsWith('planned_track_') ||
       /^[wv]\d+\s*·/.test(r)
     ) {
@@ -4431,6 +4811,9 @@
     ) {
       return 'jury';
     }
+    if (rawSt === 'coordinator' || id === 'live_lead' || rawSt.includes('stage_1') || rawSt === 'stage_0' || stId === 's0_init' || stId === 's1_director') {
+      return 'prep';
+    }
     if (
       st.includes('synth') ||
       st.includes('fusion') ||
@@ -4442,7 +4825,20 @@
     ) {
       return 'champion';
     }
-    if (st.includes('compete') || st.includes('tournoi') || st.includes('subagent') || id.startsWith('sub_') || r.includes('track') || r.includes('piste') || r.includes('specialist')) {
+    if (
+      st.includes('compete') ||
+      st.includes('tournoi') ||
+      st.includes('focused') ||
+      st.includes('builder') ||
+      /(?:^|[_\-\s])single(?:$|[_\-\s\d])/.test(st) ||
+      st.includes('subagent') ||
+      id.startsWith('sub_') ||
+      r.includes('track') ||
+      r.includes('piste') ||
+      r.includes('specialist') ||
+      r.includes('builder') ||
+      r.includes('focused')
+    ) {
       return 'tracks';
     }
     return 'prep';
@@ -4598,27 +4994,30 @@
           ? '<span class="row-dot error"></span>'
           : '';
 
+    const drawerId = `drawer-${ag.id}`;
     return `
       <div class="agent-row-wrap is-compact" data-row-wrap="${esc(ag.id)}">
-        <div class="agent-row is-compact ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-agent="${esc(ag.id)}">
-          <span class="row-tile is-compact ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
-            <img src="${esc(m.src)}" alt="${esc(m.shortRole)}">
-            ${rowDotHtml}
-          </span>
-          <span class="row-main is-compact">
-            <span class="row-name-line">
-              <span class="row-name" title="${esc(`${displayName}: ${line}`)}">${esc(displayName)}</span>
-              ${needsBadgeHtml}
-              ${recoveryTagHtml}
+        <div class="agent-row is-compact ${isOpen ? 'is-open' : ''} ${sleeping ? 'is-sleeping' : ''}${isInactiveMember ? ' is-inactive-member' : ''}${needsUser ? ' is-needs-you' : ''}">
+          <button type="button" class="agent-row-toggle is-compact" aria-expanded="${String(isOpen)}"${isOpen ? ` aria-controls="${esc(drawerId)}"` : ''} data-click-agent="${esc(ag.id)}">
+            <span class="row-tile is-compact ${isWorking || needsUser ? 'is-working' : ''}" style="background:${esc(m.tile)}">
+              <img src="${esc(m.src)}" alt="${esc(m.shortRole)}">
+              ${rowDotHtml}
             </span>
-            <span class="row-compact-detail" title="${esc(line)}">${esc(line)}</span>
-          </span>
-          <span class="row-right-compact">
-            ${statusMetaHtml}
-            ${openLinkHtml}
-          </span>
+            <span class="row-main is-compact">
+              <span class="row-name-line">
+                <span class="row-name" title="${esc(`${displayName}: ${line}`)}">${esc(displayName)}</span>
+                ${needsBadgeHtml}
+                ${recoveryTagHtml}
+              </span>
+              <span class="row-compact-detail" title="${esc(line)}">${esc(line)}</span>
+            </span>
+            <span class="row-right-compact-meta">
+              ${statusMetaHtml}
+            </span>
+          </button>
+          ${openLinkHtml ? `<span class="row-compact-actions">${openLinkHtml}</span>` : ''}
         </div>
-        ${isOpen ? `<div class="row-drawer" id="drawer-${esc(ag.id)}"><div class="card-sub">Loading summary…</div></div>` : ''}
+        ${isOpen ? `<div class="row-drawer" id="${esc(drawerId)}"><div class="card-sub">Loading summary…</div></div>` : ''}
       </div>
     `;
   }
@@ -4656,6 +5055,7 @@
       ag.recovered_from_stall ? 1 : 0,
       ag.stalled ? 1 : 0,
       Math.max(0, Math.floor(Number(ag.stalled_count) || 0)),
+      ag.error || '',
     ];
   }
 
@@ -4737,11 +5137,21 @@
       return;
     }
 
+    const MAX_OVERVIEW_VIDEOS = 4;
+    let overviewVideoBudget = MAX_OVERVIEW_VIDEOS;
+    const renderOverviewRow = (a) => {
+      const sleeping = isAgentSleeping(a, snap);
+      const wantsVideo = !sleeping && Boolean(mascotForAgent(a, false).videoSrc);
+      const allowVideo = wantsVideo && overviewVideoBudget > 0;
+      if (allowVideo) overviewVideoBudget -= 1;
+      return renderAgentRow(a, snap, { allowVideo });
+    };
+
     if (needsAgents.length > 0) {
       parts.push(`
         <section class="group-block" data-group="needs-you">
           <h3 class="group-label"><span class="group-needs-dot" aria-hidden="true"></span><span>Needs you</span><em class="tnum">${needsAgents.length}</em></h3>
-          <div class="agent-list">${needsAgents.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          <div class="agent-list">${needsAgents.map(renderOverviewRow).join('')}</div>
         </section>
       `);
     }
@@ -4750,7 +5160,7 @@
       parts.push(`
         <section class="group-block" data-group="lead">
           <h3 class="group-label"><span>Orchestrator</span><em class="tnum">${visibleLead.length}</em></h3>
-          <div class="agent-list">${visibleLead.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          <div class="agent-list">${visibleLead.map(renderOverviewRow).join('')}</div>
         </section>
       `);
     }
@@ -4759,16 +5169,18 @@
       parts.push(`
         <section class="group-block" data-group="active-subagents">
           <h3 class="group-label"><span class="group-live-dot" aria-hidden="true"></span><span>Active agents</span><em class="tnum">${activeSubs.length}</em></h3>
-          <div class="agent-list">${activeSubs.map((a) => renderAgentRow(a, snap)).join('')}</div>
+          <div class="agent-list">${activeSubs.map(renderOverviewRow).join('')}</div>
         </section>
       `);
     } else if (needsSubsCount === 0 && otherMembersCount === 0) {
       const waitMsg =
         snap.status === 'cancelled'
           ? 'Run cancelled. Start a new request to launch agents again.'
-          : snap.status === 'paused_quota'
-            ? 'Paused for quota reset. Saved tracks stay intact and execution will resume cleanly.'
-            : 'No active sub-agents right now. They will appear here live as soon as they launch.';
+          : snap.status === 'failed'
+            ? 'Run failed before completion. Open agent details or Jury checks for the error.'
+            : snap.status === 'paused_quota'
+              ? 'Paused for quota reset. Saved tracks stay intact and execution will resume cleanly.'
+              : 'No active sub-agents right now. They will appear here live as soon as they launch.';
       parts.push(`
         <section class="group-block" data-group="empty-subagents">
           <h3 class="group-label"><span>Active agents</span><em class="tnum">0</em></h3>
@@ -4945,7 +5357,7 @@
             const groupAttr = sec.isInactiveGroup ? ' data-group="members-inactive"' : '';
             return `
               <section class="wave-acc ${sec.open ? 'is-open' : ''}${sec.isInactiveGroup ? ' is-inactive-wave' : ''}" data-wave-acc="${esc(sec.key)}"${groupAttr}>
-                <button type="button" class="wave-acc-head" data-toggle-wave="${esc(sec.key)}" aria-expanded="${String(sec.open)}" aria-controls="${esc(bodyId)}">
+                <button type="button" class="wave-acc-head" data-toggle-wave="${esc(sec.key)}" aria-expanded="${String(sec.open)}"${sec.open ? ` aria-controls="${esc(bodyId)}"` : ''}>
                   <span class="wave-acc-left">
                     ${actInSec > 0 ? '<span class="group-live-dot" aria-hidden="true"></span>' : ''}
                     <span class="wave-acc-title">${esc(sec.title)}</span>
@@ -5588,7 +6000,7 @@
 
           return `
             <article class="jury-history-run${isRunOpen ? ' is-open' : ''}" data-jury-history-run="${esc(runKey)}">
-              <button type="button" class="jury-history-run-head" data-toggle-jury-history-run="${esc(runKey)}" aria-expanded="${String(isRunOpen)}" aria-controls="${esc(runBodyId)}">
+              <button type="button" class="jury-history-run-head" data-toggle-jury-history-run="${esc(runKey)}" aria-expanded="${String(isRunOpen)}"${isRunOpen ? ` aria-controls="${esc(runBodyId)}"` : ''}>
                 <span class="row-score is-compact ${runTone} tnum">${minScore == null ? '--' : esc(minScore)}/100</span>
                 <span class="jury-history-run-main">
                   <span class="jury-history-run-title" title="${esc(runTitle)}">${esc(runTitle)}</span>
@@ -5608,7 +6020,7 @@
 
     section.innerHTML = `
       <div class="jury-history-card${isOpen ? ' is-open' : ''}">
-        <button type="button" class="jury-history-toggle" data-toggle-jury-history aria-expanded="${String(isOpen)}" aria-controls="juryHistoryBody">
+        <button type="button" class="jury-history-toggle" data-toggle-jury-history aria-expanded="${String(isOpen)}"${isOpen ? ' aria-controls="juryHistoryBody"' : ''}>
           <span class="jury-history-toggle-left">
             <svg class="jury-history-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="6"/>
@@ -5623,6 +6035,169 @@
               <path d="M4.5 6.5 8 10l3.5-3.5"/>
             </svg>
           </span>
+        </button>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  function summarizePreflightChecks(preflight) {
+    if (!preflight || typeof preflight !== 'object') return null;
+    const rows = [];
+    let issueCount = 0;
+    let warnCount = 0;
+
+    const sc = preflight.static_checks && typeof preflight.static_checks === 'object' ? preflight.static_checks : null;
+    if (sc) {
+      const staticDefs = [
+        ['json_errors', 'JSON syntax'],
+        ['py_syntax_errors', 'Python syntax'],
+        ['js_syntax_errors', 'JavaScript syntax'],
+        ['ruff_issues', 'Linter checks'],
+        ['secret_hits', 'Secret scan'],
+      ];
+      const seenKeys = new Set();
+      for (const [key, label] of staticDefs) {
+        if (!Array.isArray(sc[key])) continue;
+        seenKeys.add(key);
+        const list = sc[key].map((x) => stripLongDashes(typeof x === 'string' ? x : JSON.stringify(x))).filter(Boolean);
+        const isWarn = key === 'ruff_issues' && list.length > 0;
+        if (list.length > 0) {
+          if (isWarn) warnCount += list.length;
+          else issueCount += list.length;
+        }
+        rows.push({
+          label,
+          tone: list.length === 0 ? 'ok' : isWarn ? 'warn' : 'bad',
+          value: list.length === 0 ? 'Passed' : `${list.length} found`,
+          items: list.slice(0, 4),
+        });
+      }
+      for (const k of Object.keys(sc)) {
+        if (seenKeys.has(k) || !Array.isArray(sc[k])) continue;
+        const list = sc[k].map((x) => stripLongDashes(typeof x === 'string' ? x : JSON.stringify(x))).filter(Boolean);
+        if (list.length > 0) issueCount += list.length;
+        rows.push({
+          label: stripLongDashes(k.replace(/_/g, ' ')),
+          tone: list.length === 0 ? 'ok' : 'bad',
+          value: list.length === 0 ? 'Passed' : `${list.length} found`,
+          items: list.slice(0, 4),
+        });
+      }
+    }
+
+    const vis = preflight.visual_artifacts && typeof preflight.visual_artifacts === 'object' ? preflight.visual_artifacts : null;
+    if (vis) {
+      const missing = Array.isArray(vis.missing) ? cleanTextList(vis.missing) : [];
+      const found = Array.isArray(vis.verified)
+        ? vis.verified.length
+        : Array.isArray(vis.found)
+          ? vis.found.length
+          : Array.isArray(vis.present)
+            ? vis.present.length
+            : null;
+      if (missing.length > 0) issueCount += missing.length;
+      rows.push({
+        label: 'Visual artifacts',
+        tone: missing.length > 0 ? 'bad' : 'ok',
+        value:
+          missing.length > 0
+            ? `${missing.length} missing`
+            : found != null
+              ? `${found} verified`
+              : 'Verified',
+        items: missing.slice(0, 4),
+      });
+    }
+
+    const dashes = preflight.disk_long_dashes && typeof preflight.disk_long_dashes === 'object' ? preflight.disk_long_dashes : null;
+    if (dashes && dashes.total_count !== undefined) {
+      const cnt = Math.max(0, Math.floor(Number(dashes.total_count) || 0));
+      if (cnt > 0) warnCount += cnt;
+      const files = Array.isArray(dashes.files) ? cleanTextList(dashes.files) : [];
+      rows.push({
+        label: 'Typography check',
+        tone: cnt > 0 ? 'warn' : 'ok',
+        value: cnt > 0 ? `${cnt} long dash${cnt > 1 ? 'es' : ''}` : 'Passed',
+        items: files.slice(0, 4),
+      });
+    }
+
+    if (Array.isArray(preflight.checks)) {
+      for (const chk of preflight.checks) {
+        if (!chk || typeof chk !== 'object') continue;
+        const label = stripLongDashes(String(chk.label || chk.name || chk.id || 'Check').trim());
+        const st = String(chk.status || (chk.ok === false ? 'failed' : chk.ok === true ? 'passed' : '')).toLowerCase();
+        const isBad = st === 'fail' || st === 'failed' || st === 'error' || chk.ok === false;
+        const isWarn = st === 'warn' || st === 'warning';
+        if (isBad) issueCount += 1;
+        else if (isWarn) warnCount += 1;
+        const detail = stripLongDashes(String(chk.detail || chk.message || '').trim());
+        rows.push({
+          label,
+          tone: isBad ? 'bad' : isWarn ? 'warn' : 'ok',
+          value: isBad ? 'Failed' : isWarn ? 'Warning' : 'Passed',
+          items: detail ? [detail] : [],
+        });
+      }
+    }
+
+    if (rows.length === 0) return null;
+    const tone = issueCount > 0 ? 'bad' : warnCount > 0 ? 'warn' : 'ok';
+    const summaryLabel =
+      issueCount > 0
+        ? `${issueCount} issue${issueCount > 1 ? 's' : ''}`
+        : warnCount > 0
+          ? `${warnCount} warning${warnCount > 1 ? 's' : ''}`
+          : 'All passed';
+    return { rows, issueCount, warnCount, tone, summaryLabel };
+  }
+
+  function renderJuryPreflight(snap) {
+    const section = $('juryPreflightSection');
+    if (!section) return;
+    const model = summarizePreflightChecks(snap?.preflight);
+    if (!model) {
+      section.classList.add('hidden');
+      if (state.lastJuryPreflightSig !== '') {
+        state.lastJuryPreflightSig = '';
+        section.innerHTML = '';
+      }
+      return;
+    }
+
+    section.classList.remove('hidden');
+    const isOpen = Boolean(state.juryPreflightOpen);
+    const sig = JSON.stringify([snap?.run_id || '', isOpen, model]);
+    if (sig === state.lastJuryPreflightSig && section.childElementCount > 0) return;
+    state.lastJuryPreflightSig = sig;
+
+    const bodyHtml = isOpen
+      ? `<div id="juryPreflightBody" class="jury-preflight-body">${model.rows
+          .map(
+            (r) => `
+              <div class="jury-preflight-row">
+                <div class="jury-preflight-row-head">
+                  <span class="jury-preflight-row-name">${esc(r.label)}</span>
+                  <span class="jury-preflight-row-val is-${esc(r.tone)} tnum">${esc(r.value)}</span>
+                </div>
+                ${r.items.length > 0 ? `<ul class="jury-preflight-items">${r.items.map((it) => `<li>${esc(it)}</li>`).join('')}</ul>` : ''}
+              </div>
+            `
+          )
+          .join('')}</div>`
+      : '';
+
+    section.innerHTML = `
+      <div class="jury-preflight-card${isOpen ? ' is-open' : ''}">
+        <button type="button" class="jury-preflight-toggle" data-toggle-jury-preflight aria-expanded="${String(isOpen)}"${isOpen ? ' aria-controls="juryPreflightBody"' : ''}>
+          <span class="jury-preflight-toggle-left">
+            <span class="jury-preflight-title">Preflight checks</span>
+            <span class="jury-preflight-pill is-${esc(model.tone)} tnum">${esc(model.summaryLabel)}</span>
+          </span>
+          <svg class="jury-preflight-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 6.5 8 10l3.5-3.5"/>
+          </svg>
         </button>
         ${bodyHtml}
       </div>
@@ -5715,7 +6290,7 @@
     const primary = merged[0];
     const primaryKind = resolveRenderItemKind(primary, fr.kind);
     const imageItems = merged.filter((it) => it.kind === 'image');
-    const switcherImages = primaryKind === 'image' && imageItems.length >= 2 ? imageItems.slice(0, 2) : [];
+    const switcherImages = primaryKind === 'image' && imageItems.length >= 2 ? imageItems.slice(0, 6) : [];
     const revision = String(fr.revision || primary.id || primary.name || 'ready').trim();
     return {
       revision,
@@ -5726,43 +6301,85 @@
     };
   }
 
-  function formatRenderItemPillLabels(pair) {
-    if (!Array.isArray(pair) || pair.length < 2) return [];
-    const [a, b] = pair;
-    if (a.label && b.label && a.label.toLowerCase() !== b.label.toLowerCase()) {
-      return [stripLongDashes(a.label), stripLongDashes(b.label)];
-    }
+  function formatBytesShort(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '';
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${Math.round(n)} B`;
+  }
+
+  function formatRenderItemPillLabels(items) {
+    if (!Array.isArray(items) || items.length < 2) return [];
     const textOf = (it) => `${it.name || ''} ${it.id || ''}`.toLowerCase();
-    const ta = textOf(a);
-    const tb = textOf(b);
     const isMob = (s) => /\b(mobile|phone|portrait|390|420|narrow|sm)\b|_(mobile|390|420)\b/.test(s);
     const isDesk = (s) => /\b(desktop|wide|landscape|1280|1440|1920|lg)\b|_(desktop|1280|1440)\b/.test(s);
-    if ((isDesk(ta) && isMob(tb)) || (isMob(ta) && isDesk(tb))) {
-      return [isMob(ta) ? 'Mobile' : 'Desktop', isMob(tb) ? 'Mobile' : 'Desktop'];
-    }
+    const isTablet = (s) => /\b(tablet|ipad|768|834|md)\b|_(tablet|768)\b/.test(s);
     const isDark = (s) => /\bdark\b|_dark\b/.test(s);
     const isLight = (s) => /\blight\b|_light\b/.test(s);
-    if ((isDark(ta) && isLight(tb)) || (isLight(ta) && isDark(tb))) {
-      return [isDark(ta) ? 'Dark' : 'Light', isDark(tb) ? 'Dark' : 'Light'];
-    }
     const isBefore = (s) => /\bbefore\b|_before\b/.test(s);
     const isAfter = (s) => /\bafter\b|_after\b/.test(s);
-    if ((isBefore(ta) && isAfter(tb)) || (isAfter(ta) && isBefore(tb))) {
-      return [isBefore(ta) ? 'Before' : 'After', isBefore(tb) ? 'Before' : 'After'];
-    }
     const stemOf = (it) => {
       const s = cleanRenderFileName(it.name || '')
         .replace(/\.[a-z0-9]{2,5}$/i, '')
         .replace(/^(v\d+|final|hero|render|screen|shot|preview)[_-]+/i, '')
         .replace(/[_-]+/g, ' ')
         .trim();
-      if (!s || s.length > 14) return '';
+      if (!s || s.length > 16) return '';
       return s.charAt(0).toUpperCase() + s.slice(1);
     };
-    const sa = stemOf(a);
-    const sb = stemOf(b);
-    if (sa && sb && sa.toLowerCase() !== sb.toLowerCase()) return [sa, sb];
-    return ['View 1', 'View 2'];
+
+    if (items.length === 2) {
+      const [a, b] = items;
+      if (a.label && b.label && a.label.toLowerCase() !== b.label.toLowerCase()) {
+        return [stripLongDashes(a.label), stripLongDashes(b.label)];
+      }
+      const ta = textOf(a);
+      const tb = textOf(b);
+      if ((isDesk(ta) && isMob(tb)) || (isMob(ta) && isDesk(tb))) {
+        return [isMob(ta) ? 'Mobile' : 'Desktop', isMob(tb) ? 'Mobile' : 'Desktop'];
+      }
+      if ((isDark(ta) && isLight(tb)) || (isLight(ta) && isDark(tb))) {
+        return [isDark(ta) ? 'Dark' : 'Light', isDark(tb) ? 'Dark' : 'Light'];
+      }
+      if ((isBefore(ta) && isAfter(tb)) || (isAfter(ta) && isBefore(tb))) {
+        return [isBefore(ta) ? 'Before' : 'After', isBefore(tb) ? 'Before' : 'After'];
+      }
+      const sa = stemOf(a);
+      const sb = stemOf(b);
+      if (sa && sb && sa.toLowerCase() !== sb.toLowerCase()) return [sa, sb];
+      return ['View 1', 'View 2'];
+    }
+
+    const rawLabels = items.map((it, idx) => {
+      if (it.label && stripLongDashes(it.label).trim()) return stripLongDashes(it.label).trim();
+      const t = textOf(it);
+      const tokens = [];
+      if (isDesk(t)) tokens.push('Desktop');
+      else if (isTablet(t)) tokens.push('Tablet');
+      else if (isMob(t)) tokens.push('Mobile');
+      if (isDark(t)) tokens.push('Dark');
+      else if (isLight(t)) tokens.push('Light');
+      if (isBefore(t)) tokens.push('Before');
+      else if (isAfter(t)) tokens.push('After');
+      if (tokens.length > 0) return tokens.slice(0, 2).join(' ');
+      const stem = stemOf(it);
+      return stem || `View ${idx + 1}`;
+    });
+
+    const counts = new Map();
+    for (const lbl of rawLabels) {
+      const k = lbl.toLowerCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const seen = new Map();
+    return rawLabels.map((lbl, idx) => {
+      const k = lbl.toLowerCase();
+      if ((counts.get(k) || 0) <= 1) return lbl;
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      return /^view \d+$/i.test(lbl) ? `View ${idx + 1}` : `${lbl} ${n}`;
+    });
   }
 
   function appendArtifactRevision(url, revision) {
@@ -5777,15 +6394,26 @@
     if (state.finalRenderUrlCache.has(cacheKey)) {
       return state.finalRenderUrlCache.get(cacheKey);
     }
+    const itemKind = resolveRenderItemKind(item, 'image');
     const hint = String(item.url_hint || '').trim();
-    if (/^(data:|blob:|https?:\/\/)/i.test(hint)) {
-      const res = { url: hint, streamOnly: false };
+    if (/^data:/i.test(hint)) {
+      if (!isSafeMediaUrl(hint, itemKind)) {
+        const blocked = { url: '', streamOnly: false, error: 'unsafe_media_url', oversized: false, name: item.name, mime: item.mime };
+        state.finalRenderUrlCache.set(cacheKey, blocked);
+        return blocked;
+      }
+      const res = { url: hint, streamOnly: false, error: '', oversized: false };
       state.finalRenderUrlCache.set(cacheKey, res);
       return res;
     }
+    if (/^(?:https?:|\/\/|blob:|javascript:|vbscript:|file:)/i.test(hint)) {
+      const blocked = { url: '', streamOnly: false, error: 'unsafe_media_url', oversized: false, name: item.name, mime: item.mime };
+      state.finalRenderUrlCache.set(cacheKey, blocked);
+      return blocked;
+    }
     const mode = typeof window.ArenaBridge?.getMode === 'function' ? window.ArenaBridge.getMode() : 'http';
-    if (mode === 'http' && hint.startsWith('/api/artifact')) {
-      const res = { url: appendArtifactRevision(hint, revision), streamOnly: false };
+    if (mode === 'http' && hint.startsWith('/api/artifact') && isSafeMediaUrl(hint, itemKind)) {
+      const res = { url: appendArtifactRevision(hint, revision), streamOnly: false, error: '', oversized: false };
       state.finalRenderUrlCache.set(cacheKey, res);
       return res;
     }
@@ -5796,6 +6424,7 @@
     const syncHit = resolveFinalRenderMediaUrlSync(runId, item, revision);
     if (syncHit) return syncHit;
     const cacheKey = `${runId}|${item.id}|${revision}`;
+    const itemKind = resolveRenderItemKind(item, 'image');
     try {
       const raw =
         typeof window.ArenaBridge?.getArtifactInfo === 'function'
@@ -5803,25 +6432,55 @@
           : typeof window.ArenaBridge?.getArtifactUrl === 'function'
             ? await window.ArenaBridge.getArtifactUrl(runId, item.id)
             : `/api/artifact?${new URLSearchParams({ runId, artifactId: item.id }).toString()}`;
-      let res = { url: '', streamOnly: false, name: item.name, mime: item.mime };
+      let res = { url: '', streamOnly: false, error: '', oversized: false, size: null, maxBytes: null, name: item.name, mime: item.mime };
       if (typeof raw === 'string' && raw.trim()) {
-        res = { url: appendArtifactRevision(raw.trim(), revision), streamOnly: false };
+        const candidate = appendArtifactRevision(raw.trim(), revision);
+        if (isSafeMediaUrl(candidate, itemKind)) {
+          res = { ...res, url: candidate };
+        } else {
+          res = { ...res, error: 'unsafe_media_url' };
+        }
       } else if (raw && typeof raw === 'object') {
+        const errCode = typeof raw.error === 'string' ? raw.error.trim() : '';
+        const sizeNum = Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
+        const maxBytesNum = Number.isFinite(Number(raw.maxBytes)) ? Number(raw.maxBytes) : null;
+        const isOversized = Boolean(
+          /too_large|oversiz|exceed|limit/i.test(errCode) ||
+            (sizeNum !== null && maxBytesNum !== null && maxBytesNum > 0 && sizeNum > maxBytesNum)
+        );
         if (raw.stream_only) {
           res = {
             url: '',
             streamOnly: true,
+            error: errCode,
+            oversized: isOversized,
+            size: sizeNum,
+            maxBytes: maxBytesNum,
             name: cleanRenderFileName(raw.name || item.name),
             mime: String(raw.mime || item.mime || ''),
           };
-        } else if (typeof raw.url === 'string' && raw.url.trim()) {
-          res = { url: appendArtifactRevision(raw.url.trim(), revision), streamOnly: false };
-        } else if (typeof raw.dataUrl === 'string' && raw.dataUrl.trim()) {
-          res = { url: raw.dataUrl.trim(), streamOnly: false };
+        } else {
+          const rawUrl = typeof raw.url === 'string' && raw.url.trim()
+            ? appendArtifactRevision(raw.url.trim(), revision)
+            : typeof raw.dataUrl === 'string' && raw.dataUrl.trim()
+              ? raw.dataUrl.trim()
+              : '';
+          const safeUrl = rawUrl && isSafeMediaUrl(rawUrl, itemKind) ? rawUrl : '';
+          const finalErr = errCode || (rawUrl && !safeUrl ? 'unsafe_media_url' : '');
+          res = {
+            url: safeUrl,
+            streamOnly: false,
+            error: finalErr,
+            oversized: isOversized,
+            size: sizeNum,
+            maxBytes: maxBytesNum,
+            name: cleanRenderFileName(raw.name || item.name),
+            mime: String(raw.mime || item.mime || ''),
+          };
         }
       }
-      if (!res.url && !res.streamOnly && item.kind === 'video') {
-        res = { url: '', streamOnly: true, name: item.name, mime: item.mime };
+      if (!res.url && !res.streamOnly && !res.oversized && !res.error && item.kind === 'video') {
+        res = { ...res, streamOnly: true };
       }
       if (state.finalRenderUrlCache.size >= 36) {
         const oldest = state.finalRenderUrlCache.keys().next().value;
@@ -5833,6 +6492,10 @@
       return {
         url: '',
         streamOnly: item.kind === 'video',
+        error: '',
+        oversized: false,
+        size: null,
+        maxBytes: null,
         name: item.name,
         mime: item.mime,
       };
@@ -5863,7 +6526,8 @@
     const html = switcherImages
       .map((it, idx) => {
         const active = it.id === activeId;
-        return `<button type="button" class="seg-btn" data-select-render-item="${esc(it.id)}" aria-pressed="${String(active)}">${esc(labels[idx] || `View ${idx + 1}`)}</button>`;
+        const tip = it.name || labels[idx] || `View ${idx + 1}`;
+        return `<button type="button" class="seg-btn" data-select-render-item="${esc(it.id)}" title="${esc(tip)}" aria-pressed="${String(active)}">${esc(labels[idx] || `View ${idx + 1}`)}</button>`;
       })
       .join('');
     if (mainSwitch) {
@@ -5946,7 +6610,7 @@
     wrap.classList.remove('hidden');
     wrap.innerHTML = list
       .map((att) => {
-        const thumbHtml = att.previewUrl
+        const thumbHtml = att.previewUrl && isSafeMediaUrl(att.previewUrl, 'image')
           ? `<img class="jury-att-thumb" src="${esc(att.previewUrl)}" alt="">`
           : `<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M9.8 4.4 5.5 8.7a1.8 1.8 0 0 0 2.55 2.55l4.9-4.9a3 3 0 0 0-4.24-4.24L3.8 7a4.2 4.2 0 0 0 5.94 5.94l4.1-4.1"/></svg>`;
         return `
@@ -5962,14 +6626,14 @@
       .join('');
   }
 
-  function renderJuryNotesList(snap, isPlayableVideo) {
+  function renderJuryNotesList(snap, isPlayableVideo, readOnly = false) {
     const listEl = $('juryNotesList');
     if (!listEl) return;
     const notes = Array.isArray(snap?.jury_notes)
       ? snap.jury_notes.filter((n) => n && typeof n === 'object')
       : [];
     const delKey = Array.from(state.juryDeletingIds).sort().join(',');
-    const sig = JSON.stringify([notes, Boolean(isPlayableVideo), delKey]);
+    const sig = JSON.stringify([notes, Boolean(isPlayableVideo), Boolean(readOnly), delKey]);
     if (sig === state.lastJuryNotesSig) return;
     state.lastJuryNotesSig = sig;
 
@@ -5985,7 +6649,7 @@
         const nid = String(note.id || '');
         const stKey = String(note.status || 'queued').toLowerCase();
         const stMeta = JURY_NOTE_STATUS_META[stKey] || JURY_NOTE_STATUS_META.queued;
-        const canDelete = stKey === 'queued' && Boolean(nid);
+        const canDelete = !readOnly && stKey === 'queued' && Boolean(nid);
         const isDeleting = state.juryDeletingIds.has(nid);
         const clk = formatClockHHMM(note.created_at);
         const tcRaw = String(note.timecode || '').trim().replace(/^@\s*/, '');
@@ -6046,15 +6710,38 @@
   function renderJuryChat(snap, isPlayableVideo, opts = {}) {
     const chatBox = $('juryChatBox');
     if (!chatBox) return;
-    const chatOpen = isJuryChatCurrentlyOpen(snap);
+    const composerOpen = isJuryChatCurrentlyOpen(snap);
+    const notes = Array.isArray(snap?.jury_notes)
+      ? snap.jury_notes.filter((n) => n && typeof n === 'object')
+      : [];
+    const hasNotes = notes.length > 0;
+    const composerEl = $('juryComposerDrop');
+    const pendingAttsEl = $('juryPendingAttachments');
+    const errEl = $('juryChatError');
 
-    if (!chatOpen) {
+    if (!composerOpen && !hasNotes) {
       setJuryChatOpen(false, opts);
-      chatBox.classList.remove('is-dragover');
+      chatBox.classList.remove('is-dragover', 'is-readonly');
+      if (composerEl) composerEl.classList.remove('hidden');
       setJuryChatError('');
       return;
     }
 
+    chatBox.classList.toggle('is-readonly', !composerOpen && hasNotes);
+    if (!composerOpen) {
+      chatBox.classList.remove('is-dragover');
+      if (composerEl) composerEl.classList.add('hidden');
+      if (pendingAttsEl) pendingAttsEl.classList.add('hidden');
+      if (errEl) {
+        errEl.classList.add('hidden');
+        errEl.textContent = '';
+      }
+      renderJuryNotesList(snap, isPlayableVideo, true);
+      setJuryChatOpen(true, opts);
+      return;
+    }
+
+    if (composerEl) composerEl.classList.remove('hidden');
     const pinBtn = $('juryPinTimeBtn');
     if (pinBtn) {
       const showPin = Boolean(isPlayableVideo);
@@ -6064,7 +6751,7 @@
     }
     syncJuryNotePlaceholder(Boolean(isPlayableVideo));
 
-    renderJuryNotesList(snap, isPlayableVideo);
+    renderJuryNotesList(snap, isPlayableVideo, false);
     renderPendingJuryAttachments();
     updateJurySendButtonState();
     setJuryChatOpen(true, opts);
@@ -6074,8 +6761,10 @@
     const lb = $('renderLightbox');
     const lbImg = $('renderLightboxImg');
     const mainImg = $('juryFinalImg');
-    if (!lb || !lbImg || !mainImg || !mainImg.src || mainImg.classList.contains('hidden')) return;
-    lbImg.src = mainImg.src;
+    const rawSrc = mainImg ? mainImg.getAttribute('src') || '' : '';
+    if (!lb || !lbImg || !mainImg || !rawSrc || mainImg.classList.contains('hidden') || !isSafeMediaUrl(rawSrc, 'image')) return;
+    state.lightboxReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : $('juryFinalImgBtn');
+    lbImg.src = rawSrc;
     lbImg.alt = mainImg.alt || 'Final render full size';
     const cap = $('renderLightboxCaption');
     if (cap) cap.textContent = $('juryFinalMeta')?.textContent || 'Final render';
@@ -6101,10 +6790,12 @@
     }
     if (wasOpen && restoreFocus) {
       const renderShell = $('juryFinalRenderShell');
-      const trigger = $('juryFinalImgBtn');
       const shellOpen = !renderShell || renderShell.classList.contains('is-open');
-      if (shellOpen && trigger && !trigger.classList.contains('hidden')) trigger.focus();
+      const saved = state.lightboxReturnFocusEl;
+      const trigger = saved && saved.isConnected && !saved.classList.contains('hidden') ? saved : $('juryFinalImgBtn');
+      if (shellOpen && trigger && !trigger.classList.contains('hidden')) trigger.focus({ preventScroll: true });
     }
+    state.lightboxReturnFocusEl = null;
   }
 
   function applyFinalRenderMediaDom(kind, item, renderKey, mediaRes, snap, opts = {}) {
@@ -6113,7 +6804,54 @@
     const streamFallback = $('juryFinalStreamFallback');
     const imgBtn = $('juryFinalImgBtn');
     const imgEl = $('juryFinalImg');
+    const errBox = $('juryFinalError');
     const isVideo = kind === 'video';
+    const safeUrl = mediaRes?.url && isSafeMediaUrl(mediaRes.url, isVideo ? 'video' : 'image') ? mediaRes.url : '';
+    const hasExplicitError = Boolean(mediaRes?.oversized || (!safeUrl && !mediaRes?.streamOnly && mediaRes?.error));
+
+    if (hasExplicitError) {
+      closeRenderLightbox(false);
+      if (videoWrap) videoWrap.classList.add('hidden');
+      if (videoEl) {
+        if (!videoEl.paused) videoEl.pause();
+        videoEl.classList.add('hidden');
+        videoEl.hidden = true;
+        videoEl.removeAttribute('src');
+        delete videoEl.dataset.renderKey;
+      }
+      if (streamFallback) streamFallback.classList.add('hidden');
+      if (imgBtn) imgBtn.classList.add('hidden');
+      if (imgEl) {
+        imgEl.classList.add('hidden');
+        imgEl.removeAttribute('src');
+        delete imgEl.dataset.renderKey;
+      }
+      if (errBox) {
+        const fname = cleanRenderFileName(mediaRes?.name || item.name || 'artifact');
+        let msg = '';
+        if (mediaRes.oversized) {
+          const sizeStr = formatBytesShort(mediaRes.size);
+          const maxStr = formatBytesShort(mediaRes.maxBytes);
+          msg =
+            sizeStr && maxStr
+              ? `Preview unavailable: ${fname} (${sizeStr}) exceeds the ${maxStr} inline limit. Open in Sidecar panel to inspect.`
+              : `Preview unavailable: ${fname} exceeds the inline preview size limit. Open in Sidecar panel to inspect.`;
+        } else if (mediaRes.error === 'unsafe_media_url') {
+          msg = `Preview blocked: unsafe media source for ${fname}.`;
+        } else {
+          msg = `Preview unavailable for ${fname} (${stripLongDashes(mediaRes.error)}).`;
+        }
+        errBox.textContent = msg;
+        errBox.classList.remove('hidden');
+      }
+      renderJuryChat(snap, false, opts);
+      return;
+    }
+
+    if (errBox) {
+      errBox.classList.add('hidden');
+      errBox.textContent = '';
+    }
 
     if (isVideo) {
       closeRenderLightbox(false);
@@ -6124,14 +6862,14 @@
         delete imgEl.dataset.renderKey;
       }
       if (videoWrap) videoWrap.classList.remove('hidden');
-      const playable = Boolean(mediaRes?.url && !mediaRes.streamOnly);
+      const playable = Boolean(safeUrl && !mediaRes?.streamOnly);
       if (videoEl) {
         videoEl.classList.toggle('hidden', !playable);
         videoEl.hidden = !playable;
         if (playable) {
           if (videoEl.dataset.renderKey !== renderKey) {
             videoEl.dataset.renderKey = renderKey;
-            videoEl.src = mediaRes.url;
+            videoEl.src = safeUrl;
             videoEl.load();
           }
           syncPinTimeButtonLabel();
@@ -6163,15 +6901,15 @@
       if (imgEl) {
         imgEl.classList.remove('hidden');
         imgEl.alt = item.name ? `Final render preview: ${item.name}` : 'Final render preview';
-        if (mediaRes?.url && imgEl.dataset.renderKey !== renderKey) {
+        if (safeUrl && imgEl.dataset.renderKey !== renderKey) {
           imgEl.dataset.renderKey = renderKey;
-          imgEl.src = mediaRes.url;
+          imgEl.src = safeUrl;
         }
       }
-      if (state.lightboxOpen && mediaRes?.url) {
+      if (state.lightboxOpen && safeUrl) {
         const lbImg = $('renderLightboxImg');
         if (lbImg) {
-          lbImg.src = mediaRes.url;
+          lbImg.src = safeUrl;
           lbImg.alt = item.name ? `Final render full size: ${item.name}` : 'Final render full size';
         }
         const cap = $('renderLightboxCaption');
@@ -6200,6 +6938,11 @@
       if (imgEl) {
         imgEl.removeAttribute('src');
         delete imgEl.dataset.renderKey;
+      }
+      const errBox = $('juryFinalError');
+      if (errBox) {
+        errBox.classList.add('hidden');
+        errBox.textContent = '';
       }
       closeRenderLightbox(false);
       renderJuryChat(snap, false, opts);
@@ -6394,7 +7137,7 @@
     if (typeof window.ArenaBridge?.sendJuryNote === 'function') {
       const res = await window.ArenaBridge.sendJuryNote(runId, fullPayload);
       if (res && res.ok === false) {
-        throw new Error(res.error || (res.status ? `HTTP ${res.status}` : 'Could not send note to Jury.'));
+        throw new Error(res.message || res.error || (res.status ? `HTTP ${res.status}` : 'Could not send note to Jury.'));
       }
       return res;
     }
@@ -6406,7 +7149,7 @@
       cache: 'no-store',
     });
     const json = await r.json().catch(() => ({}));
-    if (!r.ok || json?.ok === false) throw new Error(json?.error || `HTTP ${r.status}`);
+    if (!r.ok || json?.ok === false) throw new Error(json?.message || json?.error || `HTTP ${r.status}`);
     return json;
   }
 
@@ -6414,7 +7157,7 @@
     if (typeof window.ArenaBridge?.deleteJuryNote === 'function') {
       const res = await window.ArenaBridge.deleteJuryNote(runId, noteId);
       if (res && res.ok === false) {
-        throw new Error(res.error || (res.status ? `HTTP ${res.status}` : 'Could not delete note.'));
+        throw new Error(res.message || res.error || (res.status ? `HTTP ${res.status}` : 'Could not delete note.'));
       }
       return res;
     }
@@ -6430,7 +7173,7 @@
       r = await fetcher('/api/jury-note/delete', { ...reqInit, method: 'POST' });
     }
     const json = await r.json().catch(() => ({}));
-    if (!r.ok || json?.ok === false) throw new Error(json?.error || `HTTP ${r.status}`);
+    if (!r.ok || json?.ok === false) throw new Error(json?.message || json?.error || `HTTP ${r.status}`);
     return json;
   }
 
@@ -6537,7 +7280,9 @@
         ? 'Pending'
         : snap.status === 'paused_quota'
           ? 'Quota paused'
-          : 'No jury yet';
+          : snap.status === 'failed'
+            ? 'Run failed'
+            : 'No jury yet';
 
     const curveModel = computeJuryQualityModel(
       exps,
@@ -6574,6 +7319,7 @@
     }
 
     renderFinalRender(snap, opts);
+    renderJuryPreflight(snap);
 
     const tlEl = $('juryTimeline');
     let tlEmpty = false;
@@ -6655,11 +7401,13 @@
         tlHtml =
           snap.status === 'cancelled'
             ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run cancelled before Jury evaluation.</div>'
-            : snap.status === 'paused_quota'
-              ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run paused for quota reset. Jury evaluation will continue automatically after resume.</div>'
-              : snap.status === 'done' && snap.current_run_jury_done === false
-                ? '<div id="juryEmptyState" class="wait-card jury-empty-state">No Jury evaluation ran for this request.</div>'
-                : '<div id="juryEmptyState" class="wait-card jury-empty-state">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
+            : snap.status === 'failed'
+              ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run failed before Jury evaluation.</div>'
+              : snap.status === 'paused_quota'
+                ? '<div id="juryEmptyState" class="wait-card jury-empty-state">Run paused for quota reset. Jury evaluation will continue automatically after resume.</div>'
+                : snap.status === 'done' && snap.current_run_jury_done === false
+                  ? '<div id="juryEmptyState" class="wait-card jury-empty-state">No Jury evaluation ran for this request.</div>'
+                  : '<div id="juryEmptyState" class="wait-card jury-empty-state">The Jury will evaluate the output automatically once the Champion is assembled.</div>';
       }
     } else {
       tlHtml = verdicts
@@ -6700,7 +7448,7 @@
               : '';
 
             drawerHtml = `
-              <div class="tl-drawer">
+              <div class="tl-drawer" id="tl-drawer-${idx}">
                 ${renderVerdictDetailsHtml(v, target)}
                 <div class="drawer-foot">
                   <span class="tnum">${esc(statusTxt)}${judgeClk ? ` · ${esc(judgeClk)}` : ''}</span>
@@ -6714,7 +7462,7 @@
             <article class="tl-item ${isOpen ? 'is-open' : ''}">
               <span class="tl-dot ${tone}" aria-hidden="true"></span>
               <div class="tl-card">
-                <div class="tl-row" role="button" tabindex="0" aria-expanded="${String(isOpen)}" data-click-judge="${idx}">
+                <div class="tl-row" role="button" tabindex="0" aria-expanded="${String(isOpen)}"${isOpen ? ` aria-controls="tl-drawer-${idx}"` : ''} data-click-judge="${idx}">
                   <span class="row-tile" style="background:${esc(jm.tile)}">
                     ${mascotMediaHtml(jm, jm.shortRole)}
                   </span>
@@ -6790,6 +7538,7 @@
       emptyEl.classList.remove('hidden');
       if (wasEmptyHidden) triggerShellEntrance(emptyEl);
     }
+    closeRunSwitcher(false);
     syncVisibleVideos();
   }
 
@@ -6936,7 +7685,12 @@
                 )
               : null;
             const targetRun = continuousRun || nextRunning || newerReal;
-            if (targetRun && targetRun.run_id !== state.runId) {
+            const keepPinned = Boolean(
+              state.userPinnedRunId &&
+                state.userPinnedRunId === state.runId &&
+                freshRuns.some((r) => r && r.run_id === state.userPinnedRunId)
+            );
+            if (!keepPinned && targetRun && targetRun.run_id !== state.runId) {
               resetRunScopedState(targetRun.run_id);
               force = true;
             }
@@ -6993,14 +7747,40 @@
         if (wasShellHidden) triggerShellEntrance(appShellEl);
         if (snap.ui_prefs) applySyncedPrefs(snap.ui_prefs, false);
         const mountOpts = wasShellHidden ? { instant: true } : {};
+        state.baseElapsed = Number(snap.live_bar?.elapsed_s || 0);
         renderFocusIsland(snap);
         renderHeader(snap);
-        renderGoalCard(snap, mountOpts);
-        renderHero(snap, mountOpts);
-        renderAgentGroups(snap);
-        renderMembersTab(snap);
-        if (graphCtrl) graphCtrl.update(snap);
-        renderJury(snap, mountOpts);
+        if (state.tab === 'overview') {
+          state.dirtyTabs.overview = false;
+          state.tabFirstMount.overview = false;
+          renderGoalCard(snap, mountOpts);
+          renderHero(snap, mountOpts);
+          renderAgentGroups(snap);
+          state.dirtyTabs.members = true;
+          state.dirtyTabs.graph = true;
+          state.dirtyTabs.jury = true;
+        } else if (state.tab === 'members') {
+          state.dirtyTabs.members = false;
+          state.tabFirstMount.members = false;
+          renderMembersTab(snap);
+          state.dirtyTabs.overview = true;
+          state.dirtyTabs.graph = true;
+          state.dirtyTabs.jury = true;
+        } else if (state.tab === 'graph') {
+          state.dirtyTabs.graph = false;
+          state.tabFirstMount.graph = false;
+          if (graphCtrl) graphCtrl.update(snap);
+          state.dirtyTabs.overview = true;
+          state.dirtyTabs.members = true;
+          state.dirtyTabs.jury = true;
+        } else if (state.tab === 'jury') {
+          state.dirtyTabs.jury = false;
+          state.tabFirstMount.jury = false;
+          renderJury(snap, mountOpts);
+          state.dirtyTabs.overview = true;
+          state.dirtyTabs.members = true;
+          state.dirtyTabs.graph = true;
+        }
         applyFocusVisibility();
         syncVisibleVideos();
         bgNotifier.observe(snap);
@@ -7150,6 +7930,24 @@
   );
 
   document.addEventListener('click', (e) => {
+    const switcherBtn = e.target.closest('#runSwitcherBtn');
+    if (switcherBtn) {
+      e.stopPropagation();
+      toggleRunSwitcher('selected');
+      return;
+    }
+
+    const switchRunOpt = e.target.closest('[data-global-run-id]');
+    if (switchRunOpt) {
+      e.stopPropagation();
+      selectGlobalRun(switchRunOpt.getAttribute('data-global-run-id'));
+      return;
+    }
+
+    if (state.runSwitcherOpen && !e.target.closest('#sessionTitleWrap')) {
+      closeRunSwitcher(false);
+    }
+
     // Explicit "Open chat" opens the real Antigravity conversation (or falls back to agent drawer outside Sidecar)
     const nativeBtn = e.target.closest('[data-open-native-agent]');
     if (nativeBtn) {
@@ -7197,17 +7995,19 @@
     if (waveBtn && state.snap) {
       const wKey = waveBtn.getAttribute('data-toggle-wave');
       if (wKey) {
+        const wasFocused = document.activeElement === waveBtn || e.detail === 0;
         const wasOpen = waveBtn.getAttribute('aria-expanded') === 'true';
         state.overviewGroupsOpen[wKey] = !wasOpen;
         state.lastMembersHtml = '';
         renderMembersTab(state.snap);
-        if (e.detail === 0) document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus();
+        if (wasFocused) document.querySelector(`[data-toggle-wave="${CSS.escape(wKey)}"]`)?.focus({ preventScroll: true });
       }
       return;
     }
 
     const allWavesBtn = e.target.closest('[data-toggle-all-waves]');
     if (allWavesBtn && state.snap) {
+      const wasFocused = document.activeElement === allWavesBtn || e.detail === 0;
       const act = allWavesBtn.getAttribute('data-toggle-all-waves');
       const allAgents = (state.snap.agents || []).filter((a) => a && !a.is_planned);
       const lead = pickLeadAgents({ ...state.snap, agents: allAgents });
@@ -7222,16 +8022,27 @@
       }
       state.lastMembersHtml = '';
       renderMembersTab(state.snap);
-      if (e.detail === 0) document.querySelector('[data-toggle-all-waves]')?.focus();
+      if (wasFocused) document.querySelector('[data-toggle-all-waves]')?.focus({ preventScroll: true });
+      return;
+    }
+
+    const prefToggle = e.target.closest('[data-toggle-jury-preflight]');
+    if (prefToggle && state.snap) {
+      const wasFocused = document.activeElement === prefToggle || e.detail === 0;
+      state.juryPreflightOpen = !state.juryPreflightOpen;
+      state.lastJuryPreflightSig = '';
+      renderJuryPreflight(state.snap);
+      if (wasFocused) document.querySelector('[data-toggle-jury-preflight]')?.focus({ preventScroll: true });
       return;
     }
 
     const jhToggle = e.target.closest('[data-toggle-jury-history]');
     if (jhToggle && state.snap) {
+      const wasFocused = document.activeElement === jhToggle || e.detail === 0;
       state.juryHistoryOpen = !state.juryHistoryOpen;
       state.lastJuryHistorySig = '';
       renderJuryHistoryBubble(state.snap);
-      if (e.detail === 0) document.querySelector('[data-toggle-jury-history]')?.focus();
+      if (wasFocused) document.querySelector('[data-toggle-jury-history]')?.focus({ preventScroll: true });
       return;
     }
 
@@ -7239,11 +8050,12 @@
     if (jhRunToggle && state.snap) {
       const rKey = jhRunToggle.getAttribute('data-toggle-jury-history-run');
       if (rKey) {
+        const wasFocused = document.activeElement === jhRunToggle || e.detail === 0;
         const wasOpen = jhRunToggle.getAttribute('aria-expanded') === 'true';
         state.juryHistoryRunOpen[rKey] = !wasOpen;
         state.lastJuryHistorySig = '';
         renderJuryHistoryBubble(state.snap);
-        if (e.detail === 0) document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus();
+        if (wasFocused) document.querySelector(`[data-toggle-jury-history-run="${CSS.escape(rKey)}"]`)?.focus({ preventScroll: true });
       }
       return;
     }
@@ -7255,7 +8067,12 @@
       if (agRow.classList.contains('task-mascot-btn') && ag) {
         openTaskTargetAgent(ag);
       } else {
+        const wasFocused = document.activeElement === agRow || agRow.contains(document.activeElement) || e.detail === 0;
+        const scopeEl = agRow.closest('#membersRoot') || agRow.closest('#agentGroups');
         openAgentOrFallback(ag, null);
+        if (wasFocused && aid) {
+          (scopeEl || document).querySelector(`[data-click-agent="${CSS.escape(aid)}"]`)?.focus({ preventScroll: true });
+        }
       }
       return;
     }
@@ -7265,8 +8082,12 @@
       const raw = jRow.getAttribute('data-click-judge');
       const idx = Number(raw);
       if (raw !== null && raw !== '' && Number.isInteger(idx) && idx >= 0) {
+        const wasFocused = document.activeElement === jRow || jRow.contains(document.activeElement) || e.detail === 0;
         state.openJudgeIdx = state.openJudgeIdx === idx ? null : idx;
         renderJury(state.snap);
+        if (wasFocused) {
+          $('juryTimeline')?.querySelector(`[data-click-judge="${idx}"]`)?.focus({ preventScroll: true });
+        }
       } else if (raw) {
         const jAg = (state.snap.agents || []).find((a) => a && !a.is_planned && String(a.id) === raw);
         if (jAg) {
@@ -7441,10 +8262,66 @@
 
   document.addEventListener('keydown', (e) => {
     state.focusViaPointer = false;
+    if (e.key === 'Tab' && state.lightboxOpen) {
+      const lb = $('renderLightbox');
+      const focusables = lb
+        ? Array.from(
+            lb.querySelectorAll(
+              'button:not([disabled]):not(.hidden), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )
+          ).filter((el) => !el.closest('.hidden') && el.offsetParent !== null)
+        : [];
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (!lb.contains(active) || active === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!lb.contains(active) || active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (e.key === 'Escape' && state.lightboxOpen) {
       e.preventDefault();
       closeRenderLightbox(true);
       return;
+    }
+    if (e.target?.id === 'runSwitcherBtn' && e.key === 'ArrowDown' && !state.runSwitcherOpen) {
+      e.preventDefault();
+      toggleRunSwitcher('first');
+      return;
+    }
+    if (state.runSwitcherOpen) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeRunSwitcher(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeRunSwitcher(false);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        const pop = $('runSwitcherPopover');
+        const opts = pop ? Array.from(pop.querySelectorAll('.run-switcher-item')) : [];
+        if (opts.length > 0) {
+          e.preventDefault();
+          const curIdx = opts.indexOf(document.activeElement);
+          let nextIdx = 0;
+          if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = opts.length - 1;
+          else if (e.key === 'ArrowDown') nextIdx = curIdx >= 0 ? (curIdx + 1) % opts.length : 0;
+          else if (e.key === 'ArrowUp') nextIdx = curIdx >= 0 ? (curIdx - 1 + opts.length) % opts.length : opts.length - 1;
+          opts[nextIdx]?.focus({ preventScroll: true });
+          return;
+        }
+      }
     }
     if (e.key === 'Escape' && (state.focusExpanded || focusEnterTimer)) {
       e.preventDefault();
@@ -7452,12 +8329,16 @@
       state.focusPointerInside = false;
       setFocusIslandExpanded(false);
     }
-    if ((e.key === 'Enter' || e.key === ' ') && e.target?.matches?.('[data-click-agent],[data-click-judge]')) {
+    if (
+      (e.key === 'Enter' || e.key === ' ') &&
+      e.target?.matches?.('[data-click-agent],[data-click-judge]') &&
+      e.target.tagName !== 'BUTTON'
+    ) {
       e.preventDefault();
       e.target.click();
       return;
     }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && !state.lightboxOpen) {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && !state.lightboxOpen && !state.runSwitcherOpen) {
       const tabMap = { '1': 'overview', '2': 'members', '3': 'graph', '4': 'jury' };
       const targetTab = tabMap[e.key];
       if (targetTab) {
@@ -7514,8 +8395,22 @@
     sseUnsub = null; sseTargetKey = ''; sseHealthy = false; ssePendingRefresh = false;
   }
 
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const rmQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (typeof rmQuery?.addEventListener === 'function') {
+      rmQuery.addEventListener('change', () => syncVisibleVideos());
+    }
+  }
+
   function syncSseSubscription() {
-    if (sseUnavailable || typeof window.ArenaBridge?.subscribe !== 'function' || window.ArenaBridge.getMode?.() !== 'http') return;
+    if (
+      sseUnavailable ||
+      (typeof window !== 'undefined' && Boolean(window.sidecar)) ||
+      typeof window.ArenaBridge?.subscribe !== 'function' ||
+      window.ArenaBridge.getMode?.() !== 'http'
+    ) {
+      return;
+    }
     const convId = currentConversationId(), runId = state.runId || '', key = `${runId}|${convId}`;
     if (sseUnsub && sseTargetKey === key) return;
     stopSseSubscription();
@@ -7584,6 +8479,11 @@
           clearTimeout(pollTimerId);
           pollTimerId = 0;
         }
+        if (_themeSyncTimer) {
+          clearTimeout(_themeSyncTimer);
+          _themeSyncTimer = 0;
+        }
+        closeRunSwitcher(false);
         stopSseSubscription();
         stopQuotaEtaTimer();
         cancelFocusEnterTimer();
@@ -7638,6 +8538,10 @@
     patchJuryQualityCardInPlace,
     renderJuryQualityCard,
     esc,
+    isSafeMediaUrl,
+    canShowGlobalRunSwitcher,
+    summarizePreflightChecks,
+    formatRenderItemPillLabels,
     safeMascotKey,
     inferMascotKey,
     mascotForAgent,

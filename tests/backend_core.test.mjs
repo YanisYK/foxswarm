@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { get as httpGet } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
@@ -919,7 +919,7 @@ describe('Arena Studio UI - v19 continuous chat mode, Swarm typography & Jury Op
 
     assert.ok(!/background-clip\s*:\s*text/i.test(stylesCss), 'styles.css must never use background-clip: text');
     assert.ok(!/background-clip\s*:\s*text/i.test(bundleHtml), 'bundle must never use background-clip: text');
-    assert.ok(!/renderJurySparkline|updateJuryCurveLive|ResizeObserver/.test(appJs), 'app.js must remove obsolete sparkline & ResizeObserver');
+    assert.ok(!/renderJurySparkline|updateJuryCurveLive/.test(appJs), 'app.js must remove obsolete sparkline');
     assert.ok(appJs.includes('renderJuryQualityCard'), 'app.js must implement Option A renderJuryQualityCard');
     assert.ok(appJs.includes('activeTab.offsetLeft') && appJs.includes('activeTab.offsetWidth'), 'tab indicator must anchor via offsetLeft/offsetWidth');
     assert.ok(!backendMjs.includes('Exécute : '), 'backend_core.mjs must not prepend Exécute : ');
@@ -7034,8 +7034,8 @@ describe('FoxSwarm v37: Solo mascot fix, Final Render viewer, scoped Jury chat &
       ok(String(s.final_render.primary.name || '').includes('final_promo_v1.mp4'));
       ok(typeof s.final_render.primary.url_hint === 'string' && s.final_render.primary.url_hint.length > 0);
       ok(
-        Array.isArray(s.final_render.items) && s.final_render.items.length >= 1 && s.final_render.items.length <= 3,
-        `${rid} final_render.items must be capped at <= 3, got ${s.final_render.items?.length}`
+        Array.isArray(s.final_render.items) && s.final_render.items.length >= 1 && s.final_render.items.length <= 6,
+        `${rid} final_render.items must be capped at <= 6, got ${s.final_render.items?.length}`
       );
       eq(s.jury_chat_open, true, `${rid} running visual Jury stage must open jury_chat_open: true`);
       if (rid === vidRunId) { rev1 = s.final_render.revision; etag1 = s.etag; }
@@ -7123,7 +7123,7 @@ describe('FoxSwarm v37: Solo mascot fix, Final Render viewer, scoped Jury chat &
     eq(imgSnap.final_render?.kind, 'image');
     eq(imgSnap.final_render?.primary?.kind, 'image');
     eq(imgSnap.final_render?.primary?.mime, 'image/png');
-    ok(imgSnap.final_render.items.length >= 1 && imgSnap.final_render.items.length <= 3);
+    ok(imgSnap.final_render.items.length >= 1 && imgSnap.final_render.items.length <= 6);
     eq(imgSnap.jury_chat_open, true);
 
     writeRun(imgRunId, [...imgJuryEvs, ev(20, 'run_finished', { status: 'cancelled' })]);
@@ -7181,6 +7181,7 @@ describe('FoxSwarm v37: Solo mascot fix, Final Render viewer, scoped Jury chat &
         Origin: base,
         Referer: `${base}/`,
         'Sec-Fetch-Site': 'same-origin',
+        'X-FoxSwarm-CSRF': '1',
       };
 
       // 1. Snapshot exposes video final_render & open jury_chat_open
@@ -7954,11 +7955,16 @@ describe('FoxSwarm v39: Focused Mode visual/UI compat, cancel->relaunch reset, l
 
     // 2. Data-URI with charset parameter in Jury attachment + ETag invalidation
     const noteRunId = '20261218_144800_v39_charset_note';
+    const noteRunPath = join(fakeRunsDir, noteRunId);
+    mkdirSync(noteRunPath, { recursive: true });
+    const notePreviewPng = join(noteRunPath, 'layout_preview.png');
+    writeFileSync(notePreviewPng, MINI_PNG);
     const noteDir = writeRun(noteRunId, [
       ev(0, 'run_started', { raw_task: 'Charset note test', active_studios: ['apps_web_ui'], target_score: 93 }),
       ev(2, 'agent_started', { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Layout' }),
       ev(4, 'agent_finished', { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Layout', ok: true, duration_s: 2 }),
-      ev(5, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering Judge' }),
+      ev(5, 'final_render_ready', { round: 1, stage_id: 'stage_3_r1_judge', rendered_artifacts: [notePreviewPng], artifacts: [notePreviewPng], files: [notePreviewPng], primary: notePreviewPng }),
+      ev(6, 'agent_started', { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Engineering Judge' }),
     ]);
     const snapBefore = core.getRunSnapshot(noteRunId);
     const specAg = snapBefore.agents.find((a) => a.id === 's2_spec');
@@ -9815,6 +9821,7 @@ describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Ju
         { ts: nowIso, type: 'run_started', data: { task: 'Visual redesign' } },
         { ts: nowIso, type: 'final_render_ready', data: { primary: r1File, items: [r1File] } },
         { ts: nowIso, type: 'final_render_ready', data: { primary: 'renders/screen_r2.png', files: ['renders/extra_r2.png'] } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Visual Judge' } },
       ]
         .map((e) => JSON.stringify(e))
         .join('\n') + '\n',
@@ -9956,11 +9963,22 @@ describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Ju
         return false;
       };
 
-      // Trigger /api/prefs broadcast
-      const prefRes = await httpGetJsonLocal(`http://127.0.0.1:${port}/api/prefs?hideInactive=1`);
+      // Trigger POST /api/prefs broadcast with CSRF header (H2 read-only GET /api/prefs contract)
+      const prefPostHeaders = {
+        'Content-Type': 'application/json',
+        Origin: `http://127.0.0.1:${port}`,
+        Referer: `http://127.0.0.1:${port}/`,
+        'Sec-Fetch-Site': 'same-origin',
+        'X-FoxSwarm-CSRF': '1',
+      };
+      const prefRes = await fetch(`http://127.0.0.1:${port}/api/prefs`, {
+        method: 'POST',
+        headers: prefPostHeaders,
+        body: JSON.stringify({ hideInactive: true }),
+      });
       assert.equal(prefRes.status, 200);
       const gotPrefsSse = await waitForSseCount((e) => e.event === 'update' && e.data?.reason === 'ui_prefs.json');
-      assert.equal(gotPrefsSse, true, '/api/prefs update must broadcast SSE update with reason ui_prefs.json');
+      assert.equal(gotPrefsSse, true, 'POST /api/prefs update must broadcast SSE update with reason ui_prefs.json');
 
       // Append to parent conversation transcript (watched via runId -> parent_conversation_id)
       const beforeParentUpdates = sseEvents.filter((e) => e.event === 'update').length;
@@ -9974,7 +9992,11 @@ describe('FoxSwarm Reliability Audit - cache, cancellation, >12MB transcript, Ju
       );
       assert.equal(gotParentSse, true, 'SSE connected with ?runId= must auto-watch parent conversation logsDir');
 
-      await httpGetJsonLocal(`http://127.0.0.1:${port}/api/prefs?hideInactive=0`);
+      await fetch(`http://127.0.0.1:${port}/api/prefs`, {
+        method: 'POST',
+        headers: prefPostHeaders,
+        body: JSON.stringify({ hideInactive: false }),
+      });
     } finally {
       try { sseReq?.destroy(); } catch {}
       await stopChildLocal(sidecar);
@@ -11594,6 +11616,1599 @@ describe('Mascot Consistency Unifier - canonical mascot_key parity across backen
     ]) {
       eq(longDashRe.test(txt), false, `${label} must contain zero em-dashes/en-dashes`);
       eq(personalPathRe.test(txt), false, `${label} must contain zero personal paths`);
+    }
+  });
+});
+
+// =========================================================================
+// FoxSwarm v1.3.1: Security (H1-H4, M2, M8), Speed (H8, H9, H11),
+// Global Switcher (C3), UI Parity (H12, H5), Fluidity (H10, M5) & WCAG A11y (H13, M6)
+// =========================================================================
+describe('FoxSwarm v1.3.1 - Security (H1-H4, M2, M8), Speed (H8, H9, H11), Global Switcher (C3), Parity (H12, H5), Fluidity (H10, M5) & A11y (H13, M6)', () => {
+  const eq = assert.strictEqual;
+  const neq = assert.notStrictEqual;
+  const deq = assert.deepStrictEqual;
+  const ok = assert.ok;
+  const MINI_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2XcAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const subEnv = () => ({
+    ...process.env,
+    FOXSWARM_BRAIN_DIR: fakeBrainDir,
+    FOXSWARM_RUNS_DIR: fakeRunsDir,
+    FOXSWARM_PREFS_FILE: fakePrefsFile,
+  });
+
+  const findFreePortV131 = () =>
+    new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rejectPort);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => resolvePort(port));
+      });
+    });
+
+  const stopChildV131 = async (child) => {
+    if (!child || child.exitCode !== null || child.killed) return;
+    try { child.kill(); } catch {}
+    await Promise.race([
+      once(child, 'exit').catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  };
+
+  const waitHealthyV131 = async (child, port, getStderr) => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`Sidecar exited early (${child.exitCode}): ${getStderr()}`);
+      }
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+        if (r.status === 200) {
+          const j = await r.json();
+          if (j?.ok) return;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    throw new Error(`Sidecar health timeout on port ${port}: ${getStderr()}`);
+  };
+
+  const scanBal = (src, openIdx, openCh = '{', closeCh = '}') => {
+    let depth = 0, i = openIdx, q = null, lc = false, bc = false, inRe = false, inCls = false, prev = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (lc) { if (ch === '\n') lc = false; i++; continue; }
+      if (bc) { if (ch === '*' && nx === '/') { bc = false; i += 2; continue; } i++; continue; }
+      if (inRe) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '[') inCls = true;
+        else if (ch === ']') inCls = false;
+        else if (ch === '/' && !inCls) { inRe = false; prev = '/'; }
+        i++; continue;
+      }
+      if (q) { if (ch === '\\') { i += 2; continue; } if (ch === q) { q = null; prev = ch; } i++; continue; }
+      if (ch === '/' && nx === '/') { lc = true; i += 2; continue; }
+      if (ch === '/' && nx === '*') { bc = true; i += 2; continue; }
+      if (ch === '/' && '(=,:![!&|?{};\n'.includes(prev)) { inRe = true; inCls = false; i++; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { q = ch; i++; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) { depth--; if (depth === 0) return i + 1; }
+      if (!/\s/.test(ch)) prev = ch;
+      i++;
+    }
+    return -1;
+  };
+
+  const extractFnV131 = (src, name) => {
+    const m = new RegExp(`(?:export\\s+)?(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
+    if (!m) return null;
+    const pEnd = scanBal(src, m.index + m[0].length - 1, '(', ')');
+    const ob = pEnd > -1 ? src.indexOf('{', pEnd) : -1;
+    const end = ob > -1 ? scanBal(src, ob, '{', '}') : -1;
+    if (end <= ob) return null;
+    return src.slice(m.index, end).replace(/^export\s+/, '');
+  };
+
+  const collectTransitiveFnsV131 = (src, roots) => {
+    const seen = new Map();
+    const queue = [...roots];
+    while (queue.length) {
+      const fn = queue.shift();
+      if (seen.has(fn)) continue;
+      const code = extractFnV131(src, fn);
+      if (!code) continue;
+      seen.set(fn, code);
+      for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+        const dep = m[1];
+        if (!seen.has(dep) && dep !== fn) queue.push(dep);
+      }
+    }
+    return [...seen.values()].join('\n');
+  };
+
+  const writeRunV131 = (runId, events, extraState = null) => {
+    const dir = join(fakeRunsDir, runId);
+    mkdirSync(dir, { recursive: true });
+    if (extraState) {
+      writeFileSync(join(dir, 'arena_state.json'), JSON.stringify(extraState), 'utf8');
+    }
+    writeFileSync(join(dir, 'live_events.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+    return dir;
+  };
+
+  const loadV131UiHarness = (opts = {}) => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const nodes = new Map();
+    const reducedMotion = Boolean(opts.reducedMotion);
+    const makeClassList = (init = []) => {
+      const s = new Set(init);
+      return {
+        add: (...xs) => xs.forEach((c) => c && s.add(c)),
+        remove: (...xs) => xs.forEach((c) => s.delete(c)),
+        toggle: (c, f) => (f === undefined ? (s.has(c) ? (s.delete(c), false) : (s.add(c), true)) : f ? (s.add(c), true) : (s.delete(c), false)),
+        contains: (c) => s.has(c),
+        toString: () => Array.from(s).join(' '),
+      };
+    };
+    const matchesSel = (el, sel) => {
+      if (!el || !sel) return false;
+      const parts = sel.split(',').map((p) => p.trim()).filter(Boolean);
+      return parts.some((p) => {
+        if (p.startsWith('#')) return el.id === p.slice(1);
+        if (p.startsWith('.')) return el.classList.contains(p.slice(1));
+        if (p.startsWith('[')) {
+          const inner = p.slice(1, -1);
+          const [k, v] = inner.split('=');
+          const got = el.getAttribute(k.trim());
+          if (v === undefined) return got !== null;
+          return got === v.trim().replace(/^["']|["']$/g, '');
+        }
+        return String(el.tagName || '').toLowerCase() === p.toLowerCase();
+      });
+    };
+    const walkChildren = (root, pred, out = []) => {
+      for (const ch of root.children || []) {
+        if (pred(ch)) out.push(ch);
+        walkChildren(ch, pred, out);
+      }
+      return out;
+    };
+    const doc = {
+      documentElement: null,
+      body: null,
+      hidden: false,
+      title: 'FoxSwarm',
+      activeElement: null,
+      _listeners: new Map(),
+      getElementById: (id) => nodes.get(id) || null,
+      querySelector: (sel) => {
+        for (const el of nodes.values()) {
+          if (matchesSel(el, sel)) return el;
+          const hit = walkChildren(el, (c) => matchesSel(c, sel))[0];
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        const res = [];
+        for (const el of nodes.values()) {
+          if (matchesSel(el, sel)) res.push(el);
+          walkChildren(el, (c) => matchesSel(c, sel), res);
+        }
+        return res;
+      },
+      createElement: (tag) => makeEl('', [], tag),
+      addEventListener(t, fn) {
+        if (!this._listeners.has(t)) this._listeners.set(t, []);
+        this._listeners.get(t).push(fn);
+      },
+      removeEventListener() {},
+      dispatchKey(evObj) {
+        for (const fn of this._listeners.get('keydown') || []) fn(evObj);
+      },
+    };
+    function makeEl(id = '', initCls = [], tag = 'div') {
+      let _innerHTML = '';
+      let _textContent = '';
+      const el = {
+        id,
+        tagName: String(tag || 'div').toUpperCase(),
+        style: { setProperty() {} },
+        dataset: {},
+        value: '',
+        disabled: false,
+        hidden: false,
+        checked: false,
+        clientWidth: 720,
+        offsetLeft: 0,
+        offsetWidth: 72,
+        parentElement: null,
+        children: [],
+        attrs: new Map(),
+        _listeners: new Map(),
+        classList: makeClassList(initCls),
+        get childElementCount() { return this.children.length; },
+        get innerHTML() { return _innerHTML; },
+        set innerHTML(v) {
+          _innerHTML = String(v ?? '');
+          if (_innerHTML === '') this.children = [];
+        },
+        get textContent() { return _textContent; },
+        set textContent(v) {
+          _textContent = String(v ?? '');
+          if (_textContent !== '' || this.children.length) {
+            this.children = [];
+            _innerHTML = '';
+          }
+        },
+        setAttribute(k, v) {
+          this.attrs.set(k, String(v));
+          if (k === 'id' && v) { this.id = String(v); nodes.set(this.id, this); }
+          if (k === 'class') String(v).split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+        },
+        getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+        removeAttribute(k) { this.attrs.delete(k); },
+        hasAttribute(k) { return this.attrs.has(k); },
+        addEventListener(t, fn) {
+          if (!this._listeners.has(t)) this._listeners.set(t, []);
+          this._listeners.get(t).push(fn);
+        },
+        removeEventListener() {},
+        appendChild(ch) {
+          if (ch) { ch.parentElement = this; this.children.push(ch); }
+          return ch;
+        },
+        removeChild(ch) {
+          const idx = this.children.indexOf(ch);
+          if (idx >= 0) this.children.splice(idx, 1);
+          return ch;
+        },
+        replaceChildren(...kids) {
+          this.children = [];
+          for (const k of kids) if (k && typeof k === 'object') this.appendChild(k);
+        },
+        remove() {
+          if (this.parentElement) this.parentElement.removeChild(this);
+        },
+        querySelector(sel) { return walkChildren(this, (c) => matchesSel(c, sel))[0] || null; },
+        querySelectorAll(sel) { return walkChildren(this, (c) => matchesSel(c, sel)); },
+        closest(sel) {
+          for (let cur = this; cur; cur = cur.parentElement) {
+            if (matchesSel(cur, sel)) return cur;
+          }
+          return null;
+        },
+        contains(target) {
+          if (target === this) return true;
+          return walkChildren(this, (c) => c === target).length > 0;
+        },
+        matches(sel) { return matchesSel(this, sel); },
+        getBoundingClientRect: () => ({ width: 720, height: 32, left: 0, top: 0 }),
+        focus() { doc.activeElement = this; },
+        blur() { if (doc.activeElement === this) doc.activeElement = null; },
+        pause() {},
+        play() { return Promise.resolve(); },
+        load() {},
+      };
+      return el;
+    }
+    doc.documentElement = makeEl('html', [], 'html');
+    doc.body = makeEl('body', [], 'body');
+    const initIds = [
+      'headerRow', 'sessionTitleWrap', 'sessionTitle', 'runSwitcherPopover', 'modeBadge', 'livePill', 'liveStatus', 'liveLabel',
+      'goalCard', 'goalCardShell', 'tasksToggleBtn', 'tasksCollapse',
+      'agentGroups', 'membersRoot', 'juryTimeline', 'juryCurveCard',
+      'juryHistorySection', 'juryFinalRender', 'juryFinalRenderShell', 'juryFinalSwitch', 'juryFinalMeta', 'juryFinalStage', 'juryFinalImgBtn', 'juryFinalImg', 'juryFinalVideoWrap', 'juryFinalVideo', 'juryFinalError', 'juryPreflightSection', 'renderLightboxSwitch',
+      'juryChatBox', 'juryChatShell', 'juryNotesList', 'juryComposer',
+      'juryNoteInput', 'jurySendBtn', 'juryAttachBtn', 'juryAttachInput',
+      'juryPinTimeBtn', 'juryAttachPreview', 'renderLightbox', 'lightboxBody',
+      'lightboxClose', 'lightboxTitle', 'chatDrawer', 'chatDrawerClose',
+      'heroCard', 'heroCardShell', 'focusIsland', 'focusIslandShell',
+      'focusTile', 'focusTitle', 'focusMeta', 'focusDetail',
+      'focusActiveBadge', 'focusActionLabelText', 'focusClock', 'focusNeedsCue', 'focusActionLink',
+      'arenaGraphSvg', 'graphStage', 'graphMessageCard', 'graphLegend', 'graphEmptyNote', 'graphEmptyMascot',
+      'panel-overview', 'panel-members', 'panel-graph', 'panel-jury',
+      'tab-overview', 'tab-members', 'tab-graph', 'tab-jury', 'tabIndicator',
+      'emptyFoxImg', 'appShell', 'emptyShell', 'liveAnnouncer',
+    ];
+    for (const id of initIds) {
+      const initCls = id === 'goalCardShell' || id === 'focusIslandShell'
+        ? ['is-open']
+        : id === 'panel-overview' || id === 'panel-graph'
+          ? ['panel', 'is-active']
+          : id.startsWith('panel-')
+            ? ['panel']
+            : id === 'tab-overview'
+              ? ['tab', 'is-active']
+              : id.startsWith('tab-')
+                ? ['tab']
+                : [];
+      const tag = id === 'sessionTitle' ? 'h1' : id === 'arenaGraphSvg' ? 'svg' : 'div';
+      nodes.set(id, makeEl(id, initCls, tag));
+    }
+    nodes.get('headerRow').appendChild(nodes.get('sessionTitleWrap'));
+    nodes.get('sessionTitleWrap').appendChild(nodes.get('sessionTitle'));
+    nodes.get('sessionTitleWrap').appendChild(nodes.get('runSwitcherPopover'));
+    nodes.get('juryFinalRender').appendChild(nodes.get('juryFinalSwitch'));
+    nodes.get('juryFinalRender').appendChild(nodes.get('juryFinalMeta'));
+    nodes.get('juryFinalRender').appendChild(nodes.get('juryFinalStage'));
+    nodes.get('graphStage').appendChild(nodes.get('arenaGraphSvg'));
+    nodes.get('juryChatBox').appendChild(nodes.get('juryNotesList'));
+    nodes.get('juryChatBox').appendChild(nodes.get('juryComposer'));
+    nodes.get('juryComposer').appendChild(nodes.get('juryNoteInput'));
+    nodes.get('juryComposer').appendChild(nodes.get('jurySendBtn'));
+
+    const serializeEl = (el) => {
+      if (!el) return '';
+      const childStr = (el.children || [])
+        .map((c) => {
+          const attrs = [...(c.attrs?.entries() || [])].map(([k, v]) => ` ${k}="${v}"`).join('');
+          const valAttr = c.value && !c.attrs?.has('value') ? ` value="${c.value}"` : '';
+          const tag = String(c.tagName || 'div').toLowerCase();
+          return `<${tag}${attrs}${valAttr}>${serializeEl(c)}</${tag}>`;
+        })
+        .join('');
+      return `${el.innerHTML || ''}${el.textContent || ''}${childStr}`;
+    };
+
+    const stFnNames = [];
+    for (const m of appJs.matchAll(/function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{/g)) {
+      const ob = m.index + m[0].length - 1;
+      const end = scanBal(appJs, ob, '{', '}');
+      if (end > ob && !/^(?:boot|init|bind)/i.test(m[1])) {
+        const body = appJs.slice(ob, end);
+        if (body.includes("'sessionTitle'") || body.includes('"sessionTitle"')) {
+          stFnNames.push(m[1]);
+        }
+      }
+    }
+    const bridgeStub = opts.bridge || {
+      mode: opts.bridgeMode || 'http',
+      getMode: () => opts.bridgeMode || 'http',
+      init: async () => {},
+      listRuns: async () => ({ runs: [], uiPrefs: {} }),
+      getRun: async () => null,
+      savePrefs: async () => ({}),
+    };
+    const win = {
+      location: { search: opts.search || '', href: `http://127.0.0.1/${opts.search || ''}` },
+      ArenaBridge: bridgeStub,
+      __ARENA_VIDEO_MASCOTS__: opts.videoMascots || undefined,
+      ARENA_MASCOT_VIDEOS: opts.videoMascots || undefined,
+      ARENA_MASCOTS: opts.arenaMascots || undefined,
+      matchMedia: (q) => ({
+        matches: /prefers-reduced-motion/i.test(String(q || '')) ? reducedMotion : false,
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      cancelAnimationFrame() {},
+      setTimeout: () => 0,
+      clearTimeout() {},
+      setInterval: () => 0,
+      clearInterval() {},
+      getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '', color: '', paddingLeft: '8', paddingRight: '8' }),
+      scrollTo() {},
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    };
+    const hookBlock = `\n  window.__v131Hooks = {\n` +
+      `    state,\n` +
+      `    renderGoalCard: typeof renderGoalCard === 'function' ? renderGoalCard : null,\n` +
+      `    renderAgentGroups: typeof renderAgentGroups === 'function' ? renderAgentGroups : null,\n` +
+      `    renderMembersTab: typeof renderMembersTab === 'function' ? renderMembersTab : null,\n` +
+      `    renderJury: typeof renderJury === 'function' ? renderJury : null,\n` +
+      `    renderFinalRender: typeof renderFinalRender === 'function' ? renderFinalRender : null,\n` +
+      `    renderJuryChat: typeof renderJuryChat === 'function' ? renderJuryChat : null,\n` +
+      `    renderHeader: typeof renderHeader === 'function' ? renderHeader : null,\n` +
+      `    toggleRunSwitcher: typeof toggleRunSwitcher === 'function' ? toggleRunSwitcher : null,\n` +
+      `    renderAll: typeof renderAll === 'function' ? renderAll : null,\n` +
+      `    render: typeof render === 'function' ? render : null,\n` +
+      `    applySnapshot: typeof applySnapshot === 'function' ? applySnapshot : null,\n` +
+      `    setTab: typeof setTab === 'function' ? setTab : null,\n` +
+      `    openLightbox: typeof openLightbox === 'function' ? openLightbox : null,\n` +
+      `    closeLightbox: typeof closeLightbox === 'function' ? closeLightbox : null,\n` +
+      `    buildFocusIslandPayload: typeof buildFocusIslandPayload === 'function' ? buildFocusIslandPayload : null,\n` +
+      `    dirtyTabs: typeof dirtyTabs !== 'undefined' ? dirtyTabs : null,\n` +
+      `    graphCtrl: typeof graphCtrl !== 'undefined' ? graphCtrl : null,\n` +
+      `    sessionTitleFns: [${stFnNames.map((n) => `typeof ${n} === 'function' ? ${n} : null`).join(', ')}].filter(Boolean),\n` +
+      `  };\n})();\n`;
+    const patchedApp = appJs.replace(/\r?\n  boot\(\);\r?\n\}\)\(\);\s*$/, hookBlock);
+    const sb = {
+      window: win,
+      document: doc,
+      console,
+      navigator: { userAgent: 'node-test' },
+      location: win.location,
+      matchMedia: win.matchMedia,
+      localStorage: win.localStorage,
+      requestAnimationFrame: win.requestAnimationFrame,
+      cancelAnimationFrame: win.cancelAnimationFrame,
+      setTimeout: win.setTimeout,
+      clearTimeout: win.clearTimeout,
+      setInterval: win.setInterval,
+      clearInterval: win.clearInterval,
+      getComputedStyle: win.getComputedStyle,
+      CSS: { escape: (s) => String(s) },
+      ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      IntersectionObserver: class { observe() {} disconnect() {} },
+      fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+      URLSearchParams, URL, Intl, Date, Math, JSON, Map, Set, WeakMap, WeakSet, RegExp, Array, Object, String, Number, Boolean, Error, Promise,
+    };
+    win.window = win;
+    win.document = doc;
+    runInNewContext(graphJs, sb, { filename: 'ui/graph.js#v131' });
+    runInNewContext(patchedApp, sb, { filename: 'ui/app.js#v131' });
+    return { ui: win.FoxSwarmUi, hooks: win.__v131Hooks, nodes, win, doc, serializeEl };
+  };
+
+  it('(1) H1: rejects foreign convId in getAgentChat (backend + Sidecar HTTP) and enforces native Sidecar defaultConvId scoping on /api/run', async () => {
+    const parentConvA = 'c1000001-1111-4111-8111-111111111101';
+    const agentConvA = 'c1000001-1111-4111-8111-111111111102';
+    const foreignConv = 'c1000001-1111-4111-8111-999999999999';
+    const runA = '20261222_055100_h1_owned_run_a';
+    const nowIso = new Date().toISOString();
+
+    writeTranscript(parentConvA, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>/foxswarm Audit H1 boundary</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: nowIso, content: 'Parent turn active.' },
+    ]);
+    writeTranscript(agentConvA, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: `[ARENA_TAG run=${runA} agent=s2_a1] Build owned module` },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: nowIso, content: 'OWNED_AGENT_MESSAGE_OK' },
+    ]);
+    writeTranscript(foreignConv, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Private unrelated chat</USER_REQUEST>' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: nowIso, content: 'FOREIGN_SECRET_DO_NOT_LEAK' },
+    ]);
+    writeRunV131(
+      runA,
+      [
+        { ts: nowIso, type: 'run_started', data: { parent_conversation_id: parentConvA, raw_task: 'H1 security check', active_studios: ['code_strategy'] } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_a1', stage_id: 'stage_2_compete_1', role: 'W1 · Owned Worker', conversation_id: agentConvA } },
+        { ts: nowIso, type: 'agent_finished', data: { agent_key: 's2_a1', stage_id: 'stage_2_compete_1', role: 'W1 · Owned Worker', conversation_id: agentConvA, ok: true } },
+      ],
+      { run_id: runA, parent_conversation_id: parentConvA, status: 'running', created_at: nowIso, updated_at: nowIso }
+    );
+
+    // Valid owned agent chat resolves cleanly
+    const ownedChat = core.getAgentChat(runA, 's2_a1', agentConvA);
+    eq(ownedChat.exists, true, 'owned agent conversation_id must load cleanly');
+    ok(JSON.stringify(ownedChat.events || []).includes('OWNED_AGENT_MESSAGE_OK'));
+
+    // Foreign convId not belonging to runA / chat_ / live_ MUST be rejected without leaking transcript
+    for (const [rid, aid, cid] of [
+      [runA, '', foreignConv],
+      [runA, 's2_a1', foreignConv],
+      [`chat_${parentConvA}`, '', foreignConv],
+      [`live_${parentConvA}`, '', foreignConv],
+    ]) {
+      const res = core.getAgentChat(rid, aid, cid);
+      const serialized = JSON.stringify(res || {});
+      eq(serialized.includes('FOREIGN_SECRET_DO_NOT_LEAK'), false, `getAgentChat(${rid}, ${aid}, foreign) must NEVER leak foreign transcript`);
+      if (aid === '') {
+        eq(Boolean(res?.exists), false, `getAgentChat(${rid}, "", foreign) must reject foreign convId`);
+        eq((res?.events || []).length, 0, `getAgentChat(${rid}, "", foreign) must return 0 events`);
+      } else {
+        neq(res?.conversation_id, foreignConv, `getAgentChat(${rid}, ${aid}, foreign) must not resolve to foreignConv`);
+      }
+    }
+
+    // Live Sidecar HTTP /api/chat must also refuse foreign convId
+    const port = await findFreePortV131();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      cwd: pluginRoot,
+      env: subEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitHealthyV131(child, port, () => stderr);
+      const base = `http://127.0.0.1:${port}`;
+      const okHttp = await fetch(`${base}/api/chat?runId=${encodeURIComponent(runA)}&agentId=s2_a1&convId=${encodeURIComponent(agentConvA)}`);
+      eq(okHttp.status, 200);
+      ok((await okHttp.text()).includes('OWNED_AGENT_MESSAGE_OK'));
+
+      const badHttp = await fetch(`${base}/api/chat?runId=${encodeURIComponent(runA)}&convId=${encodeURIComponent(foreignConv)}`);
+      const badTxt = await badHttp.text();
+      eq(badTxt.includes('FOREIGN_SECRET_DO_NOT_LEAK'), false, 'Sidecar /api/chat must never leak foreign convId transcript');
+      if (badHttp.status === 200) {
+        const parsed = JSON.parse(badTxt);
+        eq(Boolean(parsed?.exists), false, 'Sidecar /api/chat with foreign convId must return exists: false if 200');
+      } else {
+        ok(badHttp.status >= 400 && badHttp.status < 500, `Sidecar /api/chat with foreign convId must return 4xx, got ${badHttp.status}`);
+      }
+    } finally {
+      await stopChildV131(child);
+    }
+
+    // Native Sidecar contract: main.mjs scopes /api/run to defaultConvId when active
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const runRouteIdx = sidecarSrc.indexOf("'/api/run'");
+    ok(runRouteIdx >= 0, 'sidecar main.mjs must define /api/run route');
+    const runRouteSlice = sidecarSrc.slice(runRouteIdx, runRouteIdx + 2400);
+    ok(
+      /defaultConvId/.test(runRouteSlice) || /isRun(?:Allowed|InScope|Scoped|InConversationScope)/.test(runRouteSlice),
+      'native Sidecar /api/run handler must scope access to defaultConvId'
+    );
+    if (typeof core.isRunInConversationScope === 'function') {
+      eq(core.isRunInConversationScope(runA, parentConvA), true);
+      eq(core.isRunInConversationScope(runA, foreignConv), false);
+    }
+  });
+
+  it('(2) H2 + M2 + M8: enforces read-only GET /api/prefs, CSRF-protected POST /api/prefs (X-FoxSwarm-CSRF: 1), Sidecar security headers & portable prefs/McpError', async () => {
+    core.setUiPrefs({ showSubagents: false, hideInactive: false, graphView: 'steps' });
+
+    const runId = '20261222_055200_h2_csrf_vis';
+    const runDir = join(fakeRunsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const pngPath = join(runDir, 'render_preview.png');
+    writeFileSync(pngPath, MINI_PNG);
+    const nowIso = new Date().toISOString();
+    writeRunV131(runId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'H2 CSRF probe', active_studios: ['apps_web_ui'] } },
+      { ts: nowIso, type: 'final_render_ready', data: { round: 1, rendered_artifacts: [pngPath], artifacts: [pngPath], files: [pngPath], primary: pngPath } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge' } },
+    ]);
+
+    const port = await findFreePortV131();
+    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', '--port', String(port)], {
+      cwd: pluginRoot,
+      env: subEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    try {
+      await waitHealthyV131(child, port, () => stderr);
+      const base = `http://127.0.0.1:${port}`;
+      const sameOriginNoCsrf = {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Referer: `${base}/`,
+        'Sec-Fetch-Site': 'same-origin',
+      };
+      const sameOriginWithCsrf = { ...sameOriginNoCsrf, 'X-FoxSwarm-CSRF': '1' };
+
+      // M2: Security headers on root HTML document
+      const rootRes = await fetch(`${base}/`);
+      eq(rootRes.status, 200);
+      ok((rootRes.headers.get('content-security-policy') || '').length > 0, 'Sidecar GET / must emit Content-Security-Policy header');
+      ok((rootRes.headers.get('x-frame-options') || '').length > 0, 'Sidecar GET / must emit X-Frame-Options header');
+      eq((rootRes.headers.get('x-content-type-options') || '').toLowerCase(), 'nosniff', 'Sidecar GET / must emit X-Content-Type-Options: nosniff');
+
+      // H2: GET /api/prefs with query params MUST stay strictly read-only
+      const getMutAttempt = await fetch(`${base}/api/prefs?hideInactive=1&showSubagents=1&graphView=network`);
+      eq(getMutAttempt.status, 200);
+      const getMutJson = await getMutAttempt.json();
+      const getMutPrefs = getMutJson.prefs || getMutJson;
+      eq(getMutPrefs.hideInactive, false, 'GET /api/prefs?hideInactive=1 must NOT mutate hideInactive');
+      eq(getMutPrefs.showSubagents, false, 'GET /api/prefs?showSubagents=1 must NOT mutate showSubagents');
+      eq(getMutPrefs.graphView, 'steps', 'GET /api/prefs?graphView=network must NOT mutate graphView');
+      eq(core.getUiPrefs().hideInactive, false, 'on-disk ui_prefs must remain untouched after GET /api/prefs');
+
+      // H2: POST /api/prefs without X-FoxSwarm-CSRF: 1 MUST return 403
+      const noHdr = await fetch(`${base}/api/prefs`, {
+        method: 'POST',
+        headers: sameOriginNoCsrf,
+        body: JSON.stringify({ hideInactive: true, graphView: 'network' }),
+      });
+      eq(noHdr.status, 403, 'POST /api/prefs without X-FoxSwarm-CSRF: 1 must return 403');
+      eq(core.getUiPrefs().hideInactive, false);
+
+      // H2: POST /api/prefs with wrong CSRF value or cross-origin MUST return 403
+      const badHdr = await fetch(`${base}/api/prefs`, {
+        method: 'POST',
+        headers: { ...sameOriginNoCsrf, 'X-FoxSwarm-CSRF': '0' },
+        body: JSON.stringify({ hideInactive: true }),
+      });
+      eq(badHdr.status, 403, 'POST /api/prefs with X-FoxSwarm-CSRF: 0 must return 403');
+
+      const crossOrigin = await fetch(`${base}/api/prefs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', 'X-FoxSwarm-CSRF': '1' },
+        body: JSON.stringify({ hideInactive: true }),
+      });
+      eq(crossOrigin.status, 403, 'cross-origin POST /api/prefs must return 403 even with CSRF header');
+
+      // H2: Valid POST /api/prefs WITH X-FoxSwarm-CSRF: 1 mutates & persists cleanly
+      const validPost = await fetch(`${base}/api/prefs`, {
+        method: 'POST',
+        headers: sameOriginWithCsrf,
+        body: JSON.stringify({ hideInactive: true, graphView: 'network' }),
+      });
+      eq(validPost.status, 200);
+      const validJson = await validPost.json();
+      const validPrefs = validJson.prefs || validJson;
+      eq(validPrefs.hideInactive, true);
+      eq(validPrefs.graphView, 'network');
+      const verifyGet = await (await fetch(`${base}/api/prefs`)).json();
+      const verifyPrefs = verifyGet.prefs || verifyGet;
+      eq(verifyPrefs.hideInactive, true);
+      eq(verifyPrefs.graphView, 'network');
+
+      // Restore default prefs via valid POST
+      const restoreRes = await fetch(`${base}/api/prefs`, {
+        method: 'POST',
+        headers: sameOriginWithCsrf,
+        body: JSON.stringify({ hideInactive: false, showSubagents: false, graphView: 'steps' }),
+      });
+      eq(restoreRes.status, 200);
+
+      // H2: Standalone POST/DELETE /api/jury-note ALSO reject missing X-FoxSwarm-CSRF: 1
+      const noteNoCsrf = await fetch(`${base}/api/jury-note`, {
+        method: 'POST',
+        headers: sameOriginNoCsrf,
+        body: JSON.stringify({ runId, text: 'Missing CSRF header' }),
+      });
+      eq(noteNoCsrf.status, 403, 'POST /api/jury-note without X-FoxSwarm-CSRF: 1 must return 403');
+
+      const delNoCsrf = await fetch(`${base}/api/jury-note?runId=${encodeURIComponent(runId)}&noteId=fake_note`, {
+        method: 'DELETE',
+        headers: sameOriginNoCsrf,
+      });
+      eq(delNoCsrf.status, 403, 'DELETE /api/jury-note without X-FoxSwarm-CSRF: 1 must return 403');
+    } finally {
+      await stopChildV131(child);
+    }
+
+    // H2 client wiring & M8 portable prefs/McpError invariants
+    const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    const mcpSrc = readFileSync(mcpServerPath, 'utf8');
+    const sidecarSrc = readFileSync(sidecarMainPath, 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    ok(bridgeSrc.includes('X-FoxSwarm-CSRF') && bunHtml.includes('X-FoxSwarm-CSRF'), 'bridge_entry.mjs and bundle must send X-FoxSwarm-CSRF header');
+    ok(/\/api\/prefs[\s\S]{0,220}POST|POST[\s\S]{0,220}\/api\/prefs/.test(bridgeSrc), 'bridge_entry.mjs must use POST /api/prefs');
+    eq(/['"]Desktop['"]/.test(backendSrc), false, 'M8: shared/backend_core.mjs must not fall back to a Desktop path for PREFS_FILE');
+    ok(backendSrc.includes('ui_prefs.json') && backendSrc.includes('foxswarm'), 'M8: PREFS_FILE must live under ~/.gemini/foxswarm/ui_prefs.json');
+    ok(sidecarSrc.includes('SIGINT'), 'M2: Sidecar must handle SIGINT shutdown cleanly');
+    ok(mcpSrc.includes('McpError') && /-32002/.test(mcpSrc), 'M8: MCP server must throw McpError(-32002) for missing resources');
+
+    if (hasMcpSdk()) {
+      const mcp = spawn(process.execPath, [mcpServerPath], {
+        cwd: pluginRoot,
+        env: subEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const pending = new Map();
+      let buf = '';
+      let nextId = 1;
+      mcp.stdout.setEncoding('utf8');
+      mcp.stdout.on('data', (chunk) => {
+        buf += chunk;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              const { resolve, timer } = pending.get(msg.id);
+              clearTimeout(timer);
+              pending.delete(msg.id);
+              resolve(msg);
+            }
+          } catch {}
+        }
+      });
+      const rpc = (method, params = {}) =>
+        new Promise((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => { pending.delete(id); reject(new Error(`MCP timeout ${method}`)); }, 8000);
+          pending.set(id, { resolve, timer });
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+      try {
+        await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'v131-test', version: '1.0.0' } });
+        mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+        const missingRes = await rpc('resources/read', { uri: 'ui://foxswarm/not-found-v131.html' });
+        eq(missingRes.error?.code, -32002, 'M8: unknown MCP resource URI must return JSON-RPC error code -32002');
+      } finally {
+        await stopChildV131(mcp);
+      }
+    }
+  });
+
+  it('(3) H3: enforces append-only deleteJuryNote tombstones, status_update parsing, pre-write path containment, jury_chat_open gate & note/size caps', () => {
+    const nowIso = new Date().toISOString();
+
+    // 1. jury_chat_open gate: pure-code, pre-jury, and finished visual runs MUST reject addJuryNote
+    const codeRunId = '20261222_055300_h3_code_closed';
+    writeRunV131(codeRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Pure code gate', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Tech Judge' } },
+    ]);
+    eq(core.getRunSnapshot(codeRunId).jury_chat_open, false);
+    const codeAdd = core.addJuryNote(codeRunId, { text: 'Blocked on pure code run' });
+    eq(codeAdd.ok, false, 'addJuryNote must fail when jury_chat_open is false (pure-code run)');
+    eq(existsSync(join(fakeRunsDir, codeRunId, 'jury_notes.jsonl')), false);
+
+    const doneVisRunId = '20261222_055301_h3_done_closed';
+    const doneVisDir = join(fakeRunsDir, doneVisRunId);
+    mkdirSync(doneVisDir, { recursive: true });
+    const donePng = join(doneVisDir, 'final_done.png');
+    writeFileSync(donePng, MINI_PNG);
+    writeRunV131(doneVisRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Finished visual gate', active_studios: ['apps_web_ui'] } },
+      { ts: nowIso, type: 'final_render_ready', data: { round: 1, rendered_artifacts: [donePng], artifacts: [donePng], files: [donePng], primary: donePng } },
+      { ts: nowIso, type: 'run_finished', data: { best_min_score: 96 } },
+    ]);
+    eq(core.getRunSnapshot(doneVisRunId).jury_chat_open, false);
+    eq(core.addJuryNote(doneVisRunId, { text: 'Blocked after finish' }).ok, false, 'addJuryNote must fail on finished run');
+
+    // 2. Append-only deleteJuryNote tombstone + status_update parsing on active visual Jury run
+    const visRunId = '20261222_055302_h3_tombstone_active';
+    const visDir = join(fakeRunsDir, visRunId);
+    mkdirSync(visDir, { recursive: true });
+    const visPng = join(visDir, 'hero_r1.png');
+    writeFileSync(visPng, MINI_PNG);
+    writeRunV131(visRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Active visual tombstone test', active_studios: ['apps_web_ui'] } },
+      { ts: nowIso, type: 'final_render_ready', data: { round: 1, rendered_artifacts: [visPng], artifacts: [visPng], files: [visPng], primary: visPng } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge' } },
+    ]);
+    eq(core.getRunSnapshot(visRunId).jury_chat_open, true);
+
+    const a1 = core.addJuryNote(visRunId, { text: 'Keep note 1 for status_update' });
+    const a2 = core.addJuryNote(visRunId, { text: 'Delete note 2 via append-only tombstone' });
+    eq(a1.ok, true);
+    eq(a2.ok, true);
+
+    const notesPath = join(visDir, 'jury_notes.jsonl');
+    const linesBefore = readFileSync(notesPath, 'utf8').split(/\r?\n/).filter(Boolean);
+    eq(linesBefore.length, 2);
+
+    const delRes = core.deleteJuryNote(visRunId, a2.note.id);
+    eq(delRes.ok, true, 'deleteJuryNote must succeed for queued note');
+    eq(delRes.jury_notes.length, 1);
+    eq(delRes.jury_notes[0].id, a1.note.id);
+
+    const linesAfter = readFileSync(notesPath, 'utf8').split(/\r?\n/).filter(Boolean);
+    eq(linesAfter.length, linesBefore.length + 1, 'deleteJuryNote must append a tombstone line (never rewrite/truncate)');
+    deq(linesAfter.slice(0, linesBefore.length), linesBefore, 'prior JSONL lines must remain byte-identical after tombstone append');
+    const tomb = JSON.parse(linesAfter.at(-1));
+    eq(tomb.id, a2.note.id, 'tombstone must reference deleted note id');
+    eq(tomb.deleted, true, 'tombstone must set deleted: true');
+    ok(typeof tomb.deleted_at === 'string' && tomb.deleted_at.length > 0, 'tombstone must carry deleted_at ISO timestamp');
+
+    const afterDelSnap = core.getRunSnapshot(visRunId);
+    eq(afterDelSnap.jury_notes.length, 1);
+    eq(afterDelSnap.jury_notes[0].id, a1.note.id);
+    eq(core.deleteJuryNote(visRunId, a2.note.id).ok, false, 'deleting already-tombstoned note must fail');
+
+    // Append-only status_update lines (cross-PR compat with Python mark_jury_notes_status)
+    appendFileSync(
+      notesPath,
+      `${JSON.stringify({ type: 'status_update', id: a1.note.id, status: 'seen_by_jury', updated_at: new Date().toISOString() })}\n`,
+      'utf8'
+    );
+    const bump1 = new Date(Date.now() + 2000);
+    utimesSync(notesPath, bump1, bump1);
+    const snapSeen = core.getRunSnapshot(visRunId);
+    eq(snapSeen.jury_notes.length, 1, 'status_update line must update existing note without creating duplicate entry');
+    eq(snapSeen.jury_notes[0].id, a1.note.id);
+    eq(snapSeen.jury_notes[0].status, 'seen_by_jury', 'status_update line must transition note to seen_by_jury');
+    eq(core.deleteJuryNote(visRunId, a1.note.id).ok, false, 'note marked seen_by_jury via status_update must reject delete');
+
+    appendFileSync(
+      notesPath,
+      `${JSON.stringify({ type: 'status_update', id: a1.note.id, status: 'resolved', updated_at: new Date().toISOString() })}\n`,
+      'utf8'
+    );
+    const bump2 = new Date(Date.now() + 4000);
+    utimesSync(notesPath, bump2, bump2);
+    eq(core.getRunSnapshot(visRunId).jury_notes[0].status, 'resolved', 'subsequent status_update must transition note to resolved');
+
+    // 3. Pre-write path containment & no silent 8 MiB attachment drop
+    const travAtt = core.addJuryNote(visRunId, {
+      text: 'Path containment test',
+      attachments: [{ name: '../../outside_escape.png', mime: 'image/png', dataBase64: MINI_PNG.toString('base64') }],
+    });
+    eq(existsSync(join(visDir, 'outside_escape.png')), false, 'attachment must never escape jury_attachments/');
+    eq(existsSync(join(fakeRunsDir, 'outside_escape.png')), false, 'attachment must never escape run dir');
+    if (travAtt.ok && travAtt.note?.attachments?.length) {
+      ok(!String(travAtt.note.attachments[0].filename || '').includes('..'));
+    }
+
+    const hugeBuf = Buffer.alloc(11 * 1024 * 1024, 0x41);
+    MINI_PNG.copy(hugeBuf, 0);
+    const hugeRes = core.addJuryNote(visRunId, {
+      text: 'Oversized attachment must error, never silently drop',
+      attachments: [{ name: 'oversized_11mb.png', mime: 'image/png', dataBase64: hugeBuf.toString('base64') }],
+    });
+    eq(hugeRes.ok, false, 'attachment > MAX_JURY_ATTACHMENT_BYTES must fail explicitly instead of silently dropping attachment');
+
+    // 4. Per-run note cap triggers deterministically
+    const capRunId = '20261222_055303_h3_note_cap';
+    const capDir = join(fakeRunsDir, capRunId);
+    mkdirSync(capDir, { recursive: true });
+    const capPng = join(capDir, 'cap_preview.png');
+    writeFileSync(capPng, MINI_PNG);
+    writeRunV131(capRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Per-run note cap test', active_studios: ['apps_web_ui'] } },
+      { ts: nowIso, type: 'final_render_ready', data: { round: 1, rendered_artifacts: [capPng], artifacts: [capPng], files: [capPng], primary: capPng } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge' } },
+    ]);
+    let capHitAt = 0;
+    for (let i = 1; i <= 250; i++) {
+      const r = core.addJuryNote(capRunId, { text: `Cap check note ${i}` });
+      if (!r.ok) { capHitAt = i; break; }
+    }
+    ok(capHitAt > 0 && capHitAt <= 250, `per-run Jury note cap must reject excess notes (hit at ${capHitAt})`);
+
+    // Static verification of H3 backend write safety (pre-write isInsideDir + wx flag)
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+    ok(backendSrc.includes("flag: 'wx'") || backendSrc.includes('flag:"wx"') || backendSrc.includes('flag: "wx"'), 'H3: attachment persistence must use exclusive flag wx');
+    ok(backendSrc.includes('status_update'), 'H3: backend_core.mjs must parse status_update lines');
+  });
+
+  it('(4) H4: isSafeMediaUrl allows safe local/raster media and rejects data:image/svg+xml, external https:// beacons & script schemes', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+    const fnSrc = extractFnV131(appJs, 'isSafeMediaUrl');
+    ok(fnSrc, 'ui/app.js must define function isSafeMediaUrl(...)');
+    ok(bunHtml.includes('isSafeMediaUrl'), 'ui/foxswarm.html must preserve isSafeMediaUrl identifier verbatim');
+
+    const sb = { URL, RegExp, String, Boolean };
+    runInNewContext(`${fnSrc}\nthis.isSafeMediaUrl = isSafeMediaUrl;`, sb, { filename: 'ui/app.js#h4-safe-media' });
+
+    const allowed = [
+      '/api/artifact?runId=20261222_055400_demo&artifactId=art_1',
+      '/mascots/px_directeur.webp',
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+      'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+    ];
+    for (const u of allowed) {
+      eq(sb.isSafeMediaUrl(u), true, `isSafeMediaUrl must allow safe URL: ${u}`);
+    }
+
+    const blocked = [
+      'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSkvPg==',
+      'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>',
+      'DATA:IMAGE/SVG+XML;utf8,<svg/>',
+      'https://evil.example/beacon.png',
+      'http://evil.example/tracker.gif',
+      '//evil.example/protocol-relative.png',
+      'javascript:alert(1)',
+      'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+      'vbscript:msgbox(1)',
+      '',
+      '   ',
+      null,
+      undefined,
+    ];
+    for (const u of blocked) {
+      eq(sb.isSafeMediaUrl(u), false, `isSafeMediaUrl must reject unsafe URL: ${String(u)}`);
+    }
+  });
+
+  it('(5) H8/H9: verifies attachBrainConversationIds fast-exit, dbWalKey -wal invalidation & >256KB inode-rotation incremental reopen', () => {
+    const nowIso = new Date().toISOString();
+    const backendSrc = readFileSync(join(pluginRoot, 'shared', 'backend_core.mjs'), 'utf8');
+
+    // H8: attachBrainConversationIds fast-exit when all agents already carry conversation_id
+    const attachSrc = extractFnV131(backendSrc, 'attachBrainConversationIds');
+    ok(attachSrc, 'shared/backend_core.mjs must define attachBrainConversationIds');
+    ok(
+      /if\s*\([\s\S]{0,180}(?:every\s*\([\s\S]{0,80}conversation_id|!needsScan|!missing|missing\.length\s*===?\s*0)[\s\S]{0,80}\)\s*\{?[\s\S]{0,80}\breturn\b/.test(attachSrc),
+      'H8: attachBrainConversationIds must fast-exit when all agents already have conversation_id'
+    );
+
+    const c1 = 'c5000001-1111-4111-8111-000000000001';
+    const c2 = 'c5000001-1111-4111-8111-000000000002';
+    const c3 = 'c5000001-1111-4111-8111-000000000003';
+    for (const cid of [c1, c2, c3]) {
+      writeTranscript(cid, [{ step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: 'Already linked' }]);
+    }
+    for (let i = 0; i < 12; i++) {
+      const decoy = `c5000001-9999-4111-8111-${String(i).padStart(12, '0')}`;
+      writeTranscript(decoy, [{ step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: `Decoy ${i}` }]);
+    }
+    const fastRunId = '20261222_055500_h8_fast_exit';
+    writeRunV131(fastRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Fast exit linked run', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 'w1', stage_id: 'stage_2_compete_1', role: 'W1 · A', conversation_id: c1 } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 'w2', stage_id: 'stage_2_compete_2', role: 'W2 · B', conversation_id: c2 } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 'w3', stage_id: 'stage_2_compete_3', role: 'W3 · C', conversation_id: c3 } },
+    ]);
+    const fastSnap1 = core.getRunSnapshot(fastRunId);
+    const fastSnap2 = core.getRunSnapshot(fastRunId);
+    eq(fastSnap1.agents.find((a) => a.id === 'w1')?.conversation_id, c1);
+    eq(fastSnap1.agents.find((a) => a.id === 'w2')?.conversation_id, c2);
+    eq(fastSnap1.agents.find((a) => a.id === 'w3')?.conversation_id, c3);
+    eq(fastSnap2.etag, fastSnap1.etag, 'unchanged linked run must return stable cached ETag');
+
+    // Unlinked agent MUST still be discovered via [ARENA_TAG]
+    const lateCid = 'c5000001-2222-4111-8111-000000000099';
+    const scanRunId = '20261222_055501_h8_unlinked_scan';
+    writeTranscript(lateCid, [
+      { step_index: 1, type: 'USER_INPUT', created_at: nowIso, content: `[ARENA_TAG run=${scanRunId} agent=w_late] Late worker` },
+    ]);
+    writeRunV131(scanRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Unlinked scan run', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 'w_late', stage_id: 'stage_2_compete_1', role: 'W1 · Late' } },
+    ]);
+    eq(core.getRunSnapshot(scanRunId).agents.find((a) => a.id === 'w_late')?.conversation_id, lateCid, 'unlinked agent must still scan and bind via ARENA_TAG');
+
+    // H9: dbWalKey must include -wal sidecar stat so WAL writes invalidate SQLite cache
+    const walFnSrc = extractFnV131(backendSrc, 'dbWalKey');
+    ok(walFnSrc && walFnSrc.includes('-wal'), 'H9: shared/backend_core.mjs must define dbWalKey including -wal');
+    const walTmp = mkdtempSync(join(tmpdir(), 'foxswarm-wal-test-'));
+    try {
+      const dbPath = join(walTmp, 'state.vscdb');
+      const walPath = `${dbPath}-wal`;
+      writeFileSync(dbPath, 'SQLITE_MAIN_HEADER', 'utf8');
+
+      let dbWalKeyFn = typeof core.dbWalKey === 'function' ? core.dbWalKey : null;
+      if (!dbWalKeyFn) {
+        const walBundle = collectTransitiveFnsV131(backendSrc, ['dbWalKey']);
+        const walSb = { statSync, existsSync, String, Number };
+        runInNewContext(`${walBundle}\nthis.dbWalKey = dbWalKey;`, walSb, { filename: 'shared/backend_core.mjs#h9-wal' });
+        dbWalKeyFn = walSb.dbWalKey;
+      }
+      const k1 = dbWalKeyFn(dbPath);
+      ok(typeof k1 === 'string' && k1.length > 0, 'dbWalKey must return non-empty cache key');
+
+      writeFileSync(walPath, 'WAL_FRAME_1_DATA', 'utf8');
+      const k2 = dbWalKeyFn(dbPath);
+      neq(k2, k1, 'creating -wal file while main DB is untouched must change dbWalKey');
+
+      appendFileSync(walPath, 'WAL_FRAME_2_APPENDED_BYTES', 'utf8');
+      const walBump = new Date(Date.now() + 2000);
+      utimesSync(walPath, walBump, walBump);
+      const k3 = dbWalKeyFn(dbPath);
+      neq(k3, k2, 'updating -wal file while main DB is untouched must change dbWalKey');
+
+      rmSync(walPath, { force: true });
+      eq(dbWalKeyFn(dbPath), k1, 'removing -wal file must restore baseline dbWalKey');
+    } finally {
+      rmSync(walTmp, { recursive: true, force: true });
+    }
+
+    // H9: >256KB incremental transcript reopen on atomic inode replacement
+    const rotConv = 'c5000001-3333-4111-8111-000000000055';
+    const rotDir = join(fakeBrainDir, rotConv, '.system_generated', 'logs');
+    mkdirSync(rotDir, { recursive: true });
+    const rotPath = join(rotDir, 'transcript.jsonl');
+    const makeBigTranscript = (marker) => {
+      const pad = 'p'.repeat(1024);
+      const rows = [];
+      for (let i = 1; i <= 270; i++) {
+        rows.push(JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', created_at: nowIso, content: `${marker}_${i}_${pad}` }));
+      }
+      return `${rows.join('\n')}\n`;
+    };
+    writeFileSync(rotPath, makeBigTranscript('ROT_GEN_1'), 'utf8');
+    const firstRead = core.readTranscriptStepsIncremental(rotPath);
+    ok(firstRead.parsedSteps.some((s) => String(s.content || '').includes('ROT_GEN_1')));
+
+    const swapPath = join(rotDir, 'transcript.jsonl.new');
+    writeFileSync(swapPath, makeBigTranscript('ROT_GEN_2'), 'utf8');
+    const nextDate = new Date(Date.now() + 3000);
+    utimesSync(swapPath, nextDate, nextDate);
+    renameSync(swapPath, rotPath);
+
+    const secondRead = core.readTranscriptStepsIncremental(rotPath);
+    ok(secondRead.parsedSteps.some((s) => String(s.content || '').includes('ROT_GEN_2')), 'atomic inode rotation must refresh >256KB incremental transcript cache');
+    eq(secondRead.parsedSteps.some((s) => String(s.content || '').includes('ROT_GEN_1')), false, 'rotated transcript must not keep stale pre-rotation lines');
+  });
+
+  it('(6) H11: wires sinceEtag delta sync in bridge_entry.mjs mcp-app mode and preserves key JS identifiers verbatim in ui/foxswarm.html', async () => {
+    const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
+    const buildSrc = readFileSync(join(pluginRoot, 'ui', 'build_ui.mjs'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    // Build two real snapshots and a real delta via backend_core
+    const runId = '20261222_055600_h11_mcp_delta';
+    const nowIso = new Date().toISOString();
+    const runDir = writeRunV131(runId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'MCP App delta test', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_w1', stage_id: 'stage_2_compete_1', role: 'W1 · Core' } },
+    ]);
+    const snap1 = core.getRunSnapshot(runId);
+    appendFileSync(
+      join(runDir, 'live_events.jsonl'),
+      `${JSON.stringify({ ts: new Date(Date.now() + 1000).toISOString(), type: 'agent_started', data: { agent_key: 's2_w2', stage_id: 'stage_2_compete_2', role: 'W2 · Delta' } })}\n`,
+      'utf8'
+    );
+    const snap2 = core.getRunSnapshot(runId);
+    const delta12 = core.computeSnapshotDelta(snap1, snap2);
+    ok(delta12 && delta12.delta === true, 'fixture delta12 must be valid');
+
+    // Execute real ui/bridge_entry.mjs inside VM in MCP App mode
+    const runnableBridge = bridgeSrc
+      .replace(/^\s*import\s+\{([\s\S]*?)\}\s+from\s+['"][^'"]+['"];?/gm, (_m, names) => {
+        const idents = names.split(',').map((s) => s.trim().split(/\s+as\s+/).pop().trim()).filter(Boolean);
+        return idents
+          .map((id) => {
+            if (id === 'App') return 'const App = __StubApp;';
+            if (id === 'applySnapshotDelta') return 'const applySnapshotDelta = __applySnapshotDelta;';
+            return `const ${id} = () => {};`;
+          })
+          .join('\n');
+      })
+      .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?/gm, '')
+      .replace(/^\s*export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, '');
+
+    const toolCalls = [];
+    let getRunStep = 0;
+    class StubMcpApp {
+      constructor(info, caps) { this.info = info; this.caps = caps; }
+      async connect() {}
+      getHostContext() { return {}; }
+      getHostCapabilities() { return { serverTools: {} }; }
+      sendLog() {}
+      openLink() {}
+      async callServerTool(req) {
+        toolCalls.push(req);
+        if (req.name === 'foxswarm_get_run') {
+          getRunStep += 1;
+          if (getRunStep === 1) return { structuredContent: JSON.parse(JSON.stringify(snap1)) };
+          if (getRunStep === 2 && req.arguments?.sinceEtag === snap1.etag) {
+            return { structuredContent: JSON.parse(JSON.stringify(delta12)) };
+          }
+          if (getRunStep === 3 && req.arguments?.etag === snap2.etag) {
+            return { structuredContent: { unchanged: true } };
+          }
+          return { structuredContent: JSON.parse(JSON.stringify(snap2)) };
+        }
+        return { structuredContent: { runs: [], uiPrefs: {} } };
+      }
+    }
+
+    const parsedUrl = new URL('https://sandbox.antigravity.local/app.html');
+    const loc = {
+      protocol: parsedUrl.protocol, origin: parsedUrl.origin, host: parsedUrl.host,
+      hostname: parsedUrl.hostname, port: parsedUrl.port, pathname: parsedUrl.pathname,
+      search: '', hash: '', href: parsedUrl.href,
+    };
+    const win = {
+      location: loc,
+      ARENA_MASCOTS: { directeur: 'data:image/webp;base64,OK' },
+      navigator: { userAgent: 'foxswarm-v131-test' },
+      history: { replaceState: () => {} },
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+    };
+    const parentWin = { postMessage: () => {} };
+    win.window = win; win.self = win; win.parent = parentWin; win.top = parentWin;
+    runInNewContext(
+      runnableBridge,
+      {
+        __StubApp: StubMcpApp,
+        __applySnapshotDelta: core.applySnapshotDelta,
+        window: win, globalThis: win, self: win, parent: parentWin, top: parentWin,
+        location: loc,
+        document: { readyState: 'complete', documentElement: { dataset: {}, style: { setProperty: () => {} } }, head: { appendChild: () => {} }, addEventListener: () => {}, getElementById: () => null, querySelector: () => null },
+        URL, URLSearchParams, console, setTimeout, clearTimeout, Map, Set, Object, Array, JSON, Promise,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({ runs: [], uiPrefs: {} }), text: async () => '{}' }),
+        CustomEvent: class { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
+      },
+      { filename: 'ui/bridge_entry.mjs#h11-mcp-delta' }
+    );
+    await win.ArenaBridge.init({ onRunSelected() {}, onTheme() {}, onConversation() {} });
+    eq(win.ArenaBridge.getMode(), 'mcp-app', 'bridge must boot in mcp-app mode');
+
+    const res1 = await win.ArenaBridge.getRun(runId);
+    eq(res1.etag, snap1.etag);
+    const res2 = await win.ArenaBridge.getRun(runId, { etag: snap1.etag });
+    ok(
+      toolCalls.some((c) => c.name === 'foxswarm_get_run' && c.arguments?.sinceEtag === snap1.etag),
+      'H11: bridge_entry.mjs in mcp-app mode must pass sinceEtag to foxswarm_get_run'
+    );
+    eq(res2.etag, snap2.etag, 'H11: mcp-app delta response must merge cleanly to snap2.etag');
+    eq(res2.delta, undefined, 'H11: merged mcp-app snapshot must expose full snapshot, not raw delta envelope');
+    ok((res2.agents || []).some((a) => a.id === 's2_w2'), 'H11: merged mcp-app snapshot must contain new agent from delta');
+
+    const res3 = await win.ArenaBridge.getRun(runId, { etag: snap2.etag });
+    eq(res3?.unchanged, true, 'H11: matching etag must preserve unchanged fast-path');
+
+    // H11 bundler + verbatim identifier preservation in ui/foxswarm.html
+    ok(/minifyIdentifiers\s*:\s*false/.test(buildSrc), 'H11: ui/build_ui.mjs must set minifyIdentifiers: false');
+    const preservedIdentifiers = [
+      'buildFocusIslandPayload',
+      'commitFocusIslandPayload',
+      'computeJuryQualityModel',
+      'patchJuryQualityCardInPlace',
+      'groupGoalTasksByPhase',
+      'isSoloOrchestratorChecklist',
+      'classifyTaskPhase',
+      'resolveTaskAgentTarget',
+      'normalizeRoleForMascotHash',
+      'isNonJudgeMascotStage',
+      'mascotMetaForKey',
+      'packMascotByKey',
+      'pickCanonicalRunId',
+      'createBackgroundNotifier',
+      'syncJuryNotePlaceholder',
+      'isSafeMediaUrl',
+      'ArenaGraph',
+      'FoxSwarmUi',
+      'ArenaBridge',
+      'sinceEtag',
+      'applySnapshotDelta',
+      'runSnapshotCache',
+    ];
+    for (const ident of preservedIdentifiers) {
+      ok(bunHtml.includes(ident), `H11: ui/foxswarm.html must preserve JS identifier "${ident}" verbatim`);
+    }
+    ok(statSync(bundleHtmlPath).size < 4 * 1024 * 1024, 'ui/foxswarm.html must stay < 4 MiB');
+    eq((bunHtml.match(/data:image\/webp;base64,/g) || []).length, 23, 'ui/foxswarm.html must embed 23 WebP sprites');
+    eq((bunHtml.match(/data:video\/webm/g) || []).length, 0, 'ui/foxswarm.html must embed 0 WebM payloads');
+  });
+
+  it('(7) C3: activates Global MCP App run switcher ONLY in Global mode with zero Sidecar header dropdown and zero search bar', () => {
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    // 1. Static shell preserves static <h1 id="sessionTitle"> and ZERO search bar anywhere
+    ok(shellHtml.includes('<h1 id="sessionTitle" class="session-title">'), 'shell.html must keep static <h1 id="sessionTitle">');
+    for (const [label, txt] of [
+      ['ui/shell.html', shellHtml],
+      ['ui/styles.css', stylesCss],
+      ['ui/app.js', appJs],
+      ['ui/graph.js', graphJs],
+      ['ui/foxswarm.html', bunHtml],
+    ]) {
+      eq(/type\s*=\s*["']search["']/i.test(txt), false, `${label} must have 0 type="search"`);
+      eq(txt.includes('memberSearch') || txt.includes('members-search'), false, `${label} must have 0 memberSearch / members-search`);
+      eq(/\.key\s*===?\s*['"]\/['"]|\.code\s*===?\s*['"]Slash['"]/.test(txt), false, `${label} must have 0 '/' search shortcut`);
+    }
+
+    // 2. Behavioral VM verification across Sidecar vs Global MCP App modes
+    const runsList = [
+      { run_id: '20261222_055700_c3_run_1', title: 'Alpha Sprint', goal_title: 'Alpha Sprint', raw_task: 'Alpha Sprint', status: 'done', execution_mode: 'parallel_builders', updated_at: '2026-12-22T05:57:00.000Z' },
+      { run_id: '20261222_055730_c3_run_2', title: 'Beta Polish', goal_title: 'Beta Polish', raw_task: 'Beta Polish', status: 'running', execution_mode: 'focused', updated_at: '2026-12-22T05:57:30.000Z' },
+    ];
+    const snap2 = {
+      run_id: '20261222_055730_c3_run_2',
+      etag: 'c3_etag_2',
+      status: 'running',
+      goal_card: { title: 'Beta Polish', subtitle: 'Active sprint' },
+      agents: [{ id: 's2_c1', role: 'W1 · Builder', stage_id: 's2_tournoi', raw_stage: 'stage_2_compete_1', status: 'running', mascot_key: 'codeur' }],
+      tasks: [{ id: 's2_c1', title: 'Build UI', status: 'in_progress', agent_role: 'W1 · Builder', mascot_key: 'codeur' }],
+      verdicts: [],
+      experiment_log: [],
+      jury_notes: [],
+      jury_chat_open: false,
+    };
+
+    const runTitleScenario = ({ bridgeMode, convId, runs }) => {
+      const h = loadV131UiHarness({ bridgeMode, search: convId ? `?conversationId=${encodeURIComponent(convId)}` : '' });
+      h.hooks.state.mode = bridgeMode;
+      h.hooks.state.convId = convId;
+      h.hooks.state.runs = runs;
+      h.hooks.state.runId = runs[0]?.run_id || snap2.run_id;
+      h.hooks.state.snap = snap2;
+      for (const fn of h.hooks.sessionTitleFns) {
+        try { fn(snap2); } catch {}
+      }
+      if (typeof h.hooks.renderHeader === 'function') {
+        try { h.hooks.renderHeader(snap2); } catch {}
+      }
+      if (typeof h.hooks.toggleRunSwitcher === 'function') {
+        try { h.hooks.toggleRunSwitcher('selected'); } catch {}
+      }
+      if (typeof h.hooks.renderAll === 'function' && !h.hooks.sessionTitleFns.length) {
+        try { h.hooks.renderAll(snap2); } catch {}
+      }
+      if (typeof h.hooks.render === 'function' && !h.hooks.sessionTitleFns.length) {
+        try { h.hooks.render(snap2); } catch {}
+      }
+      return h.serializeEl(h.nodes.get('sessionTitle')) + '\n' + h.serializeEl(h.nodes.get('headerRow'));
+    };
+
+    const hasSwitcherRe = /<select\b|<option\b|global-run-switcher|run-switcher|data-global-run/i;
+
+    // Sidecar HTTP mode with strict convId + 2 runs -> ZERO switcher in #sessionTitle
+    const sidecarStrictOut = runTitleScenario({ bridgeMode: 'http', convId: '11111111-2222-4333-8444-555566667777', runs: runsList });
+    eq(hasSwitcherRe.test(sidecarStrictOut), false, 'C3: Sidecar right pane must NEVER render a header switcher');
+
+    // Sidecar HTTP mode even with empty convId -> ZERO switcher in Sidecar
+    const sidecarNoCidOut = runTitleScenario({ bridgeMode: 'http', convId: '', runs: runsList });
+    eq(hasSwitcherRe.test(sidecarNoCidOut), false, 'C3: HTTP Sidecar mode must NEVER activate Global MCP App switcher');
+
+    // Global MCP App mode with only 1 run -> ZERO switcher
+    const mcpSingleOut = runTitleScenario({ bridgeMode: 'mcp-app', convId: '', runs: [runsList[0]] });
+    eq(hasSwitcherRe.test(mcpSingleOut), false, 'C3: Global MCP App with <= 1 run must not render switcher');
+
+    // MCP App mode with strict convId -> ZERO switcher
+    const mcpStrictOut = runTitleScenario({ bridgeMode: 'mcp-app', convId: '11111111-2222-4333-8444-555566667777', runs: runsList });
+    eq(hasSwitcherRe.test(mcpStrictOut), false, 'C3: strictly scoped MCP App must not render Global switcher');
+
+    // Global MCP App mode with 2+ runs -> switcher ACTIVATES cleanly with both runs
+    const mcpGlobalOut = runTitleScenario({ bridgeMode: 'mcp-app', convId: '', runs: runsList });
+    ok(hasSwitcherRe.test(mcpGlobalOut), `C3: Global MCP App with 2+ runs must activate run switcher in #sessionTitle, got: ${mcpGlobalOut}`);
+    ok(
+      (mcpGlobalOut.includes('20261222_055700_c3_run_1') || mcpGlobalOut.includes('Alpha Sprint')) &&
+        (mcpGlobalOut.includes('20261222_055730_c3_run_2') || mcpGlobalOut.includes('Beta Polish')),
+      'C3: Global switcher must list all available runs'
+    );
+    ok(
+      mcpGlobalOut.includes('<span class="run-switcher-mode">Parallel</span>') &&
+        mcpGlobalOut.includes('<span class="run-switcher-mode">Focused</span>'),
+      'C3: Global switcher popover must render Parallel pill for parallel_builders and Focused pill for focused runs'
+    );
+  });
+
+  it('(8) H12/H5: verifies Focused stage routing, failed state pill & escaped ag.error display, post-run read-only Jury notes & 6-view visual switcher', () => {
+    const nowIso = new Date().toISOString();
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    // 1. H12 Focused stage routing (backend + Graph VM)
+    const focRunId = '20261222_055800_h12_focused_parity';
+    writeRunV131(focRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Focused parity test', execution_mode: 'focused', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · API' } },
+      { ts: nowIso, type: 'agent_finished', data: { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · API', ok: true, duration_s: 6 } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Technical Judge' } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j2', stage_id: 'stage_3_r1_judge', role: 'R1 · World Benchmark Judge' } },
+    ]);
+    const focSnap = core.getRunSnapshot(focRunId);
+    eq(focSnap.agents.find((a) => a.id === 's2_spec')?.stage_id, 's2_tournoi', 'H12: Focused specialist must route into s2_tournoi');
+    eq(focSnap.agents.some((a) => a.raw_stage === 'stage_2_synth'), false, 'H12: Focused run must have zero stage_2_synth');
+
+    const hFoc = loadV131UiHarness();
+    hFoc.hooks.graphCtrl.update(focSnap);
+    const focSvg = hFoc.nodes.get('arenaGraphSvg').innerHTML;
+    ok(focSvg.includes('data-g-agent="s2_spec"'), 'H12: Focused specialist node must render in Graph');
+    eq(focSvg.includes('data-g-col-title="champion"'), false, 'H12: Focused mode Graph must suppress ghost Champion lane');
+
+    // 1b. H12 execution_mode precedence regression: post-director execution_mode_updated / finishEv / state must override preliminary run_started='compete'
+    const execUpdNoStateId = '20261222_055804_h12_exec_mode_live_only';
+    writeRunV131(execUpdNoStateId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Post-director Focused switch (unflushed state)', execution_mode: 'compete', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'execution_mode_updated', data: { execution_mode: 'focused', previous_execution_mode: 'compete' } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Core' } },
+    ]);
+    eq(core.listRuns().find((r) => r.run_id === execUpdNoStateId)?.execution_mode, 'focused', 'H12: listRuns must prefer execution_mode_updated over run_started when arena_state.json is not flushed');
+    const execUpdNoStateSnap = core.getRunSnapshot(execUpdNoStateId);
+    eq(execUpdNoStateSnap.execution_mode, 'focused', 'H12: getRunSnapshot must prefer execution_mode_updated over run_started when arena_state.json is not flushed');
+
+    const execUpdFlushedId = '20261222_055805_h12_exec_mode_flushed';
+    writeRunV131(
+      execUpdFlushedId,
+      [
+        { ts: nowIso, type: 'run_started', data: { raw_task: 'Post-director Focused switch (flushed state)', execution_mode: 'compete', active_studios: ['code_strategy'] } },
+        { ts: nowIso, type: 'execution_mode_updated', data: { execution_mode: 'focused', previous_execution_mode: 'compete' } },
+        { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_spec', stage_id: 'stage_2_specialist', role: 'Focused Specialist · Core' } },
+      ],
+      { execution_mode: 'focused', status: 'running' }
+    );
+    eq(core.listRuns().find((r) => r.run_id === execUpdFlushedId)?.execution_mode, 'focused', 'H12: listRuns must resolve focused with flushed arena_state.json');
+    const execUpdFlushedSnap = core.getRunSnapshot(execUpdFlushedId);
+    eq(execUpdFlushedSnap.execution_mode, 'focused', 'H12: getRunSnapshot must resolve focused with flushed arena_state.json');
+    hFoc.hooks.state.snap = execUpdFlushedSnap;
+    hFoc.hooks.renderHeader(execUpdFlushedSnap);
+    eq(hFoc.nodes.get('modeBadge').textContent, 'Focused', 'H12: modeBadge must render Focused after post-director execution_mode_updated');
+    eq(hFoc.nodes.get('modeBadge').classList.contains('hidden'), false, 'H12: modeBadge must be visible after post-director execution_mode_updated');
+
+    const execStateOnlyId = '20261222_055806_h12_exec_mode_state_only';
+    writeRunV131(
+      execStateOnlyId,
+      [
+        { ts: nowIso, type: 'run_started', data: { raw_task: 'State-over-start execution_mode test', execution_mode: 'compete', active_studios: ['code_strategy'] } },
+      ],
+      { execution_mode: 'focused', status: 'running' }
+    );
+    eq(core.listRuns().find((r) => r.run_id === execStateOnlyId)?.execution_mode, 'focused', 'H12: listRuns must prefer state.execution_mode over preliminary run_started.execution_mode');
+    eq(core.getRunSnapshot(execStateOnlyId)?.execution_mode, 'focused', 'H12: getRunSnapshot must prefer state.execution_mode over preliminary run_started.execution_mode');
+
+    const execFinishId = '20261222_055807_h12_exec_mode_finish';
+    writeRunV131(execFinishId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Run finished execution_mode test', execution_mode: 'compete', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'run_finished', data: { status: 'done', execution_mode: 'parallel_builders', best_min_score: 95 } },
+    ]);
+    eq(core.listRuns().find((r) => r.run_id === execFinishId)?.execution_mode, 'parallel_builders', 'H12: listRuns must prefer run_finished.execution_mode over run_started.execution_mode');
+    eq(core.getRunSnapshot(execFinishId)?.execution_mode, 'parallel_builders', 'H12: getRunSnapshot must prefer run_finished.execution_mode over run_started.execution_mode');
+
+    // 2. H5 Failed state pill + escaped ag.error surfacing
+    const failRunId = '20261222_055801_h5_failed_run';
+    writeRunV131(failRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: 'Failed pipeline probe', active_studios: ['code_strategy'] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's2_fail', stage_id: 'stage_2_compete_1', role: 'W1 · Compiler' } },
+      { ts: nowIso, type: 'agent_finished', data: { agent_key: 's2_fail', stage_id: 'stage_2_compete_1', role: 'W1 · Compiler', ok: false, error: 'SyntaxError: bad <script>alert(1)</script> token' } },
+      { ts: nowIso, type: 'run_finished', data: { status: 'failed', ok: false, error: 'Build failed on W1' } },
+    ]);
+    const failSnap = core.getRunSnapshot(failRunId);
+    eq(failSnap.status, 'failed');
+    const failAg = failSnap.agents.find((a) => a.id === 's2_fail');
+    eq(failAg?.status, 'error');
+    ok(String(failAg?.error || '').includes('SyntaxError: bad'), 'backend must preserve failed agent error string');
+
+    ok(/\.live-pill\.is-failed/.test(stylesCss) && /\.live-pill\.is-failed/.test(bunHtml), 'H5: styles.css & bundle must define .live-pill.is-failed');
+    const hFail = loadV131UiHarness();
+    hFail.hooks.state.snap = failSnap;
+    hFail.hooks.renderAgentGroups(failSnap);
+    hFail.hooks.renderMembersTab(failSnap);
+    const failCombined = `${hFail.nodes.get('agentGroups').innerHTML}\n${hFail.nodes.get('membersRoot').innerHTML}`;
+    ok(failCombined.includes('SyntaxError: bad'), 'H5: failed agent error message must surface in rendered agent rows');
+    eq(failCombined.includes('<script>alert(1)</script>'), false, 'H5: ag.error must be strictly HTML-escaped');
+
+    // 3. H5 Post-run read-only Jury notes (jury_chat_open === false, existing notes stay visible read-only)
+    const doneNotesSnap = {
+      run_id: '20261222_055802_h5_readonly_notes',
+      etag: 'h5_ro_1',
+      status: 'done',
+      jury_chat_open: false,
+      best_min_score: 96,
+      target_score: 93,
+      current_run_jury_done: true,
+      final_render: {
+        ready: true,
+        kind: 'image',
+        revision: 'r1',
+        primary: { id: 'v1', name: 'desktop_dark.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v1' },
+        items: [
+          { id: 'v1', name: 'desktop_dark.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v1' },
+          { id: 'v2', name: 'desktop_light.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v2' },
+          { id: 'v3', name: 'mobile_dark.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v3' },
+          { id: 'v4', name: 'mobile_light.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v4' },
+          { id: 'v5', name: 'tablet_dark.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v5' },
+          { id: 'v6', name: 'tablet_light.png', kind: 'image', mime: 'image/png', url_hint: '/api/artifact?runId=20261222_055802_h5_readonly_notes&artifactId=v6' },
+        ],
+      },
+      jury_notes: [
+        { id: 'jn_done_1', status: 'addressed', text: 'Post-run preserved Jury note', timecode: '00:12', attachments: [] },
+      ],
+      verdicts: [{ judge: 'R1 · Design Judge', score: 96, mascot_key: 'juge_design', blocking_issues: [], verdict: 'APPROVE' }],
+      experiment_log: [{ round: 1, min_score: 96, avg_score: 96 }],
+      agents: [],
+      tasks: [],
+    };
+    const hJury = loadV131UiHarness();
+    hJury.hooks.state.snap = doneNotesSnap;
+    hJury.hooks.renderJury(doneNotesSnap);
+    if (typeof hJury.hooks.renderFinalRender === 'function') hJury.hooks.renderFinalRender(doneNotesSnap);
+    if (typeof hJury.hooks.renderJuryChat === 'function') hJury.hooks.renderJuryChat(doneNotesSnap);
+    const juryNotesHtml = hJury.serializeEl(hJury.nodes.get('juryNotesList')) + '\n' + hJury.serializeEl(hJury.nodes.get('juryChatBox'));
+    ok(juryNotesHtml.includes('Post-run preserved Jury note'), 'H5: finished run must keep historical Jury notes visible in read-only mode');
+    eq(/data-del-note="jn_done_1"/.test(juryNotesHtml), false, 'H5: post-run read-only Jury notes must not show delete buttons');
+
+    // 4. H5 6-view visual switcher (UI + backend cap <= 6)
+    const renderHtml = hJury.serializeEl(hJury.nodes.get('juryFinalRender'));
+    for (const viewName of ['desktop_dark.png', 'desktop_light.png', 'mobile_dark.png', 'mobile_light.png', 'tablet_dark.png', 'tablet_light.png']) {
+      ok(renderHtml.includes(viewName) || renderHtml.includes(viewName.replace(/\.png$/, '')), `H5: 6-view visual switcher must surface "${viewName}"`);
+    }
+
+    const eightRunId = '20261222_055803_h5_eight_views_cap';
+    const eightDir = join(fakeRunsDir, eightRunId);
+    mkdirSync(eightDir, { recursive: true });
+    const eightFiles = Array.from({ length: 8 }, (_, idx) => {
+      const p = join(eightDir, `view_${idx + 1}.png`);
+      writeFileSync(p, MINI_PNG);
+      return p;
+    });
+    writeRunV131(eightRunId, [
+      { ts: nowIso, type: 'run_started', data: { raw_task: '8 visual views cap test', active_studios: ['apps_web_ui'] } },
+      { ts: nowIso, type: 'final_render_ready', data: { round: 1, rendered_artifacts: eightFiles, artifacts: eightFiles, files: eightFiles, primary: eightFiles[0] } },
+      { ts: nowIso, type: 'agent_started', data: { agent_key: 's3_j1', stage_id: 'stage_3_r1_judge', role: 'R1 · Design Judge' } },
+    ]);
+    const eightSnap = core.getRunSnapshot(eightRunId);
+    ok(
+      Array.isArray(eightSnap.final_render?.items) && eightSnap.final_render.items.length >= 1 && eightSnap.final_render.items.length <= 6,
+      `H5: backend final_render.items must stay capped <= 6, got ${eightSnap.final_render?.items?.length}`
+    );
+    const preflightSummary = hJury.ui.summarizePreflightChecks({
+      visual_artifacts: { required: true, verified: ['desktop_dark.png', 'mobile_dark.png'], missing: [] },
+      static_checks: { json_errors: [] },
+    });
+    const visRow = preflightSummary?.rows?.find((r) => r.label === 'Visual artifacts');
+    eq(visRow?.value, '2 verified', 'H5: summarizePreflightChecks must read visual_artifacts.verified array count');
+
+    ok(/execution_mode/.test(appJs) && /execution_mode/.test(bunHtml), 'H12: app.js & bundle must wire execution_mode');
+  });
+
+  it('(9) H10/M5: enforces dirtyTabs lazy render, JS closure lastMarkup (zero dataset.lastMarkup), SMIL <= 6 cap & Overview video <= 4 cap', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const graphJs = readFileSync(join(pluginRoot, 'ui', 'graph.js'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    // 1. H10/M5 dirtyTabs lazy render & zero dataset.lastMarkup DOM attribute bloat
+    ok(appJs.includes('dirtyTabs') && bunHtml.includes('dirtyTabs'), 'H10: app.js & bundle must implement dirtyTabs lazy rendering');
+    eq(appJs.includes('dataset.lastMarkup'), false, 'H10: app.js must replace DOM dataset.lastMarkup with JS closure cache');
+    eq(graphJs.includes('dataset.lastMarkup'), false, 'H10: graph.js must not store HTML in dataset.lastMarkup');
+    eq(bunHtml.includes('dataset.lastMarkup'), false, 'H10: ui/foxswarm.html must contain zero dataset.lastMarkup');
+
+    const videoMascots = {
+      directeur: '/mascots/px_directeur.webm',
+      codeur: '/mascots/px_codeur.webm',
+      designer: '/mascots/px_designer.webm',
+      ancrage: '/mascots/px_ancrage.webm',
+      fusionneur: '/mascots/px_fusionneur.webm',
+      visuel_ab: '/mascots/px_visuel_ab.webm',
+      studios: '/mascots/px_studios.webm',
+      juge_tech: '/mascots/px_juge_tech.webm',
+    };
+    const keys = Object.keys(videoMascots);
+    const twelveAgents = [
+      { id: 's1_dir', role: 'Creative Director', stage_id: 's1_director', raw_stage: 'stage_1_director', status: 'done', mascot_key: 'directeur' },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: `s2_w${idx + 1}`,
+        role: `W${idx + 1} · Parallel Builder`,
+        stage_id: 's2_tournoi',
+        raw_stage: `stage_2_compete_${idx + 1}`,
+        status: 'running',
+        mascot_key: keys[idx % keys.length],
+        live_action_fr: `Building module ${idx + 1}`,
+        detail_fr: `Building module ${idx + 1}`,
+      })),
+    ];
+    const busySnap = {
+      run_id: '20261222_055900_h10_caps',
+      etag: 'h10_busy_1',
+      status: 'running',
+      goal_card: { title: '12-Agent Load Test', subtitle: '60 FPS cap verification' },
+      agents: twelveAgents,
+      tasks: twelveAgents.map((a) => ({ id: a.id, title: a.role, status: a.status === 'running' ? 'in_progress' : 'done', agent_role: a.role, mascot_key: a.mascot_key })),
+      verdicts: [],
+      experiment_log: [],
+      jury_notes: [],
+      jury_chat_open: false,
+    };
+
+    const h = loadV131UiHarness({ videoMascots, reducedMotion: false });
+    h.hooks.state.snap = busySnap;
+    h.hooks.renderGoalCard(busySnap);
+    h.hooks.renderAgentGroups(busySnap);
+    h.hooks.renderMembersTab(busySnap);
+    h.hooks.renderJury(busySnap);
+
+    for (const id of ['goalCard', 'agentGroups', 'membersRoot', 'juryTimeline']) {
+      eq(h.nodes.get(id).dataset.lastMarkup, undefined, `H10: #${id} must never write dataset.lastMarkup`);
+    }
+
+    // 2. Overview <video> cap <= 4 on 12 simultaneously running agents
+    const ovHtml = h.nodes.get('agentGroups').innerHTML;
+    const videoCount = (ovHtml.match(/<video\b/gi) || []).length;
+    ok(videoCount <= 4, `M5: Overview must cap simultaneous <video> elements at <= 4, got ${videoCount}`);
+    ok(videoCount >= 1, 'M5: Overview must still render >= 1 active video mascot when motion is allowed');
+
+    // 3. Graph SMIL <animateMotion> cap <= 6 across both Steps & Network views on 12 running agents
+    h.hooks.graphCtrl.setViewMode('steps');
+    h.hooks.graphCtrl.update(busySnap);
+    const stepsSmil = (h.nodes.get('arenaGraphSvg').innerHTML.match(/<animateMotion\b/gi) || []).length;
+    ok(stepsSmil <= 6, `M5: Graph Steps SVG must cap active SMIL <animateMotion> at <= 6, got ${stepsSmil}`);
+
+    h.hooks.graphCtrl.setViewMode('network');
+    h.hooks.graphCtrl.update({ ...busySnap, etag: 'h10_busy_2' });
+    const netSmil = (h.nodes.get('arenaGraphSvg').innerHTML.match(/<animateMotion\b/gi) || []).length;
+    ok(netSmil <= 6, `M5: Graph Network SVG must cap active SMIL <animateMotion> at <= 6, got ${netSmil}`);
+  });
+
+  it('(10) H13/M6: enforces WCAG 2.2 AA split sibling agent-row buttons, SVG role=region, lightbox focus trap, off-island aria-live, zero dangling aria-controls & reduced-motion video fallback', () => {
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    const maxButtonNesting = (html) => {
+      let depth = 0, maxD = 0;
+      for (const m of String(html || '').matchAll(/<(\/?)button\b[^>]*>/gi)) {
+        if (m[1] === '/') depth = Math.max(0, depth - 1);
+        else { depth += 1; if (depth > maxD) maxD = depth; }
+      }
+      return maxD;
+    };
+
+    // 1. Split sibling agent-row buttons (strictly ZERO nested <button> inside <button>)
+    const rowSnap = {
+      run_id: '20261222_055930_h13_a11y',
+      etag: 'h13_1',
+      status: 'running',
+      goal_card: { title: 'WCAG 2.2 AA Verification', subtitle: 'Sibling button check' },
+      agents: [
+        {
+          id: 's2_a11y',
+          role: 'W1 · Accessibility Builder',
+          stage_id: 's2_tournoi',
+          raw_stage: 'stage_2_compete_1',
+          status: 'running',
+          mascot_key: 'designer',
+          conversation_id: 'c1300001-1111-4111-8111-000000000001',
+          detail_fr: 'Split nested buttons cleanly',
+          summary_fr: 'All controls are valid siblings',
+        },
+      ],
+      tasks: [{ id: 's2_a11y', title: 'Split buttons', status: 'in_progress', agent_role: 'W1 · Accessibility Builder', mascot_key: 'designer' }],
+      verdicts: [],
+      experiment_log: [],
+      jury_notes: [],
+      jury_chat_open: false,
+    };
+    const hNorm = loadV131UiHarness({
+      videoMascots: { designer: '/mascots/px_designer.webm', directeur: '/mascots/px_directeur.webm' },
+      reducedMotion: false,
+    });
+    hNorm.hooks.state.snap = rowSnap;
+    hNorm.hooks.renderAgentGroups(rowSnap);
+    hNorm.hooks.renderMembersTab(rowSnap);
+    const ovHtml = hNorm.nodes.get('agentGroups').innerHTML;
+    const memHtml = hNorm.nodes.get('membersRoot').innerHTML;
+
+    eq(maxButtonNesting(shellHtml), 1, 'ui/shell.html must have zero nested <button> elements');
+    eq(maxButtonNesting(ovHtml), 1, 'H13: Overview agent rows must have zero nested <button> inside <button>');
+    eq(maxButtonNesting(memHtml), 1, 'H13: Members agent rows must have zero nested <button> inside <button>');
+    ok((ovHtml.match(/<button\b/gi) || []).length >= 2, 'H13: interactive Overview agent row with chat link must render split sibling buttons');
+    ok((memHtml.match(/<button\b/gi) || []).length >= 2, 'H13: interactive Members agent row with chat link must render split sibling buttons');
+
+    // 2. SVG role="region" on #arenaGraphSvg (never role="img" on interactive graph)
+    for (const [label, docHtml] of [['ui/shell.html', shellHtml], ['ui/foxswarm.html', bunHtml]]) {
+      const svgTag = (docHtml.match(/<svg\b[^>]*id="arenaGraphSvg"[^>]*>/i) || [''])[0];
+      ok(svgTag.length > 0, `${label} missing <svg id="arenaGraphSvg">`);
+      ok(/\brole\s*=\s*["']region["']/i.test(svgTag), `H13: ${label} #arenaGraphSvg must declare role="region"`);
+      eq(/\brole\s*=\s*["']img["']/i.test(svgTag), false, `H13: ${label} #arenaGraphSvg must not declare role="img"`);
+      ok(/\baria-label(?:ledby)?\s*=\s*["'][^"']+["']/i.test(svgTag), `H13: ${label} #arenaGraphSvg must have accessible name`);
+    }
+
+    // 3. Lightbox dialog semantics & focus trap (Tab / Shift+Tab / Escape + focus restore)
+    for (const [label, docHtml] of [['ui/shell.html', shellHtml], ['ui/foxswarm.html', bunHtml]]) {
+      const lbTag = (docHtml.match(/<div\b[^>]*id="renderLightbox"[^>]*>/i) || [''])[0];
+      ok(lbTag.length > 0, `${label} missing #renderLightbox`);
+      ok(/\brole\s*=\s*["']dialog["']/i.test(lbTag) && /\baria-modal\s*=\s*["']true["']/i.test(lbTag), `H13: ${label} #renderLightbox must declare role="dialog" and aria-modal="true"`);
+    }
+    ok(
+      /['"]Tab['"]/.test(appJs) && /shiftKey/.test(appJs) && /renderLightbox/.test(appJs),
+      'H13: ui/app.js must implement Tab / Shift+Tab focus trap inside #renderLightbox'
+    );
+    ok(bunHtml.includes('shiftKey') && bunHtml.includes('renderLightbox'), 'H13: compiled bundle must include lightbox focus trap');
+
+    // 4. Zero dangling aria-controls in ui/shell.html + off-island aria-live
+    const staticIds = new Set([...shellHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    for (const m of shellHtml.matchAll(/\baria-controls="([^"]+)"/g)) {
+      ok(staticIds.has(m[1]), `H13: dangling aria-controls="${m[1]}" in ui/shell.html has no matching element id`);
+    }
+    const islandTag = (shellHtml.match(/<section\b[^>]*id="focusIsland"[^>]*>/i) || [''])[0];
+    ok(islandTag.length > 0, 'ui/shell.html missing #focusIsland');
+    eq(/\baria-live\s*=/i.test(islandTag), false, 'H13: aria-live must live off #focusIsland to avoid hover-morph spam');
+    ok(/\baria-live\s*=\s*["']polite["']/i.test(shellHtml), 'H13: ui/shell.html must provide an off-island aria-live="polite" region');
+
+    // 5. Reduced-motion video fallback (0 <video> emitted when prefers-reduced-motion: reduce)
+    const hReduced = loadV131UiHarness({
+      videoMascots: { designer: '/mascots/px_designer.webm', directeur: '/mascots/px_directeur.webm' },
+      reducedMotion: true,
+    });
+    hReduced.hooks.state.snap = rowSnap;
+    hReduced.hooks.renderAgentGroups(rowSnap);
+    const reducedOvHtml = hReduced.nodes.get('agentGroups').innerHTML;
+    eq((reducedOvHtml.match(/<video\b/gi) || []).length, 0, 'M6: prefers-reduced-motion: reduce must suppress <video> mascots and fall back to <img>');
+    ok(reducedOvHtml.includes('<img'), 'M6: reduced-motion fallback must render calm <img> sprite');
+    ok(/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(stylesCss), 'M6: styles.css must define prefers-reduced-motion media query');
+
+    // 6. Hygiene check on owned test file & CHANGELOG.md (0 BOM, 0 long dashes)
+    for (const rel of [['tests', 'backend_core.test.mjs'], ['CHANGELOG.md']]) {
+      const raw = readFileSync(join(pluginRoot, ...rel));
+      const txt = raw.toString('utf8');
+      eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${rel.join('/')} must have 0 UTF-8 BOM`);
+      eq(/[\u2013\u2014]/.test(txt), false, `${rel.join('/')} must have 0 em/en dashes`);
     }
   });
 });

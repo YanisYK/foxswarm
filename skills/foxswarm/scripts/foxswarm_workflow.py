@@ -1149,18 +1149,23 @@ async def safe_run_agent(
             if recover_on_stall and stall_recovery_attempt < 1:
                 stall_recovery_attempt += 1
                 active_tag_key = f"{agent_key}_rec{stall_recovery_attempt}"
-                cur_stall_lim = round(max(0.05, cur_stall_lim * 0.75), 3)
-                cur_init_lim = cur_stall_lim
-                cur_hard_lim = round(max(cur_stall_lim, cur_hard_lim * 0.75), 3)
+                is_heavy_media = bool(
+                    {str(s).lower() for s in (active_studios or [])} & {"video_motion", "3d_webgl"}
+                )
+                if not (is_heavy_media and agent_stall_timeout_override is None):
+                    cur_stall_lim = round(max(0.05, cur_stall_lim * 0.75), 3)
+                    cur_init_lim = cur_stall_lim
+                    cur_hard_lim = round(max(cur_stall_lim, cur_hard_lim * 0.75), 3)
                 log(
                     f"[ANTI-HANG] Agent '{role}' stopped after {exc.kind} ({dur:.1f}s); "
-                    "launching 1 focused recovery attempt with bounded timeouts."
+                    f"launching 1 focused recovery attempt (stall={cur_stall_lim:.1f}s, hard={cur_hard_lim:.1f}s)."
                 )
                 if not base_prompt.startswith("Recovery Mode:"):
                     base_prompt = (
                         "Recovery Mode: The prior attempt froze silently without completing. "
                         "Skip redundant exploration, execute ONLY your core assignment directly, put strict bounded timeouts "
-                        "on every shell command or probe, and call finish promptly.\n\n"
+                        "on every shell command or probe, run long renders/exports incrementally per file with visible progress logs, "
+                        "and call finish promptly.\n\n"
                         f"{base_prompt}"
                     )
                 active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)

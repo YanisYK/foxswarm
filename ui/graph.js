@@ -70,8 +70,19 @@
     }
     if (
       rawSt.includes('stage_2_compete') ||
+      rawSt.includes('stage_2_focused') ||
+      rawSt.includes('stage_2_single') ||
+      rawSt.includes('stage_2_builder') ||
+      rawSt.includes('stage_2_specialist') ||
       stId === 's2_tournoi' ||
       stId === 'v4_2_tournoi' ||
+      stId === 's2_focused' ||
+      stId === 's2_single' ||
+      stId === 's2_builder' ||
+      idStr.startsWith('stage_2_focused') ||
+      idStr.startsWith('stage_2_single') ||
+      idStr.startsWith('stage_2_builder') ||
+      idStr.startsWith('stage_2_specialist') ||
       idStr.startsWith('planned_track_')
     ) {
       return 'tracks';
@@ -94,7 +105,14 @@
     ) {
       return 'jury';
     }
-    if (rawSt.includes('stage_1') || rawSt === 'stage_0' || stId === 's0_init' || stId === 's1_director') {
+    if (
+      rawSt === 'coordinator' ||
+      idStr === 'live_lead' ||
+      rawSt.includes('stage_1') ||
+      rawSt === 'stage_0' ||
+      stId === 's0_init' ||
+      stId === 's1_director'
+    ) {
       return 'prep';
     }
 
@@ -138,6 +156,9 @@
     if (
       st.includes('tournoi') ||
       st.includes('compete') ||
+      st.includes('focused') ||
+      st.includes('builder') ||
+      /(?:^|[_\-\s])single(?:$|[_\-\s\d])/.test(st) ||
       st.includes('subagent') ||
       /^[vw]\d+\s*·/.test(r) ||
       r.startsWith('v1') ||
@@ -146,7 +167,9 @@
       r.includes('piste') ||
       r.includes('track') ||
       st.includes('specialist') ||
-      r.includes('specialist')
+      r.includes('specialist') ||
+      r.includes('builder') ||
+      r.includes('focused')
     ) {
       return 'tracks';
     }
@@ -647,12 +670,22 @@
   }
 
   function placeOrbitalRing(list, cx, rx, ry, r, ring, phase, showLabel, shortName) {
-    return list.map((ag, i) => {
-      const a = -Math.PI / 2 + phase + (2 * Math.PI * i) / Math.max(1, list.length);
-      const node = { ag, cx: cx + rx * Math.cos(a), cy: ry * Math.sin(a), isHub: false, ring, r, halfW: r, halfH: r, showLabel };
+    const n = list.length;
+    const nodes = new Array(n);
+    const cosArr = new Float64Array(n);
+    const sinArr = new Float64Array(n);
+    const step = (2 * Math.PI) / Math.max(1, n);
+    for (let i = 0; i < n; i++) {
+      const a = -Math.PI / 2 + phase + step * i;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      cosArr[i] = ca;
+      sinArr[i] = sa;
+      const node = { ag: list[i], cx: cx + rx * ca, cy: ry * sa, isHub: false, ring, r, halfW: r, halfH: r, showLabel };
       node.ext = computeNetNodeExtent(node, shortName);
-      return node;
-    });
+      nodes[i] = node;
+    }
+    return { nodes, cosArr, sinArr };
   }
 
   function placeDualRingNodes(hub, rawSpokes, ringLayout, W, shortName) {
@@ -686,12 +719,33 @@
       let rInnerX = m > 0 ? clamp(Math.max(minIn + 10, needIn), minIn, maxInX) : 0;
       let rInnerY = m > 0 ? clamp(Math.max(minIn + 6, needIn), minIn, maxInX + 20) : 0;
 
-      let innerNodes = placeOrbitalRing(innerAgents, cx, rInnerX, rInnerY, innerR, 'inner', 0, true, shortName);
+      const innerRing = placeOrbitalRing(innerAgents, cx, rInnerX, rInnerY, innerR, 'inner', 0, true, shortName);
+      const innerNodes = innerRing.nodes;
+      const innerCos = innerRing.cosArr;
+      const innerSin = innerRing.sinArr;
       for (let it = 0; it < 14 && m > 0; it++) {
-        if (!innerNodes.some((n, i) => netNodesOverlap(hubNode, n, 6) || innerNodes.slice(i + 1).some((b) => netNodesOverlap(n, b, 5)))) break;
+        let bad = false;
+        for (let i = 0; i < m; i++) {
+          const n = innerNodes[i];
+          if (netNodesOverlap(hubNode, n, 6)) {
+            bad = true;
+            break;
+          }
+          for (let j = i + 1; j < m; j++) {
+            if (netNodesOverlap(n, innerNodes[j], 5)) {
+              bad = true;
+              break;
+            }
+          }
+          if (bad) break;
+        }
+        if (!bad) break;
         rInnerX = Math.min(maxInX, rInnerX + 8);
         rInnerY += 10;
-        innerNodes = placeOrbitalRing(innerAgents, cx, rInnerX, rInnerY, innerR, 'inner', 0, true, shortName);
+        for (let i = 0; i < m; i++) {
+          innerNodes[i].cx = cx + rInnerX * innerCos[i];
+          innerNodes[i].cy = rInnerY * innerSin[i];
+        }
       }
 
       const maxOutX = Math.max(140, Math.floor(W / 2 - (showOuterLabels ? outerR + 30 : outerR + 10)));
@@ -704,19 +758,44 @@
       let rOuterY = Math.max(minOutY, Math.min(rOuterX, Math.ceil((k * Math.SQRT2 * reqH) / (2 * Math.PI))));
 
       const phase = Math.PI / Math.max(1, k);
-      let outerNodes = placeOrbitalRing(outerAgents, cx, rOuterX, rOuterY, outerR, 'outer', phase, showOuterLabels, shortName);
+      const outerRing = placeOrbitalRing(outerAgents, cx, rOuterX, rOuterY, outerR, 'outer', phase, showOuterLabels, shortName);
+      const outerNodes = outerRing.nodes;
+      const outerCos = outerRing.cosArr;
+      const outerSin = outerRing.sinArr;
       let clean = k === 0;
       for (let it = 0; it < 24 && k > 0; it++) {
-        const bad = outerNodes.some(
-          (n, i) =>
-            netNodesOverlap(hubNode, n, 6) ||
-            innerNodes.some((inn) => netNodesOverlap(inn, n, 6)) ||
-            outerNodes.slice(i + 1).some((b) => netNodesOverlap(n, b, 4))
-        );
-        if (!bad) { clean = true; break; }
+        let bad = false;
+        for (let i = 0; i < k; i++) {
+          const n = outerNodes[i];
+          if (netNodesOverlap(hubNode, n, 6)) {
+            bad = true;
+            break;
+          }
+          for (let q = 0; q < m; q++) {
+            if (netNodesOverlap(innerNodes[q], n, 6)) {
+              bad = true;
+              break;
+            }
+          }
+          if (bad) break;
+          for (let j = i + 1; j < k; j++) {
+            if (netNodesOverlap(n, outerNodes[j], 4)) {
+              bad = true;
+              break;
+            }
+          }
+          if (bad) break;
+        }
+        if (!bad) {
+          clean = true;
+          break;
+        }
         if (rOuterX < maxOutX) rOuterX = Math.min(maxOutX, rOuterX + 12);
         rOuterY += 12;
-        outerNodes = placeOrbitalRing(outerAgents, cx, rOuterX, rOuterY, outerR, 'outer', phase, showOuterLabels, shortName);
+        for (let i = 0; i < k; i++) {
+          outerNodes[i].cx = cx + rOuterX * outerCos[i];
+          outerNodes[i].cy = rOuterY * outerSin[i];
+        }
       }
       return { clean, hubNode, innerNodes, outerNodes, rInnerX, rInnerY, rOuterX, rOuterY, showOuterLabels };
     };
@@ -725,14 +804,24 @@
     let sol = buildRing(wantLbl);
     if (wantLbl && !sol.clean) sol = buildRing(false);
     const placed = [sol.hubNode, ...sol.innerNodes, ...sol.outerNodes];
-    const minTop = Math.min(...placed.map((n) => n.cy - n.ext.top));
-    const maxBot = Math.max(...placed.map((n) => n.cy + n.ext.bot));
+    let minTop = Infinity;
+    let maxBot = -Infinity;
+    for (let i = 0; i < placed.length; i++) {
+      const n = placed[i];
+      const t = n.cy - n.ext.top;
+      const b = n.cy + n.ext.bot;
+      if (t < minTop) minTop = t;
+      if (b > maxBot) maxBot = b;
+    }
     const shiftY = 10 - minTop;
-    for (const n of placed) n.cy += shiftY;
+    for (let i = 0; i < placed.length; i++) placed[i].cy += shiftY;
     return { ...sol, placed, spokeNodes: [...sol.innerNodes, ...sol.outerNodes], H: Math.ceil(maxBot + shiftY + 8) };
   }
 
-  function renderStepsBusEdges(activeLanes, displayBuckets, gridMeta, pos, isItemVisible, isItemFocused, reducedMotion, isSoloTurn = false, isCancelledRun = false) {
+  const MAX_STEPS_SMIL_PULSES = 6;
+
+  function renderStepsBusEdges(activeLanes, displayBuckets, gridMeta, pos, isItemVisible, isItemFocused, reducedMotion, isSoloTurn = false, isCancelledRun = false, pulseBudget = null) {
+    const budget = pulseBudget || { count: 0, max: MAX_STEPS_SMIL_PULSES };
     const isRunningItem = (item) => !isCancelledRun && item?.status === 'running';
     let edgesBaseSvg = '';
     let edgesHotSvg = '';
@@ -744,7 +833,10 @@
       const eid = `ar-bus-${seq++}`;
       if (cur) {
         edgesHotSvg += `<path id="${eid}" class="g-edge g-grid-bus is-cur" d="${d}"${arrow ? ' marker-end="url(#ar-arrow-cur)"' : ''}/>`;
-        if (pulse && !reducedMotion) pulsesSvg += `<circle r="2.4" fill="var(--g-edge-cur)"><animateMotion dur="1.7s" repeatCount="indefinite"><mpath href="#${eid}"/></animateMotion></circle>`;
+        if (pulse && !reducedMotion && budget.count < budget.max) {
+          budget.count += 1;
+          pulsesSvg += `<circle r="2.4" fill="var(--g-edge-cur)"><animateMotion dur="1.7s" repeatCount="indefinite"><mpath href="#${eid}"/></animateMotion></circle>`;
+        }
       } else {
         edgesBaseSvg += `<path id="${eid}" class="g-edge g-grid-bus ${lit ? 'is-lit' : 'is-dim'}" d="${d}"/>`;
       }
@@ -930,6 +1022,10 @@
       scopeMode: 'current', // 'current' | 'history'
       lastKey: '',
       lastLayoutSig: '',
+      lastMarkup: '',
+      lastTopoSig: '',
+      lastClusters: null,
+      cachedStageW: 0,
       morphTimer: 0,
       lastMsgKey: '',
       msgUpdateTimer: 0,
@@ -986,7 +1082,14 @@
       if (gState.ro || typeof ResizeObserver === 'undefined') return;
       const stage = svg?.parentElement;
       if (!stage) return;
-      gState.ro = new ResizeObserver(() => {
+      gState.ro = new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        const rawW = entry?.contentRect?.width;
+        if (Number.isFinite(rawW) && rawW > 40) {
+          const nextW = Math.max(220, Math.floor(rawW));
+          if (nextW === gState.cachedStageW) return;
+          gState.cachedStageW = nextW;
+        }
         if (!gState.snap) return;
         const panel = document.getElementById('panel-graph');
         if (!panel || !panel.classList.contains('is-active')) return;
@@ -1402,7 +1505,15 @@
           : focusAg.live_action_fr || focusAg.detail_fr || focusAg.summary_fr || 'Step completed.';
 
       const laneInfo = LANES.find((l) => l.id === laneOfAgent(focusAg));
-      const stageBase = isSoloMsg ? 'Stage: Prep · Direct turn' : `Stage: ${laneInfo ? laneInfo.label : 'FoxSwarm'}`;
+      const isFocusedTrack =
+        !isSoloMsg &&
+        String(snap?.execution_mode || '').toLowerCase() === 'focused' &&
+        laneInfo?.id === 'tracks';
+      const stageBase = isSoloMsg
+        ? 'Stage: Prep · Direct turn'
+        : isFocusedTrack
+          ? 'Stage: Tracks · Focused'
+          : `Stage: ${laneInfo ? laneInfo.label : 'FoxSwarm'}`;
       let stageFooter = stageBase;
       if (!isSoloMsg && scopeMode === 'history') {
         if (focusAg.source_run_id === '__live_followup__') {
@@ -1419,9 +1530,10 @@
       const hasNative = Boolean(focusAg.conversation_id);
       const btnText = hasNative ? 'Open chat' : 'View details';
 
-      const avMedia = m?.videoSrc
-        ? `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(m.shortRole)}"></video>`
-        : `<img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">`;
+      const avMedia =
+        !isReducedMotion() && m?.videoSrc
+          ? `<video src="${esc(m.videoSrc)}" poster="${esc(m.src)}" autoplay loop muted playsinline disablepictureinpicture aria-label="${esc(m.shortRole)}"></video>`
+          : `<img src="${esc(m?.src || '')}" alt="${esc(m?.shortRole || '')}">`;
 
       const wasHidden = card.classList.contains('hidden');
       const nextTarget = String(focusAg.id || '');
@@ -1603,7 +1715,7 @@
     }
 
     function renderStepsSvg(drawnSteps, buckets, visibleIds, focusId, selectedClusterId, snap, W, reducedMotion, hideInactiveActive = false, scopeInfo = null) {
-      const isCancelledRun = snap?.status === 'cancelled';
+      const isCancelledRun = snap?.status === 'cancelled' || snap?.status === 'failed';
       const soloOnlyDrawn = drawnSteps.length === 1 && isSoloAgent(drawnSteps[0]);
       const suppressGhosts = Boolean(scopeInfo?.isSoloTurn || soloOnlyDrawn);
       const isDoneOrCancelled = snap?.status === 'done' || isCancelledRun;
@@ -1882,8 +1994,9 @@
       let edgesBaseSvg = '';
       let edgesHotSvg = '';
       let pulsesSvg = '';
+      const pulseBudget = { count: 0, max: MAX_STEPS_SMIL_PULSES };
       if (isGridTracks && gridMeta) {
-        ({ edgesBaseSvg, edgesHotSvg, pulsesSvg } = renderStepsBusEdges(activeLanes, displayBuckets, gridMeta, pos, isItemVisible, isItemFocused, reducedMotion, suppressGhosts, isCancelledRun));
+        ({ edgesBaseSvg, edgesHotSvg, pulsesSvg } = renderStepsBusEdges(activeLanes, displayBuckets, gridMeta, pos, isItemVisible, isItemFocused, reducedMotion, suppressGhosts, isCancelledRun, pulseBudget));
       }
 
       edges.forEach((edge, idx) => {
@@ -1907,7 +2020,8 @@
         if (isCurrent) {
           edgesHotSvg += `<path id="${eid}" class="g-edge is-cur" d="${d}" marker-end="url(#ar-arrow-cur)"/>`;
           edgesHotSvg += `<circle cx="${a.rx.toFixed(1)}" cy="${a.cy.toFixed(1)}" r="2.2" fill="var(--g-edge-cur)"/>`;
-          if (!reducedMotion) {
+          if (!reducedMotion && pulseBudget.count < pulseBudget.max) {
+            pulseBudget.count += 1;
             pulsesSvg += `<circle r="2.5" fill="var(--g-edge-cur)"><animateMotion dur="1.7s" repeatCount="indefinite"><mpath href="#${eid}"/></animateMotion></circle>`;
           }
         } else {
@@ -1939,7 +2053,8 @@
           const loopLbl = e < 0.5 ? `Revision (${roundsCount} rounds)` : `Revision loop (${roundsCount} rounds)`;
           edgesHotSvg += `<path id="ar-loop-arc" class="g-edge is-loop" data-rounds="${roundsCount}" d="${dLoop}" marker-end="url(#ar-arrow-loop)"/>`;
           edgesHotSvg += `<text x="${lblX.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="var(--g-loop)">${esc(loopLbl)}</text>`;
-          if (!reducedMotion) {
+          if (!reducedMotion && pulseBudget.count < pulseBudget.max) {
+            pulseBudget.count += 1;
             pulsesSvg += `<circle r="2.5" fill="var(--g-loop)"><animateMotion dur="2.3s" repeatCount="indefinite"><mpath href="#ar-loop-arc"/></animateMotion></circle>`;
           }
         }
@@ -2072,7 +2187,7 @@
     }
 
     function renderNetworkSvg(drawnSteps, buckets, visibleIds, focusId, selectedClusterId, snap, W, reducedMotion, hideInactiveActive = false, scopeInfo = null) {
-      const isCancelledRun = snap?.status === 'cancelled';
+      const isCancelledRun = snap?.status === 'cancelled' || snap?.status === 'failed';
       const soloOnlyDrawn = drawnSteps.length === 1 && isSoloAgent(drawnSteps[0]);
       const suppressGhosts = Boolean(scopeInfo?.isSoloTurn || soloOnlyDrawn);
       const hub =
@@ -2222,27 +2337,44 @@
         const hubProbe = { ag: hub, cx, cy: 0, isHub: true, halfW: rNode, halfH: rNode, showLabel: true };
         hubProbe.ext = computeNetNodeExtent(hubProbe, shortName);
 
-        // Collision-free vertical expansion guard checking pairwise full node + label extents
+        // Collision-free vertical expansion guard checking pairwise full node + label extents (zero per-iteration allocations)
+        const spokeN = spokes.length;
+        const pts = new Array(spokeN);
+        const spokeSin = new Float64Array(spokeN);
+        for (let i = 0; i < spokeN; i++) {
+          const ag = spokes[i];
+          const a = -Math.PI / 2 + ringPhase + (2 * Math.PI * i) / spokeN;
+          const sa = Math.sin(a);
+          spokeSin[i] = sa;
+          const pt = { ag, cx: cx + rx * Math.cos(a), cy: ry * sa, halfW: ag.is_cluster ? clusterW / 2 : rNode, halfH: ag.is_cluster ? clusterH / 2 : rNode, showLabel: true };
+          pt.ext = computeNetNodeExtent(pt, shortName);
+          pts[i] = pt;
+        }
         for (let iter = 0; iter < 20; iter++) {
           let tooClose = false;
-          const pts = spokes.map((ag, i) => {
-            const a = -Math.PI / 2 + ringPhase + (2 * Math.PI * i) / spokes.length;
-            const pt = { ag, cx: cx + rx * Math.cos(a), cy: ry * Math.sin(a), halfW: ag.is_cluster ? clusterW / 2 : rNode, halfH: ag.is_cluster ? clusterH / 2 : rNode, showLabel: true };
-            pt.ext = computeNetNodeExtent(pt, shortName);
-            return pt;
-          });
-          for (let i = 0; i < pts.length && !tooClose; i++) {
+          for (let i = 0; i < spokeN && !tooClose; i++) {
             const pA = pts[i];
             if (useClusteredRing) {
-              if (netNodesOverlap(hubProbe, pA, 8) || pts.slice(i + 1).some((pB) => netNodesOverlap(pA, pB, 6))) {
+              if (netNodesOverlap(hubProbe, pA, 8)) {
+                tooClose = true;
+                break;
+              }
+              for (let j = i + 1; j < spokeN; j++) {
+                if (netNodesOverlap(pA, pts[j], 6)) {
+                  tooClose = true;
+                  break;
+                }
+              }
+            } else {
+              const pNext = pts[(i + 1) % spokeN];
+              if (Math.hypot(pA.cx - pNext.cx, pA.cy - pNext.cy) < minGap) {
                 tooClose = true;
               }
-            } else if (Math.hypot(pA.cx - pts[(i + 1) % pts.length].cx, pA.cy - pts[(i + 1) % pts.length].cy) < minGap) {
-              tooClose = true;
             }
           }
           if (!tooClose || ry >= maxRy) break;
           ry += 16;
+          for (let i = 0; i < spokeN; i++) pts[i].cy = ry * spokeSin[i];
         }
 
         const cy = ry + (useClusteredRing ? clusterH / 2 : rNode) + 18;
@@ -2508,16 +2640,23 @@
       const isLive = gState.replayIdx === null;
       const upto = isLive ? total : Math.min(Math.max(1, gState.replayIdx), Math.max(1, total));
       const applyHideInactive = Boolean(isLive && gState.hideInactive);
-      const isCancelledRun = snap?.status === 'cancelled';
+      const isCancelledRun = snap?.status === 'cancelled' || snap?.status === 'failed';
       const activeSteps = isCancelledRun ? [] : timelineSteps.filter((a) => a.status === 'running' || Boolean(a.needs_user));
 
-      // Exact pixel inner width of .graph-stage (1 SVG unit == 1 CSS px -> zero letterboxing)
+      // Exact pixel inner width of .graph-stage (cached from ResizeObserver to avoid forced layout recalcs)
       const stage = svg.parentElement;
-      const cs = stage ? getComputedStyle(stage) : null;
-      const padL = cs ? parseFloat(cs.paddingLeft) || 0 : 8;
-      const padR = cs ? parseFloat(cs.paddingRight) || 0 : 8;
-      const rawInnerW = stage && stage.clientWidth > 40 ? stage.clientWidth - padL - padR : 680;
-      const W = Math.max(220, Math.floor(rawInnerW));
+      let W = gState.cachedStageW;
+      if (W <= 0) {
+        if (stage && stage.clientWidth > 40) {
+          const cs = getComputedStyle(stage);
+          const padL = cs ? parseFloat(cs.paddingLeft) || 0 : 8;
+          const padR = cs ? parseFloat(cs.paddingRight) || 0 : 8;
+          W = Math.max(220, Math.floor(stage.clientWidth - padL - padR));
+          gState.cachedStageW = W;
+        } else {
+          W = 680;
+        }
+      }
 
       const recoverySigCount = timelineSteps.filter(
         (a) => (a.recovered_from_stall && a.status === 'done') || (a.stalled && a.status === 'error')
@@ -2544,7 +2683,9 @@
         svg.setAttribute('height', '96');
         svg.style.width = `${W}px`;
         svg.style.height = '96px';
-        delete svg.dataset.lastMarkup;
+        gState.lastMarkup = '';
+        gState.lastTopoSig = '';
+        gState.lastClusters = null;
         svg.innerHTML = `<text x="${(W / 2).toFixed(1)}" y="52" text-anchor="middle" fill="var(--ar-muted)" font-size="13">No agents recorded.</text>`;
         renderMessageCard(null, 0, 0, { prep: [], tracks: [], groups: [], champion: [], jury: [] }, snap, scopeInfo);
         return;
@@ -2552,7 +2693,9 @@
 
       if (applyHideInactive && activeSteps.length === 0) {
         svg.classList.add('hidden');
-        delete svg.dataset.lastMarkup;
+        gState.lastMarkup = '';
+        gState.lastTopoSig = '';
+        gState.lastClusters = null;
         svg.innerHTML = '';
         if (legendEl) legendEl.classList.add('hidden');
         syncStackedLegendHint(legendEl, false);
@@ -2614,38 +2757,82 @@
       for (const ag of drawnSteps) buckets[laneOfAgent(ag)].push(ag);
 
       const reduced = isReducedMotion();
-      const result =
-        gState.viewMode === 'network'
-          ? renderNetworkSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo)
-          : renderStepsSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo);
+      const topoNodesSig = drawnSteps
+        .map((a) => {
+          const sc = String(a.detail_fr || a.summary_fr || '').match(/\b\d{2,3}\/100\b/)?.[0] || '';
+          return `${a.id}:${a.role || ''}:${a.status || ''}:${a.mascot_key || ''}:${a.needs_user ? 1 : 0}:${a.exchange_count || a.step_count || 0}:${Math.round(Number(a.duration_s) || 0)}:${a.source_run_id || ''}:${a.is_historical ? 1 : 0}:${sc}`;
+        })
+        .join(';');
+      const topoSig = `${snap.run_id}|${snap.status || ''}|${currentRunRoundsCount(snap)}|${scopeInfo.scopeMode}|${scopeInfo.isSoloTurn ? 1 : 0}|${gState.viewMode}|${applyHideInactive ? 1 : 0}|${upto}|${total}|${W}|${reduced ? 1 : 0}|${topoNodesSig}`;
 
-      const nextVb = `0 0 ${W} ${result.H}`;
-      if (svg.dataset.lastMarkup !== result.markup || svg.getAttribute('viewBox') !== nextVb) {
-        svg.dataset.lastMarkup = result.markup;
-        svg.setAttribute('viewBox', nextVb);
-        svg.setAttribute('width', String(W));
-        svg.setAttribute('height', String(result.H));
-        svg.style.width = `${W}px`;
-        svg.style.height = `${result.H}px`;
-        svg.innerHTML = result.markup;
+      let activeClusters = gState.lastClusters;
+      if (gState.lastTopoSig === topoSig && gState.lastMarkup && svg.childElementCount > 0) {
+        const byId = new Map(drawnSteps.map((a) => [a.id, a]));
+        const nodes = svg.querySelectorAll('.g-node');
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const aid = el.getAttribute('data-g-agent');
+          if (aid) {
+            const ag = byId.get(aid);
+            const isFocus = !gState.selectedClusterId && focusId === aid;
+            const isNeeds = !isCancelledRun && Boolean(ag?.needs_user);
+            const isRunning = !isCancelledRun && ag?.status === 'running';
+            el.classList.toggle('is-focus', isFocus);
+            el.classList.toggle('is-active', Boolean(isRunning && !isNeeds));
+            el.classList.toggle('is-needs-you', isNeeds);
+            continue;
+          }
+          const cid = el.getAttribute('data-g-cluster');
+          if (cid) {
+            const cl = activeClusters?.get(cid);
+            const isFocus =
+              gState.selectedClusterId === cid ||
+              (!gState.selectedClusterId && Boolean(cl?.members?.some((m) => m.id === focusId)));
+            const hasNeeds = Number(cl?.needsUserCount || 0) > 0;
+            const isRunning = Number(cl?.activeCount || 0) > 0;
+            el.classList.toggle('is-focus', isFocus);
+            el.classList.toggle('is-active', Boolean(isRunning && !hasNeeds));
+            el.classList.toggle('is-needs-you', hasNeeds);
+          }
+        }
+      } else {
+        const result =
+          gState.viewMode === 'network'
+            ? renderNetworkSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo)
+            : renderStepsSvg(drawnSteps, buckets, visibleIds, focusId, gState.selectedClusterId, snap, W, reduced, applyHideInactive, scopeInfo);
+
+        activeClusters = result.clusters || null;
+        gState.lastClusters = activeClusters;
+        gState.lastTopoSig = topoSig;
+
+        const nextVb = `0 0 ${W} ${result.H}`;
+        if (gState.lastMarkup !== result.markup || svg.getAttribute('viewBox') !== nextVb) {
+          gState.lastMarkup = result.markup;
+          svg.setAttribute('viewBox', nextVb);
+          svg.setAttribute('width', String(W));
+          svg.setAttribute('height', String(result.H));
+          svg.style.width = `${W}px`;
+          svg.style.height = `${result.H}px`;
+          svg.innerHTML = result.markup;
+        }
+        const stackedByScale = Boolean(W >= 1080 || scopeInfo?.scopeMode === 'history' || drawnSteps.length > 60);
+        syncStackedLegendHint(legendEl, Boolean(result.isStacked), stackedByScale);
+
+        const nextLayoutSig = result.layoutSig || '';
+        const prevLayoutSig = gState.lastLayoutSig;
+        gState.lastLayoutSig = nextLayoutSig;
+        if (prevLayoutSig && nextLayoutSig && prevLayoutSig !== nextLayoutSig && prevLayoutSig.split(':')[0] === nextLayoutSig.split(':')[0] && !reduced) {
+          svg.classList.remove('is-morphing');
+          void svg.getBoundingClientRect();
+          svg.classList.add('is-morphing');
+          if (gState.morphTimer) clearTimeout(gState.morphTimer);
+          gState.morphTimer = setTimeout(() => { gState.morphTimer = 0; svg.classList.remove('is-morphing'); }, 260);
+        } else if (reduced) {
+          svg.classList.remove('is-morphing');
+        }
       }
-      const stackedByScale = Boolean(W >= 1080 || scopeInfo?.scopeMode === 'history' || drawnSteps.length > 60);
-      syncStackedLegendHint(legendEl, Boolean(result.isStacked), stackedByScale);
 
-      const nextLayoutSig = result.layoutSig || '';
-      const prevLayoutSig = gState.lastLayoutSig;
-      gState.lastLayoutSig = nextLayoutSig;
-      if (prevLayoutSig && nextLayoutSig && prevLayoutSig !== nextLayoutSig && prevLayoutSig.split(':')[0] === nextLayoutSig.split(':')[0] && !reduced) {
-        svg.classList.remove('is-morphing');
-        void svg.getBoundingClientRect();
-        svg.classList.add('is-morphing');
-        if (gState.morphTimer) clearTimeout(gState.morphTimer);
-        gState.morphTimer = setTimeout(() => { gState.morphTimer = 0; svg.classList.remove('is-morphing'); }, 260);
-      } else if (reduced) {
-        svg.classList.remove('is-morphing');
-      }
-
-      const selectedCluster = gState.selectedClusterId ? result.clusters?.get(gState.selectedClusterId) : null;
+      const selectedCluster = gState.selectedClusterId ? activeClusters?.get(gState.selectedClusterId) : null;
       if (selectedCluster) {
         renderClusterCard(selectedCluster, buckets, snap);
       } else {
@@ -2675,6 +2862,9 @@
           gState.selectedClusterId = null;
           gState.lastKey = '';
           gState.lastLayoutSig = '';
+          gState.lastMarkup = '';
+          gState.lastTopoSig = '';
+          gState.lastClusters = null;
           gState.lastMsgKey = '';
         }
         gState.snap = snap;
@@ -2691,6 +2881,9 @@
         gState.selectedClusterId = null;
         gState.lastKey = '';
         gState.lastLayoutSig = '';
+        gState.lastMarkup = '';
+        gState.lastTopoSig = '';
+        gState.lastClusters = null;
         gState.lastMsgKey = '';
         gState.msgCardMode = '';
         gState.msgCardTarget = '';
@@ -2740,6 +2933,7 @@
         render(true);
       },
       resize() {
+        gState.cachedStageW = 0;
         scheduleRender(true);
       },
       destroy() {
@@ -2747,6 +2941,9 @@
         if (gState.rafId) cancelAnimationFrame(gState.rafId);
         if (gState.morphTimer) { clearTimeout(gState.morphTimer); gState.morphTimer = 0; }
         if (gState.msgUpdateTimer) { clearTimeout(gState.msgUpdateTimer); gState.msgUpdateTimer = 0; }
+        gState.lastMarkup = '';
+        gState.lastTopoSig = '';
+        gState.lastClusters = null;
         if (gState.ro) gState.ro.disconnect();
       },
     };
@@ -2754,6 +2951,7 @@
 
   window.ArenaGraph = {
     create: createGraphController,
+    laneOfAgent,
     computeStepsTrackLayout,
     computeNetworkRingLayout,
     partitionLaneForSteps,
