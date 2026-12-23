@@ -74,7 +74,7 @@ function writeTranscript(convId, lines) {
   writeFileSync(join(dir, 'transcript.jsonl'), content, 'utf8');
 }
 
-describe('Arena Studio UI - ui_prefs & graphView persistence', () => {
+describe('FoxSwarm - ui_prefs & graphView persistence', () => {
   it('returns clean defaults including graphView = steps', () => {
     const prefs = core.getUiPrefs();
     assert.equal(prefs.showSubagents, false);
@@ -107,7 +107,7 @@ describe('Arena Studio UI - ui_prefs & graphView persistence', () => {
   });
 });
 
-describe('Arena Studio UI - live transcript parsing, update_steps & subagent lookahead', () => {
+describe('FoxSwarm - live transcript parsing, update_steps & subagent lookahead', () => {
   it('extracts goal_card and tasks from JSON-stringified update_steps and detects in-flight invoke_subagent immediately', () => {
     const convId = '11111111-2222-3333-4444-555555555555';
     const nowIso = new Date().toISOString();
@@ -255,7 +255,7 @@ describe('Arena Studio UI - live transcript parsing, update_steps & subagent loo
   });
 });
 
-describe('Arena Studio UI - tournament & demo goal_card, tasks and exchange counts', () => {
+describe('FoxSwarm - tournament & demo goal_card, tasks and exchange counts', () => {
   it('populates goal_card, tasks and exchange_count for real tournament runs', () => {
     const runId = '20261216_210000_test_tournament_run';
     const runDir = join(fakeRunsDir, runId);
@@ -321,7 +321,7 @@ describe('Arena Studio UI - tournament & demo goal_card, tasks and exchange coun
 
 describe('FoxSwarm - simplifyGoalTitle cleanup and word-boundary truncation', () => {
   it('strips Windows/Unix file paths, heavy prefixes, trailing colons and long dashes', () => {
-    const raw = `Targeted upgrade in FoxSwarm plugin (folder C:\\Users\\dev\\.gemini\\config\\plugins\\arena-studio-ui) ${String.fromCharCode(8212)} part 2 :`;
+    const raw = `Targeted upgrade in FoxSwarm plugin (folder C:\\Users\\dev\\.gemini\\config\\plugins\\foxswarm) ${String.fromCharCode(8212)} part 2 :`;
     const clean = core.simplifyGoalTitle(raw);
     assert.ok(!clean.includes('C:\\Users'), 'Windows path must be stripped');
     assert.ok(!clean.includes('folder'), 'Parenthesized path label must be stripped');
@@ -535,7 +535,7 @@ describe('FoxSwarm - board_posts (@mentions, seq, 4 sources & ETag)', () => {
   });
 });
 
-describe('Arena Studio UI - v18 memory bounds, parity, reset & static invariants', () => {
+describe('FoxSwarm - v18 memory bounds, parity, reset & static invariants', () => {
   it('reads only the tail of transcripts > 4 MB via readTailBytes() without cutting final JSONL lines', () => {
     const convId = 'f1f2f3f4-1111-2222-3333-444455556666';
     const dir = join(fakeBrainDir, convId, '.system_generated', 'logs');
@@ -713,7 +713,7 @@ describe('Arena Studio UI - v18 memory bounds, parity, reset & static invariants
   });
 });
 
-describe('Arena Studio UI - v19 continuous chat mode, Swarm typography & Jury Option A invariants', () => {
+describe('FoxSwarm - v19 continuous chat mode, Swarm typography & Jury Option A invariants', () => {
   it('translates run_command toolSummary cleanly without "Exécute : " prefix and caps at 78 chars', () => {
     const shortRes = core.translateToolCallFr('run_command', {
       CommandLine: 'node inspect.mjs',
@@ -930,7 +930,7 @@ describe('Arena Studio UI - v19 continuous chat mode, Swarm typography & Jury Op
   });
 });
 
-describe('Arena Studio UI - v20 static Swarm header & dropdown purge invariants', () => {
+describe('FoxSwarm - v20 static Swarm header & dropdown purge invariants', () => {
   it('removes all thread-switcher dropdown markup, styles, and dead JS across sources and bundle while keeping continuous chat & drawer motion intact', () => {
     const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
     const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
@@ -2440,7 +2440,7 @@ describe('FoxSwarm v23 - lean downstream prompts, track handoffs & SKILL.md exec
     assert.equal(/[\u2013\u2014]/.test(skillMd), false);
     assert.equal(/[\u2013\u2014]/.test(wfSrc), false);
     assert.equal(/[\u2013\u2014]/.test(coreSrc), false);
-    const expectedUri = sidecarName === 'foxswarm' ? 'sidecar://foxswarm/foxswarm/' : 'sidecar://arena-studio-ui/arena_board/';
+    const expectedUri = 'sidecar://foxswarm/foxswarm/';
     assert.ok(skillMd.includes(`[Open FoxSwarm](${expectedUri})`), `SKILL.md missing ${expectedUri}`);
     assert.match(skillMd, /execution_mode.*auto/i);
     assert.match(skillMd, /never force ["']?compete["']?/i);
@@ -6465,7 +6465,7 @@ describe('FoxSwarm v34/v35: Needs-you priority, silent title notifier, bell/soun
     eq((bun.match(/data:image\/webp;base64,/g) || []).length, 23, 'compiled bundle must embed all 23 WebP sprites');
     eq((bun.match(/data:video\/webm/g) || []).length, 0, 'compiled bundle must embed 0 inline webm payloads');
 
-    ok(sidecarName === 'foxswarm' || sidecarName === 'arena_board', `portable sidecarName expected foxswarm or arena_board, got ${sidecarName}`);
+    eq(sidecarName, 'foxswarm', `portable sidecarName expected foxswarm, got ${sidecarName}`);
     ok(existsSync(sidecarMainPath) && existsSync(sidecarJsonPath), `sidecars/${sidecarName}/main.mjs and sidecar.json must exist`);
     const sidecarCfg = JSON.parse(readFileSync(sidecarJsonPath, 'utf8'));
     eq(sidecarCfg.command, 'node', 'sidecar.json command must stay portable node');
@@ -7625,7 +7625,7 @@ describe('FoxSwarm v38: Focused 1-Specialist + 2-Judge Jury mode & SKILL.md pari
     eq(/[\u2013\u2014]/.test(skillMd), false);
     eq(personalPathRe.test(skillMd), false);
     ok(skillMd.trimEnd().split(/\r?\n/).length < 95);
-    const expectedUri = sidecarName === 'foxswarm' ? 'sidecar://foxswarm/foxswarm/' : 'sidecar://arena-studio-ui/arena_board/';
+    const expectedUri = 'sidecar://foxswarm/foxswarm/';
     ok(skillMd.includes(`[Open FoxSwarm](${expectedUri})`));
     ok(/Systematic Jury Rule/i.test(skillMd));
     ok(/1 Specialist \+ 2 Independent Judges/i.test(skillMd));
@@ -11908,7 +11908,7 @@ describe('FoxSwarm v1.3.1 - Security (H1-H4, M2, M8), Speed (H8, H9, H11), Globa
       'headerRow', 'sessionTitleWrap', 'sessionTitle', 'runSwitcherPopover', 'modeBadge', 'livePill', 'liveStatus', 'liveLabel',
       'goalCard', 'goalCardShell', 'tasksToggleBtn', 'tasksCollapse',
       'agentGroups', 'membersRoot', 'juryTimeline', 'juryCurveCard',
-      'juryHistorySection', 'juryFinalRender', 'juryFinalRenderShell', 'juryFinalSwitch', 'juryFinalMeta', 'juryFinalStage', 'juryFinalImgBtn', 'juryFinalImg', 'juryFinalVideoWrap', 'juryFinalVideo', 'juryFinalError', 'juryPreflightSection', 'renderLightboxSwitch',
+      'juryHistorySection', 'juryFinalRender', 'juryFinalRenderShell', 'juryFinalSwitch', 'juryFinalMeta', 'juryFinalStage', 'juryFinalImgBtn', 'juryFinalImg', 'juryFinalVideoWrap', 'juryFinalVideo', 'juryFinalError', 'renderLightboxSwitch',
       'juryChatBox', 'juryChatShell', 'juryNotesList', 'juryComposer',
       'juryNoteInput', 'jurySendBtn', 'juryAttachBtn', 'juryAttachInput',
       'juryPinTimeBtn', 'juryAttachPreview', 'renderLightbox', 'lightboxBody',
@@ -13210,5 +13210,39 @@ describe('FoxSwarm v1.3.1 - Security (H1-H4, M2, M8), Speed (H8, H9, H11), Globa
       eq(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${rel.join('/')} must have 0 UTF-8 BOM`);
       eq(/[\u2013\u2014]/.test(txt), false, `${rel.join('/')} must have 0 em/en dashes`);
     }
+  });
+
+  it('(11) Removes Jury Preflight checks UI block from source and compiled bundle while preserving preflight telemetry helpers', () => {
+    const appJs = readFileSync(join(pluginRoot, 'ui', 'app.js'), 'utf8');
+    const stylesCss = readFileSync(join(pluginRoot, 'ui', 'styles.css'), 'utf8');
+    const shellHtml = readFileSync(join(pluginRoot, 'ui', 'shell.html'), 'utf8');
+    const bunHtml = readFileSync(bundleHtmlPath, 'utf8');
+
+    const forbidden = [
+      'Preflight checks',
+      'jury-preflight',
+      'jury-preflight-toggle',
+      'data-toggle-jury-preflight',
+      'juryPreflightBody',
+      'juryPreflightSection',
+      'juryPreflightOpen',
+      'lastJuryPreflightSig',
+      'renderJuryPreflight',
+    ];
+    for (const [label, src] of [
+      ['ui/app.js', appJs],
+      ['ui/styles.css', stylesCss],
+      ['ui/shell.html', shellHtml],
+      ['ui/foxswarm.html', bunHtml],
+    ]) {
+      for (const token of forbidden) {
+        assert.equal(src.includes(token), false, `${label} must not contain removed Preflight UI token: ${token}`);
+      }
+      assert.equal(/[\u2013\u2014]/.test(src), false, `${label} must have 0 em/en dashes`);
+    }
+
+    assert.ok(appJs.includes('computeJuryPillars'), 'Jury pillar telemetry helper must stay intact');
+    assert.ok(appJs.includes('summarizePreflightChecks'), 'Pure preflight summary helper must stay intact');
+    assert.ok(bunHtml.includes('computeJuryPillars'), 'Compiled bundle must retain Jury pillar scoring');
   });
 });

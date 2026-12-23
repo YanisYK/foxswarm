@@ -2905,7 +2905,7 @@ function cleanQueuedPrompt(raw) {
 
 /**
  * Walks up Antigravity's local parent conversation links (`conversation_summaries.parent_conversation_id`
- * and `conversation_parents.parent_id`) so opening ANY sub-agent child chat keeps Arena Studio UI
+ * and `conversation_parents.parent_id`) so opening ANY sub-agent child chat keeps FoxSwarm
  * stably anchored to its parent conversation (`Nettoyage`, `ViralAppRadar`, etc.)!
  */
 export function resolveRootConversationId(convId) {

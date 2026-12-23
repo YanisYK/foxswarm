@@ -40,7 +40,6 @@ def _resolve_foxswarm_core_path():
     for fname in ("foxswarm_core.py", "arena_core.py"):
         candidates.extend([
             os.path.join(home, ".gemini", "config", "plugins", "foxswarm", "skills", "foxswarm", "scripts", fname),
-            os.path.join(home, ".gemini", "config", "plugins", "arena-studio-ui", "skills", "foxswarm", "scripts", fname),
             os.path.join(home, ".gemini", "config", "skills", "foxswarm", "scripts", fname),
         ])
     plugins_dir = os.path.join(home, ".gemini", "config", "plugins")

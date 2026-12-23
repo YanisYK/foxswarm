@@ -10,7 +10,7 @@
  * - Post-copy SHA-256 verification for every synced file
  *
  * Usage:
- *   node scripts/sync_live_plugin.mjs [--dry-run] [--verify-only] [--layout <auto|foxswarm|arena-studio-ui>] [--target <dir>] [--json]
+ *   node scripts/sync_live_plugin.mjs [--dry-run] [--verify-only] [--layout <auto|foxswarm>] [--target <dir>] [--json]
  */
 
 import { createHash } from 'node:crypto';
@@ -61,106 +61,24 @@ const SKIP_NAMES = new Set([
 
 const SKIP_EXTS = new Set(['.pyc', '.pyo', '.tmp', '.bak']);
 
-const VALID_LAYOUTS = new Set(['auto', 'foxswarm', 'arena-studio-ui']);
-const FOXSWARM_SIDECAR_PREFIX = 'sidecars/foxswarm/';
-const ARENA_SIDECAR_PREFIX = 'sidecars/arena_board/';
-const FOXSWARM_SIDECAR_URI = 'sidecar://foxswarm/foxswarm/';
-const ARENA_SIDECAR_URI = 'sidecar://arena-studio-ui/arena_board/';
-const FOXSWARM_MONITOR_PATH = 'sidecars/foxswarm/main.mjs';
-const ARENA_MONITOR_PATH = 'sidecars/arena_board/main.mjs';
+const VALID_LAYOUTS = new Set(['auto', 'foxswarm']);
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function hasArenaBoardSidecarDir(targetDir) {
-  const arenaBoardDir = join(targetDir, 'sidecars', 'arena_board');
-  if (!existsSync(arenaBoardDir)) return false;
-  try {
-    const st = lstatSync(arenaBoardDir);
-    return !st.isSymbolicLink() && st.isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-export function resolveLayout(rawLayout, targetDir) {
+export function resolveLayout(rawLayout) {
   const requested =
     rawLayout === undefined || rawLayout === null || rawLayout === ''
       ? 'auto'
       : String(rawLayout).trim();
   if (!VALID_LAYOUTS.has(requested)) {
-    throw new Error(
-      `Invalid layout "${requested}": expected auto, foxswarm, or arena-studio-ui`
-    );
-  }
-  if (requested !== 'auto') {
-    return requested;
-  }
-  if (
-    basename(targetDir).toLowerCase() === 'arena-studio-ui' ||
-    hasArenaBoardSidecarDir(targetDir)
-  ) {
-    return 'arena-studio-ui';
+    throw new Error(`Invalid layout "${requested}": expected auto or foxswarm`);
   }
   return 'foxswarm';
 }
 
-export function mapDestinationRelPath(relPath, layout) {
-  if (layout === 'arena-studio-ui' && relPath.startsWith(FOXSWARM_SIDECAR_PREFIX)) {
-    return `${ARENA_SIDECAR_PREFIX}${relPath.slice(FOXSWARM_SIDECAR_PREFIX.length)}`;
-  }
+export function mapDestinationRelPath(relPath) {
   return relPath;
 }
 
-function transformPackageJsonMonitor(rawText) {
-  let pkg;
-  try {
-    pkg = JSON.parse(rawText);
-  } catch {
-    return rawText;
-  }
-  const currentMonitor = pkg?.scripts?.monitor;
-  if (typeof currentMonitor !== 'string' || !currentMonitor.includes(FOXSWARM_MONITOR_PATH)) {
-    return rawText;
-  }
-  const nextMonitor = currentMonitor.replaceAll(FOXSWARM_MONITOR_PATH, ARENA_MONITOR_PATH);
-  const oldToken = JSON.stringify(currentMonitor);
-  const newToken = JSON.stringify(nextMonitor);
-  const monitorPattern = new RegExp(`("monitor"\\s*:\\s*)${escapeRegExp(oldToken)}`);
-  if (monitorPattern.test(rawText)) {
-    const candidate = rawText.replace(monitorPattern, (_, prefix) => `${prefix}${newToken}`);
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed?.scripts?.monitor === nextMonitor) {
-        return candidate;
-      }
-    } catch {
-      // Fall through to structured serialization
-    }
-  }
-  pkg.scripts.monitor = nextMonitor;
-  const eol = rawText.includes('\r\n') ? '\r\n' : '\n';
-  const trailing = rawText.endsWith('\n') ? eol : '';
-  return JSON.stringify(pkg, null, 2).replaceAll('\n', eol) + trailing;
-}
-
-export function transformContentForLayout(relPath, srcBuf, layout) {
-  if (layout !== 'arena-studio-ui') {
-    return srcBuf;
-  }
-  if (relPath === 'skills/foxswarm/SKILL.md') {
-    const rawText = srcBuf.toString('utf8');
-    if (!rawText.includes(FOXSWARM_SIDECAR_URI)) {
-      return srcBuf;
-    }
-    return Buffer.from(rawText.replaceAll(FOXSWARM_SIDECAR_URI, ARENA_SIDECAR_URI), 'utf8');
-  }
-  if (relPath === 'package.json') {
-    const rawText = srcBuf.toString('utf8');
-    const updated = transformPackageJsonMonitor(rawText);
-    return updated === rawText ? srcBuf : Buffer.from(updated, 'utf8');
-  }
+export function transformContentForLayout(_relPath, srcBuf) {
   return srcBuf;
 }
 
@@ -223,9 +141,7 @@ function parseCliArgs(argv) {
     }
   }
   if (!opts.help && !VALID_LAYOUTS.has(String(opts.layout).trim())) {
-    throw new Error(
-      `Invalid layout "${opts.layout}": expected auto, foxswarm, or arena-studio-ui`
-    );
+    throw new Error(`Invalid layout "${opts.layout}": expected auto or foxswarm`);
   }
   return opts;
 }
@@ -458,7 +374,7 @@ function main() {
   if (opts.help) {
     process.stdout.write(
       'Usage: node scripts/sync_live_plugin.mjs [--dry-run] [--verify-only] ' +
-      '[--layout <auto|foxswarm|arena-studio-ui>] [--target <dir>] [--json]\n'
+      '[--layout <auto|foxswarm>] [--target <dir>] [--json]\n'
     );
     return;
   }

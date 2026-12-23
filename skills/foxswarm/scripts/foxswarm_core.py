@@ -5934,6 +5934,209 @@ def build_preflight_change_digest(
     }
 
 
+# Machine-local settings stores that legitimately hold absolute user paths and are never published.
+# Matched against a lowercased, forward-slash path; only settings-like extensions qualify so code,
+# docs and READMEs living under these trees are still scanned.
+_HOST_LOCAL_CONFIG_EXTS = frozenset({
+    ".json", ".jsonc", ".json5", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".xml", ".plist",
+})
+_HOST_LOCAL_CONFIG_RES = (
+    # ~/.gemini/<file> and ~/.gemini/config/<file> (plugins/ and skills/ subtrees stay publishable)
+    re.compile(r"(?:^|/)\.gemini/(?:config/)?[^/]+$"),
+    # ~/.gemini/mcp-servers/**/data/<file> (gateway registries and caches)
+    re.compile(r"(?:^|/)\.gemini/mcp-servers/(?:[^/]+/)*data/[^/]+$"),
+    # Windows per-user application settings stores (Temp and Programs hold workspaces, not settings)
+    re.compile(r"(?:^|/)users/[^/]+/appdata/(?:roaming|locallow|local(?!/(?:temp|programs)/))/"),
+    # macOS per-user application settings stores
+    re.compile(r"(?:^|/)users/[^/]+/library/(?:application support|preferences)/"),
+    # XDG per-user settings store
+    re.compile(r"(?:^|/)home/[^/]+/\.config/"),
+)
+
+
+def is_host_local_config_path(path):
+    """
+    Pure check: True when `path` names a machine-local host settings file (never published).
+
+    Single source of truth shared by the personal-path probe and by blocker conversion in
+    enforce_dual_caps. No filesystem access, so results are deterministic for any string.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/")
+    if norm.lower().startswith("file://"):
+        norm = norm[7:]
+    low = posixpath.normpath(norm).lower()
+    if posixpath.splitext(low)[1] not in _HOST_LOCAL_CONFIG_EXTS:
+        return False
+    return any(rx.search(low) for rx in _HOST_LOCAL_CONFIG_RES)
+
+
+def _files_identical(path_a, path_b):
+    """Byte-level equality (size first, then streamed SHA-256); False on any read error."""
+    try:
+        if os.path.getsize(path_a) != os.path.getsize(path_b):
+            return False
+        digests = []
+        for p in (path_a, path_b):
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda f=f: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            digests.append(h.hexdigest())
+        return digests[0] == digests[1]
+    except OSError:
+        return False
+
+
+def _git_unchanged_keys(git_real, base_tree_sha, rel_to_key, timeout=10):
+    """Return canonical keys whose current blob hash equals the blob recorded in base_tree_sha."""
+    rels = sorted(rel_to_key)[:200]
+    try:
+        p_ls = run_subprocess_bounded(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "-z", str(base_tree_sha), "--", *rels],
+            cwd=git_real,
+            timeout=timeout,
+            text=False,
+        )
+        if p_ls.returncode != 0:
+            return set()
+        base_blobs = {}
+        for rec in (p_ls.stdout or b"").split(b"\x00"):
+            meta, _, path_b = rec.partition(b"\t")
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == b"blob":
+                base_blobs[path_b.decode("utf-8", errors="surrogateescape")] = parts[2].decode("ascii", errors="ignore")
+        tracked = [r for r in rels if r in base_blobs]
+        if not tracked:
+            return set()
+        p_h = run_subprocess_bounded(["git", "hash-object", "--", *tracked], cwd=git_real, timeout=timeout, text=True)
+        hashes = (p_h.stdout or "").split() if p_h.returncode == 0 else []
+        if len(hashes) != len(tracked):
+            return set()
+        return {rel_to_key[r] for r, h in zip(tracked, hashes) if h == base_blobs[r]}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set()
+
+
+def verify_unchanged_run_files(work_dir, file_paths, *, backup_entries=None, git_root=None, base_tree_sha=None, timeout=10):
+    """
+    Return canonical keys (normcase realpath) of files PROVEN byte-identical to their pre-run baseline.
+
+    Baselines: the pre-run non-Git backup copy when one exists, otherwise the blob recorded in the
+    pre-run Git snapshot tree. Files without any baseline (new files, files outside the backup or repo
+    scope) are never reported, so leak detection fails closed on anything not positively verified.
+    """
+    candidates = {}
+    for raw_p in _dedupe_str_list(file_paths or []):
+        abs_p = _resolve_workspace_file(raw_p, work_dir)
+        if abs_p and os.path.isfile(abs_p):
+            candidates.setdefault(os.path.normcase(os.path.realpath(abs_p)), abs_p)
+    if not candidates:
+        return set()
+    backups = {}
+    for entry in backup_entries or ():
+        if isinstance(entry, dict) and entry.get("src") and entry.get("backup"):
+            backups.setdefault(os.path.normcase(os.path.realpath(str(entry["src"]))), str(entry["backup"]))
+    unchanged = {k for k, a in candidates.items() if k in backups and os.path.isfile(backups[k]) and _files_identical(backups[k], a)}
+    git_real = os.path.realpath(git_root) if git_root and base_tree_sha and os.path.isdir(str(git_root)) else ""
+    rel_to_key = {}
+    if git_real:
+        for key, abs_p in candidates.items():
+            real_p = os.path.realpath(abs_p)
+            if key in backups or not _path_within(git_real, real_p):
+                continue
+            rel = os.path.relpath(real_p, git_real).replace("\\", "/")
+            if rel and not rel.startswith(".."):
+                rel_to_key[rel] = key
+    if rel_to_key:
+        unchanged |= _git_unchanged_keys(git_real, base_tree_sha, rel_to_key, timeout=timeout)
+    return unchanged
+
+
+def merge_champion_files_touched(previous, current, work_dir=None, *, backup_entries=None, git_root=None, base_tree_sha=None):
+    """
+    Merge champion files_touched across rounds without re-unioning stale entries.
+
+    Every path the new candidate lists is kept. An earlier path the new candidate omits is carried
+    over only when it is not proven unchanged against the pre-run baseline, so later-round removals
+    (reverted or never-modified files) are honored while real earlier edits stay tracked for probes
+    and rollback.
+    """
+    cur = _dedupe_str_list(current or [])
+    prev = _dedupe_str_list(previous or [])
+
+    def _key(p):
+        abs_p = _resolve_workspace_file(p, work_dir) if work_dir else None
+        return os.path.normcase(os.path.realpath(abs_p)) if abs_p else p.lower()
+
+    cur_keys = {_key(p) for p in cur}
+    omitted = [p for p in prev if _key(p) not in cur_keys]
+    dropped = set()
+    if omitted and (backup_entries or (git_root and base_tree_sha)):
+        dropped = verify_unchanged_run_files(
+            work_dir, omitted, backup_entries=backup_entries, git_root=git_root, base_tree_sha=base_tree_sha
+        )
+    kept_prev = [p for p in prev if _key(p) in cur_keys or _key(p) not in dropped]
+    return _dedupe_str_list(kept_prev + cur)
+
+
+_PII_HIT_RE = re.compile(r"^(?P<path>.+?)(?::(?P<line>\d+))?: personal path leak \((?P<detail>.*)\)\s*$")
+_PII_ANTI_PATTERN_PREFIX = "Personal user path leak detected on disk: "
+
+
+def _parse_personal_path_hit(text):
+    """Parse a probe hit (optionally prefixed by the anti-pattern label) into (path, line, detail) or None."""
+    s = str(text or "").strip()
+    if s.startswith(_PII_ANTI_PATTERN_PREFIX):
+        s = s[len(_PII_ANTI_PATTERN_PREFIX):].strip()
+    m = _PII_HIT_RE.match(s)
+    if not m:
+        return None
+    return m.group("path").strip(), (int(m.group("line")) if m.group("line") else None), m.group("detail").strip()
+
+
+def summarize_personal_path_hits(hits, exempt_files=None):
+    """
+    Collapse per-line personal-path hits into one human entry per file.
+
+    Hits on host-local config files (is_host_local_config_path) or on files listed in exempt_files
+    (verified unchanged during the run) are dropped. Unparseable strings are kept verbatim, deduplicated.
+    """
+    exempt = {str(p).strip().replace("\\", "/").lower() for p in (exempt_files or ()) if str(p).strip()}
+    groups = {}
+    for hit in hits or ():
+        raw = str(hit or "").strip()
+        if not raw:
+            continue
+        parsed = _parse_personal_path_hit(raw)
+        if parsed is None:
+            groups.setdefault("raw:" + raw.lower(), {"raw": raw})
+            continue
+        path, line, detail = parsed
+        norm = path.replace("\\", "/").lower()
+        if norm in exempt or is_host_local_config_path(path):
+            continue
+        g = groups.setdefault(norm, {"path": path, "lines": [], "detail": detail})
+        if line is not None and line not in g["lines"]:
+            g["lines"].append(line)
+    out = []
+    for g in groups.values():
+        if "raw" in g:
+            out.append(g["raw"])
+            continue
+        lines = sorted(g["lines"])
+        if lines:
+            shown = ", ".join(str(n) for n in lines[:6]) + (", ..." if len(lines) > 6 else "")
+            where = f"{len(lines)} line{'' if len(lines) == 1 else 's'} ({shown})"
+        else:
+            where = "1 occurrence"
+        sample = f", e.g. {g['detail']}" if g["detail"] else ""
+        out.append(f"{g['path']}: {where}{sample}")
+    return out
+
+
 _FALLBACK_PII_PLACEHOLDERS = frozenset({
     "user", "username", "yourname", "your_name", "name", "example", "demo",
     "runner", "runneradmin", "ubuntu", "ci", "test", "app", "node", "admin",
@@ -5946,6 +6149,8 @@ _FALLBACK_PII_PATH_RE = re.compile(
 
 def scan_personal_path_leaks(content, raw_path):
     """Scan file content for personal user home path leaks via foxswarm_probes_ext (with safe fallback)."""
+    if is_host_local_config_path(raw_path):
+        return []
     mod = load_sibling_module("foxswarm_probes_ext")
     fn = getattr(mod, "scan_personal_path_leaks", None) if mod is not None else None
     if callable(fn):
@@ -6291,9 +6496,25 @@ def run_local_preflight_probes(
     ts_files_for_tsc = []
     secret_hits = []
     personal_path_hits = []
+    personal_path_exempt_files = []
     checked_files = []
     skipped_oversized_text = []
     seen_checked_abs = set()
+    # Only files whose content changed during the run may yield disqualifying personal-path hits.
+    text_scan_candidates = [
+        p for p in _dedupe_str_list(files_touched or []) if os.path.splitext(p)[1].lower() in TEXT_SCAN_EXTS
+    ]
+    unchanged_keys = (
+        verify_unchanged_run_files(
+            work_dir,
+            text_scan_candidates,
+            backup_entries=backup_entries,
+            git_root=git_root,
+            base_tree_sha=base_tree_sha,
+        )
+        if text_scan_candidates and (backup_entries or (git_root and base_tree_sha))
+        else set()
+    )
 
     for raw_p in _dedupe_str_list(files_touched or []):
         abs_p = _resolve_workspace_file(raw_p, work_dir)
@@ -6343,6 +6564,9 @@ def run_local_preflight_probes(
             continue
         if ext_low in (".toml", ".yml", ".yaml"):
             config_files_for_probe.append((raw_p, abs_p, fp))
+        pii_exempt = is_host_local_config_path(abs_p) or canon_key in unchanged_keys
+        if pii_exempt:
+            personal_path_exempt_files.append(raw_p)
         if text_cache is not None and fp is not None and text_cache.get(fp) is True:
             by_probe["text_scan"]["hits"] += 1
             continue
@@ -6373,9 +6597,8 @@ def run_local_preflight_probes(
             if pat_re.search(content):
                 secret_hits.append(f"{raw_p} ({pat_name})")
 
-        pii_found = scan_personal_path_leaks(content, raw_p)
-        if pii_found:
-            personal_path_hits.extend(pii_found)
+        if not pii_exempt:
+            personal_path_hits.extend(scan_personal_path_leaks(content, raw_p))
 
         if ext_low == ".json":
             try:
@@ -6659,7 +6882,8 @@ def run_local_preflight_probes(
             "ts_errors": ts_errors[:8],
             "ruff_issues": ruff_issues,
             "secret_hits": secret_hits[:6],
-            "personal_path_hits": personal_path_hits[:8],
+            "personal_path_hits": personal_path_hits[:24],
+            "personal_path_exempt_files": personal_path_exempt_files[:24],
         },
         "git_diff_stat": diff_stat,
         "change_digest": {
@@ -6732,6 +6956,9 @@ def enforce_dual_caps(
     3. Missing/false world_benchmark_passed (defaults False!) when strict_benchmark=True -> cap 80/100.
     4. Non-empty anti_patterns_triggered, deterministic text/disk long-dash hit, or fatal static
        syntax/secret/web-runtime/media-corrupt hit when strict_benchmark=True -> cap 75/100 and inject blockers.
+    5. Personal-path hits are summarized into one entry per file; host-local config files and files
+       verified unchanged during the run (static_errors["personal_path_exempt_files"]) never cap.
+    Every graded verdict carries score, score_before_cap (int or None), caps_applied and cap_reasons.
     """
     dash_scan = detect_long_dashes(deliverable_text)
     disk_dash = disk_dash_hits if isinstance(disk_dash_hits, dict) else {"found": False, "total_count": 0, "files": []}
@@ -6748,6 +6975,7 @@ def enforce_dual_caps(
     drift_count = int(cdrift.get("drift_count") or 0)
     guards_mod = load_sibling_module("foxswarm_harness_guards")
     parse_opt_score = getattr(guards_mod, "parse_optional_score", None) if guards_mod is not None else None
+    pii_exempt_files = list(static_err.get("personal_path_exempt_files") or [])
     adjusted = []
 
     for v in verdicts:
@@ -6756,6 +6984,8 @@ def enforce_dual_caps(
         if callable(parse_opt_score) and parsed_raw is None:
             item["graded"] = False
             item["caps_applied"] = []
+            item["cap_reasons"] = []
+            item["score_before_cap"] = None
             item["blocking_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_issue_list(item.get("blocking_issues")))]
             adjusted.append(item)
             continue
@@ -6767,6 +6997,10 @@ def enforce_dual_caps(
 
         clean_blockers = clean_issue_list(item.get("blocking_issues"))
         clean_anti_patterns = clean_issue_list(item.get("anti_patterns_triggered"))
+        # Judge-copied per-line personal-path hits are pooled with probe hits and summarized per file.
+        judge_pii_aps = [ap for ap in clean_anti_patterns if _parse_personal_path_hit(ap) is not None]
+        clean_anti_patterns = [ap for ap in clean_anti_patterns if _parse_personal_path_hit(ap) is None]
+        judge_ap_count = len(clean_anti_patterns)
         clean_minor = clean_issue_list(item.get("minor_polish_issues"))
 
         summary_text = item.get("verdict_summary") or item.get("verdict_fr") or item.get("verdict") or ""
@@ -6802,8 +7036,12 @@ def enforce_dual_caps(
 
         for sec in (static_err.get("secret_hits") or []):
             clean_anti_patterns.append(f"Potential secret or API key detected on disk: {sec}")
-        for pii in (static_err.get("personal_path_hits") or []):
-            clean_anti_patterns.append(f"Personal user path leak detected on disk: {pii}")
+        pii_summaries = summarize_personal_path_hits(
+            list(static_err.get("personal_path_hits") or []) + judge_pii_aps,
+            exempt_files=pii_exempt_files,
+        )
+        for pii in pii_summaries:
+            clean_anti_patterns.append(f"{_PII_ANTI_PATTERN_PREFIX}{pii}")
         for syn in (
             list(static_err.get("json_errors") or [])
             + list(static_err.get("py_syntax_errors") or [])
@@ -6820,6 +7058,15 @@ def enforce_dual_caps(
 
         capped_score = raw_score
         caps_applied = []
+        cap_reason_pairs = []
+
+        def _apply_cap(cap_id, limit, reason, _caps=caps_applied, _reasons=cap_reason_pairs):
+            _caps.append(cap_id)
+            _reasons.append((limit, f"{reason} ({limit} cap)"))
+            return limit
+
+        pii_file_count = len(pii_summaries)
+        pii_reason = f"Personal path leak in {pii_file_count} changed file{'' if pii_file_count == 1 else 's'}"
 
         # Minor polish issues deduct -1 pt each (max -3), never triggering an unfair hard 75/80 cap
         if item["minor_polish_issues"]:
@@ -6827,46 +7074,48 @@ def enforce_dual_caps(
             capped_score = max(0, capped_score - penalty)
 
         if strict_proof and not proof_ok:
-            if capped_score > 80:
-                capped_score = 80
-            caps_applied.append("proof_cap_80")
+            capped_score = min(capped_score, _apply_cap("proof_cap_80", 80, "No verified execution or visual proof"))
             clean_blockers.append(
                 "Auto-cap 80/100 applied: no verified execution or visual proof provided."
             )
 
         if require_visual_proof and not (verified_visual_artifacts or []):
-            if capped_score > 80:
-                capped_score = 80
-            caps_applied.append("visual_proof_cap_80")
+            capped_score = min(capped_score, _apply_cap("visual_proof_cap_80", 80, "No rendered visual artifact verified on disk"))
             clean_blockers.append(
                 "Auto-cap 80/100 applied: no rendered visual artifact (PNG, screenshot, or SVG) verified on disk."
             )
 
         if strict_benchmark and not bench_ok:
-            if capped_score > 80:
-                capped_score = 80
-            caps_applied.append("benchmark_cap_80")
+            capped_score = min(capped_score, _apply_cap("benchmark_cap_80", 80, "World benchmark standard not met"))
             clean_blockers.append(
                 "Auto-cap 80/100 applied: world benchmark standard not met."
             )
 
         if strict_benchmark and item["anti_patterns_triggered"]:
-            if capped_score > 75:
-                capped_score = 75
+            capped_score = min(capped_score, 75)
             caps_applied.append("anti_pattern_cap_75")
+            ap_reasons = []
+            if pii_summaries:
+                ap_reasons.append(pii_reason)
+            if dash_scan["found"] or disk_dash.get("found"):
+                ap_reasons.append("Forbidden long dash found")
+            if static_err.get("secret_hits"):
+                ap_reasons.append("Potential secret or API key on disk")
+            if judge_ap_count:
+                ap_reasons.append(f"Judge flagged {judge_ap_count} anti-pattern{'' if judge_ap_count == 1 else 's'}")
+            for reason in ap_reasons or ["Disqualifying anti-pattern"]:
+                cap_reason_pairs.append((75, f"{reason} (75 cap)"))
             for ap in item["anti_patterns_triggered"]:
                 clean_blockers.append(f"Disqualifying anti-pattern: {ap}")
         else:
             if static_err.get("secret_hits"):
-                capped_score = min(capped_score, 75)
-                caps_applied.append("secret_leak_cap_75")
+                capped_score = min(capped_score, _apply_cap("secret_leak_cap_75", 75, "Potential secret or API key on disk"))
                 for sec in (static_err.get("secret_hits") or []):
                     clean_blockers.append(f"Potential secret or API key detected on disk: {sec}")
-            if static_err.get("personal_path_hits"):
-                capped_score = min(capped_score, 75)
-                caps_applied.append("personal_path_cap_75")
-                for pii in (static_err.get("personal_path_hits") or []):
-                    clean_blockers.append(f"Personal user path leak detected on disk: {pii}")
+            if pii_summaries:
+                capped_score = min(capped_score, _apply_cap("personal_path_cap_75", 75, pii_reason))
+                for pii in pii_summaries:
+                    clean_blockers.append(f"{_PII_ANTI_PATTERN_PREFIX}{pii}")
 
         if (
             static_err.get("json_errors")
@@ -6875,65 +7124,54 @@ def enforce_dual_caps(
             or static_err.get("config_syntax_errors")
             or static_err.get("ts_errors")
         ):
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("static_syntax_cap_75")
+            capped_score = min(capped_score, _apply_cap("static_syntax_cap_75", 75, "Syntax error found by local probe"))
 
         if strict_benchmark and low_fps_hits:
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("animation_fluidity_cap_75")
+            capped_score = min(capped_score, _apply_cap("animation_fluidity_cap_75", 75, "Choppy animation below fluidity minimum"))
             for hit in low_fps_hits:
                 clean_blockers.append(
                     f"Choppy animation detected by local probe (75/100 cap): {hit}"
                 )
 
         if strict_benchmark and web_err_hits:
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("web_runtime_cap_75")
+            capped_score = min(capped_score, _apply_cap("web_runtime_cap_75", 75, "Web runtime or console error"))
             for hit in web_err_hits:
                 clean_blockers.append(
                     f"Web runtime/console error detected by headless probe (75/100 cap): {hit}"
                 )
 
         if strict_benchmark and web_severe_ov:
-            if capped_score > 80:
-                capped_score = 80
-            caps_applied.append("web_overflow_cap_80")
+            capped_score = min(capped_score, _apply_cap("web_overflow_cap_80", 80, "Severe horizontal overflow"))
             for hit in web_severe_ov:
                 clean_blockers.append(
                     f"Severe horizontal overflow detected by headless probe (80/100 cap): {hit}"
                 )
 
         if strict_benchmark and media_err_hits:
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("media_corrupt_cap_75")
+            capped_score = min(capped_score, _apply_cap("media_corrupt_cap_75", 75, "Corrupt or unreadable media file"))
             for hit in media_err_hits:
                 clean_blockers.append(
                     f"Corrupt or unreadable media file detected by ffprobe (75/100 cap): {hit}"
                 )
 
         if strict_benchmark and media_lufs_hits:
-            if capped_score > 80:
-                capped_score = 80
-            caps_applied.append("media_loudness_cap_80")
+            capped_score = min(capped_score, _apply_cap("media_loudness_cap_80", 80, "Audio loudness off the -14 LUFS target"))
             for hit in media_lufs_hits:
                 clean_blockers.append(
                     f"Audio loudness outside -14 LUFS target detected by ffmpeg (80/100 cap): {hit}"
                 )
 
         if strict_benchmark and drift_count > 0:
-            if capped_score > 75:
-                capped_score = 75
-            caps_applied.append("contract_drift_cap_75")
+            capped_score = min(
+                capped_score,
+                _apply_cap("contract_drift_cap_75", 75, f"Cross-module contract drift ({drift_count} issue{'' if drift_count == 1 else 's'})"),
+            )
             clean_blockers.append(
                 f"Cross-module contract drift detected by local probe (75/100 cap): {drift_count} issue(s)"
             )
 
-        if capped_score < raw_score:
-            item["score_before_cap"] = raw_score
+        # Contract: score_before_cap is an int when the engine lowered the score, else None.
+        item["score_before_cap"] = raw_score if capped_score < raw_score else None
         item["score"] = capped_score
         # Preserve and clamp the 3 real Jury sub-scores (Engineering / Design / Polish) when provided
         sub_before_cap = {}
@@ -6954,6 +7192,8 @@ def enforce_dual_caps(
         if sub_before_cap and any(item.get(k) != v for k, v in sub_before_cap.items()):
             item["sub_scores_before_cap"] = sub_before_cap
         item["caps_applied"] = caps_applied
+        # Binding (lowest) caps first so the UI's top 3 reasons explain the final score.
+        item["cap_reasons"] = _dedupe_str_list(r for _, r in sorted(cap_reason_pairs, key=lambda pair: pair[0]))
         item["blocking_issues"] = [strip_long_dashes(x) for x in _dedupe_str_list(clean_blockers)]
         adjusted.append(item)
 
@@ -7542,7 +7782,7 @@ def get_live_events_path(run_id, runs_dir=RUNS_DIR_PATH):
 
 
 def append_live_event(run_id, event_type, payload=None, runs_dir=RUNS_DIR_PATH):
-    """Append one compact, dash-sanitized JSONL real-time telemetry event for Arena Studio UI."""
+    """Append one compact, dash-sanitized JSONL real-time telemetry event for FoxSwarm."""
     try:
         path = get_live_events_path(run_id, runs_dir=runs_dir)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -7563,7 +7803,7 @@ def append_live_event(run_id, event_type, payload=None, runs_dir=RUNS_DIR_PATH):
 
 
 def update_latest_run_pointer(run_id, status, raw_task="", extra=None, runs_dir=RUNS_DIR_PATH):
-    """Atomically write runs/latest_run.json so Arena Studio UI detects active runs instantly."""
+    """Atomically write runs/latest_run.json so FoxSwarm detects active runs instantly."""
     try:
         os.makedirs(runs_dir, exist_ok=True)
         ptr_path = os.path.join(runs_dir, "latest_run.json")

@@ -497,8 +497,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         self.assertEqual(pj.get("displayName"), "FoxSwarm")
         with open(os.path.join(PLUGIN_ROOT, "mcp_config.json"), encoding="utf-8") as f:
             mc = json.load(f)
-        self.assertIn("foxswarm", mc.get("mcpServers", {}), "MCP server key must be named foxswarm")
-        self.assertNotIn("arena_studio", mc.get("mcpServers", {}), "Legacy arena_studio MCP key must be removed")
+        self.assertEqual(sorted(mc.get("mcpServers", {}).keys()), ["foxswarm"], "MCP server must expose only the foxswarm key")
         self.assertNotIn("disabled", pj, "Production plugin.json must not ship disabled: true")
         desc = str(pj.get("description") or "")
         self.assertTrue(40 <= len(desc) <= 260, f"Unexpected plugin.json description length: {len(desc)}")
@@ -769,7 +768,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         }
         v0 = arena_core.enforce_dual_caps([{**base_verdict, "minor_polish_issues": []}])[0]
         self.assertEqual(v0["score"], 96)
-        self.assertNotIn("score_before_cap", v0)
+        self.assertIsNone(v0["score_before_cap"])
+        self.assertEqual(v0["cap_reasons"], [])
 
         v2 = arena_core.enforce_dual_caps([{**base_verdict, "minor_polish_issues": ["Tiny tweak 1", "Tiny tweak 2"]}])[0]
         self.assertEqual(v2["score"], 94)
@@ -1661,7 +1661,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         view_path = str(aux_views[0].get("path") or "/")
         if not view_path.startswith("/"):
             view_path = "/" + view_path
-        plugin_ns = "arena-studio-ui" if sidecar_folder == "arena_board" else str(plugin_meta.get("name") or "foxswarm")
+        plugin_ns = str(plugin_meta.get("name") or "foxswarm")
         return f"sidecar://{plugin_ns}/{sidecar_folder}{view_path}"
 
     def test_26_skill_md_t0_launch_pill_contract(self):
@@ -2471,16 +2471,11 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         self.assertRegex(desc_low, r"follow[- ]up")
         self.assertRegex(desc_low, r"never\b.{0,40}\bauto[- ]launch\b.{0,40}\bbrand[- ]new")
 
-        # Per-target sidecar URI must match this target and never leak the sibling target URI
+        # Sidecar URI must match canonical FoxSwarm namespace and folder
         expected_uri = self._resolve_expected_sidecar_uri()
+        self.assertEqual(expected_uri, "sidecar://foxswarm/foxswarm/")
         expected_pill = f"[Open FoxSwarm]({expected_uri})"
         self.assertGreaterEqual(raw.count(expected_pill), 2)
-        other_uri = (
-            "sidecar://arena-studio-ui/arena_board/"
-            if expected_uri == "sidecar://foxswarm/foxswarm/"
-            else "sidecar://foxswarm/foxswarm/"
-        )
-        self.assertNotIn(other_uri, raw, f"Cross-target sidecar URI leaked into SKILL.md: {other_uri}")
 
         # Dedicated Session Continuity section placed ahead of Core Architecture & Standard Launch
         body = parts[2]
@@ -8576,7 +8571,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             plan_h12 = next(e["data"] for e in r_h12["events"] if e["type"] == "plan_ready")
             self.assertEqual(plan_h12["execution_mode"], "parallel_builders")
 
-            # 7. Sync script: --dry-run, real sync, --verify-only, and arena-studio-ui layout parity
+            # 7. Sync script: --dry-run, real sync, --verify-only, drift detection & containment on canonical foxswarm layout
             sync_script = os.path.join(PLUGIN_ROOT, "scripts", "sync_live_plugin.mjs")
             git_marker = os.path.join(PLUGIN_ROOT, ".git")
             if os.path.isdir(git_marker) or os.path.isfile(git_marker):
@@ -8609,6 +8604,10 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     self.assertEqual(sync_obj["verifiedSha256"], sync_obj["totalFiles"])
                     self.assertTrue(os.path.isfile(os.path.join(sync_dst, "sidecars", "foxswarm", "main.mjs")))
 
+                    with open(os.path.join(sync_dst, "skills", "foxswarm", "SKILL.md"), encoding="utf-8") as fh:
+                        synced_skill = fh.read()
+                    self.assertIn("sidecar://foxswarm/foxswarm/", synced_skill)
+
                     p_ver = arena_core.run_subprocess_bounded(
                         [node_exe, sync_script, "--verify-only", "--json", "--target", sync_dst],
                         timeout=15,
@@ -8620,73 +8619,14 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     self.assertEqual(ver_obj["layout"], "foxswarm")
                     self.assertEqual(ver_obj["unchanged"], ver_obj["totalFiles"])
 
-                    # 7b. Explicit --layout arena-studio-ui: path mapping, SKILL.md & package.json transforms, SHA-256 verify
-                    arena_dst = os.path.join(tmp_root, "custom_arena_layout_target")
-                    p_arena_dry = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--dry-run", "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
-                        timeout=15,
-                        text=True,
-                    )
-                    self.assertEqual(p_arena_dry.returncode, 0, p_arena_dry.stderr)
-                    arena_dry_obj = json.loads(p_arena_dry.stdout)
-                    self.assertEqual(arena_dry_obj["layout"], "arena-studio-ui")
-                    self.assertIn("sidecars/arena_board/main.mjs", {c["path"] for c in arena_dry_obj["changes"]})
-                    self.assertFalse(os.path.exists(arena_dst))
-
-                    p_arena_sync = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
-                        timeout=20,
-                        text=True,
-                    )
-                    self.assertEqual(p_arena_sync.returncode, 0, p_arena_sync.stderr)
-                    arena_sync_obj = json.loads(p_arena_sync.stdout)
-                    self.assertTrue(arena_sync_obj["ok"])
-                    self.assertEqual(arena_sync_obj["layout"], "arena-studio-ui")
-                    self.assertEqual(arena_sync_obj["verifiedSha256"], arena_sync_obj["totalFiles"])
-                    self.assertTrue(os.path.isfile(os.path.join(arena_dst, "sidecars", "arena_board", "main.mjs")))
-                    self.assertFalse(os.path.exists(os.path.join(arena_dst, "sidecars", "foxswarm")))
-
-                    with open(os.path.join(arena_dst, "skills", "foxswarm", "SKILL.md"), encoding="utf-8") as fh:
-                        arena_skill = fh.read()
-                    self.assertIn("sidecar://arena-studio-ui/arena_board/", arena_skill)
-                    self.assertNotIn("sidecar://foxswarm/foxswarm/", arena_skill)
-
-                    with open(os.path.join(arena_dst, "package.json"), encoding="utf-8") as fh:
-                        arena_pkg = json.load(fh)
-                    self.assertIn("sidecars/arena_board/main.mjs", arena_pkg["scripts"]["monitor"])
-                    self.assertNotIn("sidecars/foxswarm/main.mjs", arena_pkg["scripts"]["monitor"])
-
-                    p_arena_ver = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--verify-only", "--layout", "arena-studio-ui", "--json", "--target", arena_dst],
-                        timeout=15,
-                        text=True,
-                    )
-                    self.assertEqual(p_arena_ver.returncode, 0, p_arena_ver.stderr)
-                    arena_ver_obj = json.loads(p_arena_ver.stdout)
-                    self.assertTrue(arena_ver_obj["ok"])
-                    self.assertEqual(arena_ver_obj["layout"], "arena-studio-ui")
-                    self.assertEqual(arena_ver_obj["unchanged"], arena_ver_obj["totalFiles"])
-
-                    # Auto-detect arena-studio-ui via existing sidecars/arena_board directory (non-matching basename)
-                    p_auto_dir = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_dst],
-                        timeout=15,
-                        text=True,
-                    )
-                    self.assertEqual(p_auto_dir.returncode, 0, p_auto_dir.stderr)
-                    auto_dir_obj = json.loads(p_auto_dir.stdout)
-                    self.assertTrue(auto_dir_obj["ok"])
-                    self.assertEqual(auto_dir_obj["layout"], "arena-studio-ui")
-                    self.assertEqual(auto_dir_obj["unchanged"], auto_dir_obj["totalFiles"])
-
-                    # Verify SHA-256 drift detection against transformed bytes (untransformed package.json must fail)
-                    arena_pkg_path = os.path.join(arena_dst, "package.json")
-                    with open(arena_pkg_path, encoding="utf-8") as fh:
-                        raw_arena_pkg = fh.read()
-                    with open(arena_pkg_path, "w", encoding="utf-8") as fh:
-                        fh.write(raw_arena_pkg.replace("sidecars/arena_board/main.mjs", "sidecars/foxswarm/main.mjs"))
+                    # 7b. SHA-256 drift detection must flag modified destination file
+                    synced_pkg_path = os.path.join(sync_dst, "package.json")
+                    with open(synced_pkg_path, encoding="utf-8") as fh:
+                        raw_pkg = fh.read()
+                    with open(synced_pkg_path, "w", encoding="utf-8") as fh:
+                        fh.write(raw_pkg.replace("sidecars/foxswarm/main.mjs", "sidecars/drifted/main.mjs"))
                     p_drift = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_dst],
+                        [node_exe, sync_script, "--verify-only", "--json", "--target", sync_dst],
                         timeout=15,
                         text=True,
                     )
@@ -8696,32 +8636,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     self.assertEqual(drift_obj["mismatched"], 1)
                     self.assertEqual([c["path"] for c in drift_obj["changes"]], ["package.json"])
 
-                    # 7c. Auto-detect arena-studio-ui via target directory basename before directory exists
-                    arena_base_dst = os.path.join(tmp_root, "arena-studio-ui")
-                    p_auto_base = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--json", "--target", arena_base_dst],
-                        timeout=20,
-                        text=True,
-                    )
-                    self.assertEqual(p_auto_base.returncode, 0, p_auto_base.stderr)
-                    auto_base_obj = json.loads(p_auto_base.stdout)
-                    self.assertTrue(auto_base_obj["ok"])
-                    self.assertEqual(auto_base_obj["layout"], "arena-studio-ui")
-                    self.assertEqual(auto_base_obj["verifiedSha256"], auto_base_obj["totalFiles"])
-                    self.assertTrue(os.path.isfile(os.path.join(arena_base_dst, "sidecars", "arena_board", "main.mjs")))
-
-                    p_auto_base_ver = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--verify-only", "--json", "--target", arena_base_dst],
-                        timeout=15,
-                        text=True,
-                    )
-                    self.assertEqual(p_auto_base_ver.returncode, 0, p_auto_base_ver.stderr)
-                    auto_base_ver_obj = json.loads(p_auto_base_ver.stdout)
-                    self.assertTrue(auto_base_ver_obj["ok"])
-                    self.assertEqual(auto_base_ver_obj["layout"], "arena-studio-ui")
-                    self.assertEqual(auto_base_ver_obj["unchanged"], auto_base_ver_obj["totalFiles"])
-
-                    # 7d. Boundary/error checks: invalid --layout rejected + containment enforced on mapped destination
+                    # 7c. Boundary/error checks: invalid --layout rejected + containment enforced on sidecars/foxswarm
                     p_bad_layout = arena_core.run_subprocess_bounded(
                         [node_exe, sync_script, "--layout", "bogus", "--dry-run", "--target", sync_dst],
                         timeout=15,
@@ -8730,12 +8645,12 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     self.assertNotEqual(p_bad_layout.returncode, 0)
                     self.assertIn("Invalid layout", p_bad_layout.stderr)
 
-                    bad_containment_dst = os.path.join(tmp_root, "bad_arena_ancestor")
+                    bad_containment_dst = os.path.join(tmp_root, "bad_foxswarm_ancestor")
                     os.makedirs(os.path.join(bad_containment_dst, "sidecars"), exist_ok=True)
-                    with open(os.path.join(bad_containment_dst, "sidecars", "arena_board"), "w", encoding="utf-8") as fh:
+                    with open(os.path.join(bad_containment_dst, "sidecars", "foxswarm"), "w", encoding="utf-8") as fh:
                         fh.write("not a directory\n")
                     p_bad_anc = arena_core.run_subprocess_bounded(
-                        [node_exe, sync_script, "--layout", "arena-studio-ui", "--dry-run", "--json", "--target", bad_containment_dst],
+                        [node_exe, sync_script, "--layout", "foxswarm", "--dry-run", "--json", "--target", bad_containment_dst],
                         timeout=15,
                         text=True,
                     )
@@ -8743,7 +8658,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                     bad_anc_obj = json.loads(p_bad_anc.stdout)
                     self.assertFalse(bad_anc_obj["ok"])
                     self.assertTrue(
-                        any("sidecars/arena_board" in err for err in bad_anc_obj["errors"]),
+                        any("sidecars/foxswarm" in err for err in bad_anc_obj["errors"]),
                         f"Expected mapped destination containment error: {bad_anc_obj['errors']}",
                     )
         finally:
