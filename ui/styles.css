@@ -4071,6 +4071,39 @@ html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke
   font-variant-numeric: tabular-nums;
 }
 
+/* Capped jury score: compact pre-cap badge + one short reason line (never wraps past 1 line) */
+.jq-cap {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11.5px;
+  line-height: 1.4;
+  animation: calm-reveal-in 260ms var(--ease-out) backwards;
+}
+
+.jq-cap-badge {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.jq-cap-why {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ar-muted);
+  font-weight: 500;
+}
+
 @container jurycard (max-width: 315px) {
   .jq-body {
     gap: 12px;
@@ -4093,6 +4126,11 @@ html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke
     margin-top: 11px;
     padding-top: 9px;
     gap: 4px 10px;
+  }
+  .jq-cap {
+    margin-top: 10px;
+    gap: 6px;
+    font-size: 11px;
   }
 }
 
@@ -4216,6 +4254,37 @@ html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke
   word-break: break-word;
 }
 
+/* Judge row cap line: "Capped from 97 · reason", wraps naturally, clamped to 2 lines at 300px */
+.tl-cap {
+  margin: 3px 0 0;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ar-muted);
+  word-break: normal;
+  overflow-wrap: break-word;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.tl-cap-from {
+  font-weight: 600;
+  color: var(--warn-text);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-cap-sep {
+  color: var(--ar-faint);
+}
+
+.tl-cap-why {
+  color: var(--ar-muted);
+}
+
 .tl-drawer {
   border-top: 1px solid var(--ar-line);
   background: var(--ar-card-2);
@@ -4282,155 +4351,6 @@ html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke
 .tl-checklist.is-ok li::before { content: "✓"; color: var(--ok); }
 .tl-checklist.is-warn li::before { content: "•"; color: var(--warn); }
 .tl-checklist.is-bad li::before { content: "!"; color: var(--bad); }
-
-/* Collapsible Preflight Checks Summary in Jury */
-.jury-preflight-section {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.jury-preflight-card {
-  background: var(--ar-card);
-  border: 1px solid var(--ar-border);
-  border-radius: 14px;
-  overflow: hidden;
-  transition: border-color 140ms ease;
-}
-
-.jury-preflight-card.is-open {
-  border-color: var(--ar-border-strong);
-}
-
-.jury-preflight-toggle {
-  width: 100%;
-  min-height: 44px;
-  border: 0;
-  background: transparent;
-  padding: 10px 15px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  text-align: left;
-  color: var(--ar-fg-2);
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.jury-preflight-toggle-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.jury-preflight-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--ar-fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.jury-preflight-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 19px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  background: var(--ar-fill);
-  border: 1px solid var(--ar-border);
-  color: var(--ar-fg-2);
-  flex: none;
-}
-.jury-preflight-pill.is-ok {
-  background: var(--ok-soft);
-  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
-  color: var(--ok-text);
-}
-.jury-preflight-pill.is-warn {
-  background: var(--warn-soft);
-  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
-  color: var(--warn-text);
-}
-.jury-preflight-pill.is-bad {
-  background: var(--bad-soft);
-  border-color: color-mix(in srgb, var(--bad) 32%, transparent);
-  color: var(--bad-text);
-}
-
-.jury-preflight-chev {
-  color: var(--ar-faint);
-  flex: none;
-  transition: transform 180ms var(--ease-out);
-}
-.jury-preflight-toggle[aria-expanded="true"] .jury-preflight-chev {
-  transform: rotate(180deg);
-}
-
-.jury-preflight-body {
-  border-top: 1px solid var(--ar-line);
-  background: var(--ar-card-2);
-  padding: 10px 15px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  animation: drawer-reveal 200ms var(--menu-spring) both;
-}
-
-.jury-preflight-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.jury-preflight-row-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.jury-preflight-row-name {
-  font-weight: 500;
-  color: var(--ar-fg-2);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.jury-preflight-row-val {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ar-muted);
-  white-space: nowrap;
-  flex: none;
-}
-.jury-preflight-row-val.is-ok { color: var(--ok-text); }
-.jury-preflight-row-val.is-warn { color: var(--warn-text); }
-.jury-preflight-row-val.is-bad { color: var(--bad-text); }
-
-.jury-preflight-items {
-  margin: 0;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  font-size: 11.5px;
-  line-height: 1.42;
-  color: var(--ar-muted);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
 
 /* =========================================================================
    PREVIOUS JURY RUNS DISCLOSURE BUBBLE (BOTTOM OF JURY TAB)
@@ -5349,8 +5269,7 @@ html.is-kbd-nav :where(
   .jury-att-remove,
   .render-lightbox-close,
   .run-switcher-btn,
-  .run-switcher-item,
-  .jury-preflight-toggle
+  .run-switcher-item
 ):focus-visible {
   outline: 2px solid var(--ar-fg);
   outline-offset: 2px;
@@ -5374,7 +5293,6 @@ html.is-kbd-nav .tab:focus-visible {
 
 html.is-kbd-nav .jury-history-toggle:focus-visible,
 html.is-kbd-nav .jury-history-run-head:focus-visible,
-html.is-kbd-nav .jury-preflight-toggle:focus-visible,
 html.is-kbd-nav .agent-row-toggle:focus-visible,
 html.is-kbd-nav .swarm-toolbar .seg-btn:focus-visible {
   outline: 2px solid var(--ar-fg);
@@ -5395,7 +5313,6 @@ html.is-kbd-nav .jury-composer:focus-within {
   .tab:hover { color: var(--ar-fg); }
   .run-switcher-btn:hover { background: var(--ar-hover); }
   .run-switcher-item:hover { background: var(--ar-hover); }
-  .jury-preflight-toggle:hover { background: var(--ar-hover); color: var(--ar-fg); }
   .agent-row:hover { background: var(--ar-hover); }
   .agent-row.is-needs-you:hover { background: color-mix(in srgb, var(--warn) 10%, var(--ar-hover)); }
   .row-link-btn:hover { color: var(--ar-fg); text-decoration: underline; text-underline-offset: 2px; }
@@ -5655,7 +5572,7 @@ html.is-kbd-nav .jury-composer:focus-within {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   .skel { animation: none !important; background: var(--ar-fill) !important; }
   .live-dot::before, .live-dot::after { animation: none !important; opacity: 0 !important; }
-  .is-shimmer, .hero-headline.is-shimmer, .graph-svg.is-swapping, .graph-svg.is-morphing, .goal-collapse .goal-card, .hero-collapse .hero-card, .hero-collapse.is-open .hero-card, .hero-collapse.is-open .hero-card:active, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .final-render-card, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .jury-chat, .jury-history-body, .jury-history-run-body, .jury-preflight-body, .run-switcher-popover, .render-lightbox-dialog, .graph-empty-note, .msg-card, .graph-legend, .cluster-member-peek, #graphMsgPeek, .timeline-list.is-revealing, .curve-card.is-settling .jq-evo, .jq-timings, #appShell.is-entering, #appShell.is-entering .main, #emptyShell.is-entering, #emptyShell.is-entering .empty-card { animation: none !important; transform: none !important; will-change: auto; }
+  .is-shimmer, .hero-headline.is-shimmer, .graph-svg.is-swapping, .graph-svg.is-morphing, .goal-collapse .goal-card, .hero-collapse .hero-card, .hero-collapse.is-open .hero-card, .hero-collapse.is-open .hero-card:active, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .final-render-card, .reveal-collapse > .reveal-collapse-inner > .reveal-collapse-pad > .jury-chat, .jury-history-body, .jury-history-run-body, .run-switcher-popover, .render-lightbox-dialog, .graph-empty-note, .msg-card, .graph-legend, .cluster-member-peek, #graphMsgPeek, .timeline-list.is-revealing, .curve-card.is-settling .jq-evo, .jq-timings, #appShell.is-entering, #appShell.is-entering .main, #emptyShell.is-entering, #emptyShell.is-entering .empty-card { animation: none !important; transform: none !important; will-change: auto; }
   .is-shimmer, .hero-headline.is-shimmer, .graph-svg.is-swapping, .graph-svg.is-morphing, .graph-empty-note:not(.hidden), .msg-card:not(.hidden), .graph-legend:not(.hidden), .timeline-list.is-revealing, .jq-timings, #appShell.is-entering, #appShell.is-entering .main, #emptyShell.is-entering, #emptyShell.is-entering .empty-card { opacity: 1 !important; }
   .goal-collapse, .hero-collapse, .reveal-collapse, .score-badge-val, .fr-img, .task-phase-count, .task-mascot-btn { transition: none !important; }
   .task-mascot-btn { transform: none !important; }

@@ -668,8 +668,6 @@
     lightboxReturnFocusEl: null,
     dirtyTabs: { overview: false, members: false, graph: false, jury: false },
     tabFirstMount: { overview: true, members: true, graph: true, jury: true },
-    juryPreflightOpen: false,
-    lastJuryPreflightSig: '',
     runSwitcherOpen: false,
     userPinnedRunId: null,
     lastAnnouncedRunStatus: '',
@@ -1232,6 +1230,62 @@
   function formatCapLabel(code) {
     const k = String(code || '').trim();
     return CAP_LABEL_MAP[k] || stripLongDashes(k.replace(/_/g, ' '));
+  }
+
+  // Verdict cap contract: score (final, possibly capped), score_before_cap (int or null),
+  // caps_applied (cap ids), cap_reasons (short human strings). UI shows at most 3 reasons.
+  // Pure and self-contained so tests can extract it without module constants.
+  function verdictCapInfo(v) {
+    const maxReasons = 3;
+    const maxChars = 140;
+    const toScore = (raw) => {
+      if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null;
+    };
+    const score = toScore(v?.score);
+    const before = toScore(v?.score_before_cap);
+    const ids = cleanTextList(v?.caps_applied);
+    const rawReasons = cleanTextList(v?.cap_reasons);
+    const reasons = [];
+    const seen = new Set();
+    for (const r of rawReasons.length > 0 ? rawReasons : ids.map((id) => formatCapLabel(id))) {
+      const key = r.toLowerCase().replace(/\s+/g, ' ');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      reasons.push(r.length > maxChars ? r.slice(0, maxChars - 1).trimEnd() + '\u2026' : r);
+      if (reasons.length >= maxReasons) break;
+    }
+    const hasCapSignal = ids.length > 0 || rawReasons.length > 0;
+    const delta = score != null && before != null ? before - score : 0;
+    const from = delta > 0 && (hasCapSignal || delta >= 4) ? before : null;
+    return { capped: from != null || hasCapSignal, score, from, reasons, ids, hasReasonText: rawReasons.length > 0 };
+  }
+
+  function renderVerdictCapLineHtml(info) {
+    if (!info || !info.capped || (info.from == null && info.reasons.length === 0)) return '';
+    const head = info.from != null ? `Capped from ${info.from}` : 'Score capped';
+    const why = info.reasons[0] || '';
+    const full = why ? `${head}: ${why}` : head;
+    return `<p class="tl-cap" title="${esc(full)}"><span class="tl-cap-from tnum">${esc(head)}</span>${why ? ` <span class="tl-cap-sep" aria-hidden="true">\u00b7</span> <span class="tl-cap-why">${esc(why)}</span>` : ''}</p>`;
+  }
+
+  function pickJuryScoreCap(verdicts, score) {
+    if (score == null || !Array.isArray(verdicts)) return null;
+    for (const v of verdicts) {
+      if (!v || typeof v !== 'object') continue;
+      const info = verdictCapInfo(v);
+      if (info.from != null && info.score === score) return info;
+    }
+    return null;
+  }
+
+  function buildJuryCapHtml(info) {
+    if (!info || info.from == null) return '';
+    const head = `Capped from ${info.from}`;
+    const why = info.reasons[0] || '';
+    const key = `${info.from}|${info.score}|${why}`;
+    return `<div class="jq-cap" data-cap-key="${esc(key)}" title="${esc(why ? `${head}: ${why}` : head)}"><span class="jq-cap-badge tnum">${esc(head)}</span>${why ? `<span class="jq-cap-why">${esc(why)}</span>` : ''}</div>`;
   }
 
   function isVerdictApproved(v) {
@@ -1823,8 +1877,6 @@
     state.lastMembersHtml = '';
     state.lastMembersStructSig = '';
     state.lastJuryHistorySig = '';
-    state.lastJuryPreflightSig = '';
-    state.juryPreflightOpen = false;
     state.lastJuryCurveHtml = '';
     state.dirtyTabs = { overview: true, members: true, graph: true, jury: true };
     state.tabFirstMount = { overview: true, members: true, graph: true, jury: true };
@@ -5658,11 +5710,16 @@
       const ratio = p.score == null ? 0 : Math.max(0, Math.min(1, p.score / 100));
       return { key: p.key, label: p.label, score: p.score, ratio, ratioStr: ratio.toFixed(3), valTxt: p.score == null ? '--' : String(p.score) };
     });
-    const ariaScore = score == null ? 'Jury score pending' : `Jury score: ${score} out of 100`;
+    const capInfo = juryPending ? null : pickJuryScoreCap(verdicts, score);
+    const capHtml = buildJuryCapHtml(capInfo);
+    const ariaScore =
+      score == null
+        ? 'Jury score pending'
+        : `Jury score: ${score} out of 100${capInfo ? `, capped from ${capInfo.from}` : ''}`;
     const timingsHtml = !juryPending && phaseTimings.length > 0 ? formatPhaseTimingsHtml(phaseTimings) : '';
     const scopeKey = `${String(opts?.runId || latestRunId || '')}|${String(target ?? '')}`;
-    const sig = JSON.stringify([scopeKey, score, scoreTone, evoHtml, pillars.map((p) => [p.key, p.label, p.score]), timingsHtml]);
-    return { scopeKey, sig, score, scoreTone, ariaScore, evoHtml, pillars, timingsHtml };
+    const sig = JSON.stringify([scopeKey, score, scoreTone, evoHtml, pillars.map((p) => [p.key, p.label, p.score]), timingsHtml, capHtml]);
+    return { scopeKey, sig, score, scoreTone, ariaScore, evoHtml, pillars, timingsHtml, capHtml, capFrom: capInfo ? capInfo.from : null };
   }
 
   function renderJuryQualityCardHtml(model) {
@@ -5692,6 +5749,7 @@
         <div class="jq-sep" aria-hidden="true"></div>
         <div class="jq-pillars">${barsHtml}</div>
       </div>
+      ${model.capHtml || ''}
       ${model.timingsHtml}
     `;
   }
@@ -5736,6 +5794,21 @@
       if (refs.val.textContent !== p.valTxt) refs.val.textContent = p.valTxt;
       if (refs.val.classList) refs.val.classList.toggle('is-empty', p.score == null);
     }
+    const existingCap = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-cap') : null;
+    if (!model.capHtml) {
+      if (existingCap && typeof existingCap.remove === 'function') existingCap.remove();
+    } else {
+      const keyMatch = model.capHtml.match(/data-cap-key="([^"]*)"/);
+      const nextKey = keyMatch ? keyMatch[1] : '';
+      const prevKey = existingCap && typeof existingCap.getAttribute === 'function' ? esc(existingCap.getAttribute('data-cap-key') || '') : null;
+      if (existingCap && prevKey !== nextKey && typeof existingCap.insertAdjacentHTML === 'function') {
+        existingCap.insertAdjacentHTML('afterend', model.capHtml);
+        existingCap.remove();
+      } else if (!existingCap) {
+        const bodyEl = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-body') : null;
+        if (bodyEl && typeof bodyEl.insertAdjacentHTML === 'function') bodyEl.insertAdjacentHTML('afterend', model.capHtml);
+      }
+    }
     const existingTimings = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.jq-timings') : null;
     if (!model.timingsHtml) {
       if (existingTimings && typeof existingTimings.remove === 'function') existingTimings.remove();
@@ -5769,6 +5842,7 @@
         : cleanTextList(v?.points_forts_fr);
     const caps = cleanTextList(v?.caps_applied);
     const rawScore = Number(v?.score_before_cap || 0);
+    const capInfo = verdictCapInfo(v);
     const fullSummary = plainVerdictSummary(v, target);
     const blocks = [];
 
@@ -5779,16 +5853,21 @@
       </div>
     `);
 
-    if (caps.length > 0 || (rawScore > 0 && rawScore - sc >= 4)) {
+    if (caps.length > 0 || capInfo.hasReasonText || (rawScore > 0 && rawScore - sc >= 4)) {
       const capLabels = caps.map(formatCapLabel);
+      const fromTxt = capInfo.from != null ? ` from ${capInfo.from}/100` : '';
       const capNote =
-        caps.length > 0
-          ? `Score cap applied (${capLabels.join(', ')}): capped at ${sc}/100 until blocking issues are resolved.`
+        caps.length > 0 || capInfo.hasReasonText
+          ? `Capped at ${sc}/100${fromTxt}${capLabels.length > 0 ? ` by ${capLabels.join(', ')}` : ''}. Resolve the blocking issues to lift the cap.`
           : `Evaluated at ${rawScore}/100, adjusted to ${sc}/100 under strict Jury scoring rules.`;
+      const reasonsHtml = capInfo.hasReasonText
+        ? `<ul class="tl-checklist is-warn">${capInfo.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`
+        : '';
       blocks.push(`
         <div class="tl-sec">
           <div class="tl-sec-label is-warn">Score note</div>
           <p class="tl-sec-text">${esc(capNote)}</p>
+          ${reasonsHtml}
         </div>
       `);
     }
@@ -6151,57 +6230,6 @@
           ? `${warnCount} warning${warnCount > 1 ? 's' : ''}`
           : 'All passed';
     return { rows, issueCount, warnCount, tone, summaryLabel };
-  }
-
-  function renderJuryPreflight(snap) {
-    const section = $('juryPreflightSection');
-    if (!section) return;
-    const model = summarizePreflightChecks(snap?.preflight);
-    if (!model) {
-      section.classList.add('hidden');
-      if (state.lastJuryPreflightSig !== '') {
-        state.lastJuryPreflightSig = '';
-        section.innerHTML = '';
-      }
-      return;
-    }
-
-    section.classList.remove('hidden');
-    const isOpen = Boolean(state.juryPreflightOpen);
-    const sig = JSON.stringify([snap?.run_id || '', isOpen, model]);
-    if (sig === state.lastJuryPreflightSig && section.childElementCount > 0) return;
-    state.lastJuryPreflightSig = sig;
-
-    const bodyHtml = isOpen
-      ? `<div id="juryPreflightBody" class="jury-preflight-body">${model.rows
-          .map(
-            (r) => `
-              <div class="jury-preflight-row">
-                <div class="jury-preflight-row-head">
-                  <span class="jury-preflight-row-name">${esc(r.label)}</span>
-                  <span class="jury-preflight-row-val is-${esc(r.tone)} tnum">${esc(r.value)}</span>
-                </div>
-                ${r.items.length > 0 ? `<ul class="jury-preflight-items">${r.items.map((it) => `<li>${esc(it)}</li>`).join('')}</ul>` : ''}
-              </div>
-            `
-          )
-          .join('')}</div>`
-      : '';
-
-    section.innerHTML = `
-      <div class="jury-preflight-card${isOpen ? ' is-open' : ''}">
-        <button type="button" class="jury-preflight-toggle" data-toggle-jury-preflight aria-expanded="${String(isOpen)}"${isOpen ? ' aria-controls="juryPreflightBody"' : ''}>
-          <span class="jury-preflight-toggle-left">
-            <span class="jury-preflight-title">Preflight checks</span>
-            <span class="jury-preflight-pill is-${esc(model.tone)} tnum">${esc(model.summaryLabel)}</span>
-          </span>
-          <svg class="jury-preflight-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4.5 6.5 8 10l3.5-3.5"/>
-          </svg>
-        </button>
-        ${bodyHtml}
-      </div>
-    `;
   }
 
   // -------------------------------------------------------------------------
@@ -7319,7 +7347,6 @@
     }
 
     renderFinalRender(snap, opts);
-    renderJuryPreflight(snap);
 
     const tlEl = $('juryTimeline');
     let tlEmpty = false;
@@ -7388,6 +7415,7 @@
                     <div class="tl-main">
                       <div class="tl-title">${esc(title)}</div>
                       <p class="tl-summary${isWorking ? ' is-shimmer' : ''}">${esc(summary)}</p>
+                      ${partial ? renderVerdictCapLineHtml(verdictCapInfo(partial)) : ''}
                     </div>
                     <span class="tl-right">${rightBadge}</span>
                   </div>
@@ -7434,6 +7462,9 @@
               : mascotForJudge(v, judgeSleeping);
           const title = cleanJudgeTitle(v.judge || jm.shortRole);
           const tagline = plainVerdictTagline(v, target);
+          const capInfo = verdictCapInfo(v);
+          const capLineHtml = renderVerdictCapLineHtml(capInfo);
+          const scoreAria = `${sc} out of 100${capInfo.from != null ? `, capped from ${capInfo.from}` : ''}`;
           const isOpen = state.openJudgeIdx === idx;
           const judgeClk = formatClockHHMM(v.ts || v.finished_at || v.updated_at);
 
@@ -7469,9 +7500,10 @@
                   <div class="tl-main">
                     <div class="tl-title">${esc(title)}</div>
                     <p class="tl-summary">${esc(tagline)}</p>
+                    ${capLineHtml}
                   </div>
                   <span class="tl-right">
-                    <span class="row-score ${tone} tnum">${esc(sc)}/100</span>
+                    <span class="row-score ${tone} tnum" aria-label="${esc(scoreAria)}">${esc(sc)}/100</span>
                     <span class="tl-right-meta">
                       ${judgeClk ? `<span class="row-time tnum">${esc(judgeClk)}</span>` : ''}
                       <svg class="tl-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -8026,16 +8058,6 @@
       return;
     }
 
-    const prefToggle = e.target.closest('[data-toggle-jury-preflight]');
-    if (prefToggle && state.snap) {
-      const wasFocused = document.activeElement === prefToggle || e.detail === 0;
-      state.juryPreflightOpen = !state.juryPreflightOpen;
-      state.lastJuryPreflightSig = '';
-      renderJuryPreflight(state.snap);
-      if (wasFocused) document.querySelector('[data-toggle-jury-preflight]')?.focus({ preventScroll: true });
-      return;
-    }
-
     const jhToggle = e.target.closest('[data-toggle-jury-history]');
     if (jhToggle && state.snap) {
       const wasFocused = document.activeElement === jhToggle || e.detail === 0;
@@ -8537,6 +8559,9 @@
     computeJuryQualityModel,
     patchJuryQualityCardInPlace,
     renderJuryQualityCard,
+    verdictCapInfo,
+    renderVerdictCapLineHtml,
+    pickJuryScoreCap,
     esc,
     isSafeMediaUrl,
     canShowGlobalRunSwitcher,
