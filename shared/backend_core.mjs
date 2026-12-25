@@ -1226,6 +1226,7 @@ const STUDIO_LABELS = {
   games: 'Games (Godot / WebGL)',
   ai_visuals_brand: 'AI Visuals & Brand',
   code_strategy: 'Code, Security & Strategy',
+  documents_research: 'Documents, Data & Research',
   general: 'General Studio',
 };
 
@@ -1236,6 +1237,7 @@ const STUDIO_SHORT = {
   games: 'Games',
   ai_visuals_brand: 'AI Visuals',
   code_strategy: 'Code & Strategy',
+  documents_research: 'Documents',
   general: 'Studio',
 };
 

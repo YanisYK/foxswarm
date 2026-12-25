@@ -371,12 +371,12 @@ def _derive_state(events: list, as_of_seq=None):
         age_tasks = max(0, current_task_idx - int(rec["created_task_idx"]))
 
         # Quarantine MUST be evaluated before probation so severe harm never stops at probation.
+        # Being idle is not harm: a lesson about a rarely used craft must survive until that craft returns.
         quarantined = (
             n_isolated_harm >= 2
             or (n_applied >= 3 and h_hat >= 0.35)
             or (lift is not None and n_holdout >= 3 and n_applied >= 3 and lift < -0.10)
-            or (n_applied >= 6 and w_help < 0.50)
-            or idle_tasks >= 40
+            or (n_applied >= 6 and w_help + w_miss + w_harm >= 0.50 and w_help < 0.50)
         )
         probation = (
             w_harm >= 1.0
@@ -633,15 +633,15 @@ def select_top_k(memory_dir, candidates=None, *, studio_tags=(), owned_scope: st
         util = float((item.get("stats") or {}).get("u_lcb", 0.5))
         ev_score = min(1.0, float(m.get("evidence_count", 0)) / 5.0)
         score = 0.42 * overlap + 0.22 * studio_hit + 0.14 * recency + 0.12 * util + 0.10 * ev_score
-        scored.append((score, m))
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+        scored.append((score, m, overlap))
+    scored.sort(key=lambda row: (-row[0], row[1]["id"]))
     chosen, n_cand, n_prob = [], 0, 0
-    for _, m in scored:
+    for _, m, overlap in scored:
         if len(chosen) >= int(top_k):
             break
         st = m.get("status", "candidate")
         if st == "candidate":
-            if n_cand >= 1 and len(derived) >= 3:
+            if n_cand >= (3 if overlap > 0.0 else 1) and len(derived) >= 3:
                 continue
             n_cand += 1
         elif st == "probation":

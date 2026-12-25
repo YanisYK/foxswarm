@@ -267,6 +267,7 @@ _STUDIO_STACK_ANCHORS: dict[str, tuple[str, ...]] = {
     "games": ("games", "game"),
     "ai_visuals_brand": ("ai_visuals_brand", "visuals", "brand"),
     "code_strategy": ("code_strategy", "code", "strategy"),
+    "documents_research": ("documents_research", "documents", "research"),
 }
 
 _HOME_PREFIX_RE = re.compile(r"^(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+[^/\\]+[/\\]*", re.IGNORECASE)

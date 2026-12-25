@@ -245,6 +245,7 @@ Judge scores are never trusted blindly; Python enforces deterministic penalties 
 | Minor Polish Deduction | Each genuine user-visible entry in `minor_polish_issues` | `-1 pt` each, max `-3 pts` (never triggers a hard cap) |
 | `proof_cap_80` | `requires_concrete_proof=True` and `concrete_proof_verified` is false/missing | Hard cap `80/100` + injected blocker |
 | `visual_proof_cap_80` | `require_visual_proof=True` and `0` verified visual artifacts on disk | Hard cap `80/100` + injected blocker |
+| `launch_proof_cap_80` | `require_launch_proof=True`, a runnable app, site, game, or extension was changed, and `runs/<run_id>/launch_proof.json` is missing, failed, or older than the last edit | Hard cap `80/100` + injected blocker |
 | `benchmark_cap_80` | `strict_world_benchmark=True` and `world_benchmark_passed` is false/missing | Hard cap `80/100` + injected blocker |
 | `web_overflow_cap_80` | `strict_world_benchmark=True` and headless web probe detects `> 20px` horizontal overflow | Hard cap `80/100` + injected blocker |
 | `media_loudness_cap_80` | `strict_world_benchmark=True` and FFmpeg EBU R128 deviates `> 3.0 LU` from `-14.0 LUFS` (or `-inf`) | Hard cap `80/100` + injected blocker |
@@ -343,7 +344,7 @@ Exit codes: `0` (ready / ok), `1` (error / corrupt checkpoint), `2` (cancelled v
 
 ## Studio Profiles Reference
 
-All 7 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.json` (`schema_version: "5.5"`, validated by `validate_studio_profiles()`). Global invariants enforce `zero_long_dashes_fr: true` and `silent_verification_only: true`.
+All 8 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.json` (`schema_version: "5.5"`, validated by `validate_studio_profiles()`). Global invariants enforce `zero_long_dashes_fr: true` and `silent_verification_only: true`.
 
 | Studio ID | Visual Studio | RAM Profile | Render Concurrency | Priority Weight | Reference Benchmarks |
 | --- | --- | --- | --- | --- | --- |
@@ -353,6 +354,7 @@ All 7 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.
 | `apps_web_ui` | Yes | `medium` | `2` | `1.0` | Apple iOS HIG & Liquid Glass, Linear & Raycast, Stripe / Vercel / Awwwards SOTD |
 | `ai_visuals_brand` | Yes | `medium` | `2` | `1.0` | Pentagram / Collins / Wolff Olins, Apple Keynote / Deck.gallery, Cannes Lions / D&AD Craft |
 | `code_strategy` | No | `light` | `4` | `1.0` | Google Staff/Principal Engineering, Stripe Engineering, Trail of Bits / OWASP ASVS, Clean Architecture |
+| `documents_research` | No | `light` | `4` | `1.1` | McKinsey / BCG Report Craft, The Economist Data Clarity, Primary-Source Research |
 | `general` | No | `light` | `4` | `0.5` | Top 1% Domain Industry Standard, Zero-Filler Verifiable Craftsmanship |
 
 ### Per-Studio Signals, Gates, and Anti-Patterns
@@ -387,6 +389,11 @@ All 7 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.
   - **Core gates**: `code_full_test_pass` (fresh full suite exit 0), `code_tdd_proof` (real behavior tests, not mock-only assertions), `code_static_clean` (syntax/lint/typecheck), `code_security_boundary` (0 secrets, parameterized queries, path validation, no silent `except: pass`), `code_diff_simplicity`, `code_spec_traceability`, `code_french_hygiene`.
   - **Key anti-patterns**: Unverified `"should pass"` claims, patching symptoms without root cause, shipping 0 tests, hallucinated APIs, or YAGNI over-engineering.
 
+- **`documents_research` (Documents, Data & Research)**
+  - **Workspace signals**: `.docx`/`.xlsx`/`.pptx`, `python-docx`/`openpyxl`/`python-pptx` deps.
+  - **Core gates**: `doc_render_check` (every page rendered and inspected), `doc_formula_check` (0 formula errors, totals verified), `doc_sources_check` (every figure traced to a source that was really opened), `doc_language_hygiene`.
+  - **Key anti-patterns**: Invented figures or sources, hardcoded results where a formula is expected, or generic filler paragraphs.
+
 - **`general` (Studio Polyvalent Qualite Maximale)**
   - **Fallback role**: Activated whenever no domain studio scores `>= 2.0`.
   - **Core gates**: `gen_concrete_verification` (every claim/calculation/file verified directly) and `gen_french_hygiene` (zero long dashes).
@@ -418,7 +425,7 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 | `angles` | `list[str]` | `[]` | Optional angle names passed as hints to the Stage 1 Creative Director. |
 | `execution_mode` | `string` | `"auto"` | `"auto"` (recommended on multi-file workspaces), `"focused"` (1 Specialist + 2 Independent Judges), `"parallel_builders"`, or `"compete"`. |
 | `auto_sharpen` | `bool` | `True` | Enforces Reframe + Sharpen in Stage 1 and gates Fast-Start via `is_request_already_sharpened()`. |
-| `tracks` | `list[dict] \| JSON string` | `[]` | Preplanned tracks (`name`, `strategy`, optional `owned_scope`, `do_not_touch`, `deliverable_contract`). Enables Fast-Start when `>= 1` valid track is supplied. |
+| `tracks` | `list[dict] \| JSON string` | `[]` | Preplanned tracks (`name`, `strategy`, optional `owned_scope`, `do_not_touch`, `deliverable_contract`, `skills`, `tools`). Requested `skills` and `tools` are always kept for that track (no ceiling) and completed by the engine; the full catalog is written to `runs/<run_id>/toolkit.md`. Enables Fast-Start when `>= 1` valid track is supplied. |
 | `sharpened_task` | `string` | `""` | Pre-sharpened specification used by Fast-Start. |
 | `must_haves` | `list[str] \| string` | `[]` | Verifiable must-have requirements for Fast-Start (and sharpened-spec check). |
 | `verification_checks` | `list[str] \| string` | `[]` | Concrete objective checks for Fast-Start (and sharpened-spec check). |
@@ -445,6 +452,7 @@ Every parameter below is read directly by `skills/foxswarm/scripts/foxswarm_work
 | `backup_safety` | `bool` | `True` | Enables non-Git file backup snapshots (`runs/<run_id>/backups/`) and rollback outside Git repos. |
 | `requires_concrete_proof` | `bool` | `apply_to_workspace` | Enables the automatic `80/100` `proof_cap_80` when judges do not confirm verified execution/visual proof. |
 | `require_visual_proof` | `bool` | `apply_to_workspace and is_visual_studio` | Enables the automatic `80/100` `visual_proof_cap_80` if zero verified visual artifacts exist on disk. |
+| `require_launch_proof` | `bool` | `apply_to_workspace and requires_concrete_proof` | Enables the automatic `80/100` `launch_proof_cap_80` when a changed app, site, game, or extension was never proven to start. Tests, docs, and backend-only changes are exempt. |
 | `visual_ab` | `"auto" \| bool` | `"auto"` | Enables headless 2-variant A/B PNG prototyping and Real-Pixel Visual A/B Selection (`"auto"` activates on greenfield visual workspace tasks). |
 | `strict_world_benchmark` | `bool` | `True` | Enforces benchmark gate (`benchmark_cap_80`), anti-pattern caps (`75/100`), and probe runtime/fluidity/loudness/overflow caps. |
 

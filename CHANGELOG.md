@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Toolkit per Agent (`foxswarm_toolkit.py`)**: Every sub-agent now starts with the installed skills and MCP tools that fit its own track, instead of being told to skip them. The engine compares everything installed (name, description, headings) with the track, the mission, and the workspace stack, in English and French. The launcher and the Director can request `skills` and `tools` per track: all of them are kept, with no ceiling, and the engine completes the list. The full catalog is written to `runs/<run_id>/toolkit.md`, and the final result reports `skills_by_agent` (assigned and really applied).
+- **Launch Proof (`launch_proof_cap_80`)**: A changed Expo, web, Electron, Godot, or browser extension project can no longer be approved without proof that it starts after the last edit. The check costs 0 token, tests, docs, and backend-only changes are exempt, and the final result says plainly what could not be tested, such as a real phone.
+- **Documents, Data & Research Studio (`documents_research`)**: Word, Excel, PowerPoint, PDF, reports, letters, test sheets, and sourced research now get their own quality gates instead of the generic studio.
 - **Token Usage per Agent and Phase (`TelemetryTracker.token_usage`, `computePhaseTimings`)**: Reads the harness `tokens_used` primitive after each agent call and reports which phase spends the tokens: a `Tokens` row in the Jury card, a count in each agent's detail, a `[TOKENS]` log line, and `token_usage_line` in the final and `paused_quota` results. Resumed runs keep the totals from before the pause. Harness builds without `tokens_used` behave as before.
 - **Deeper, Not Bigger on Fast-Start (`SKILL.md`)**: Launch instructions now ask the Orchestrator to answer the Director's four sharpening questions itself when sharpened `tracks` skip Stage 1.
 - **Zero-Token Quota-Wait Auto-Resume & Reliable Checkpointing (PR #41, Issue #39)**: Added deterministic HTTP 429 / quota-exhaustion detection, `paused_quota` checkpointing (`resume_checkpoint.json` with SHA-256 track integrity verification), automatic resume on quota reset without burning tokens, anti-zombie stale-pause protection in `shared/backend_core.mjs`, monochrome `--warn` Dynamic Island / header pill countdown states in `ui/app.js` & `ui/styles.css`, and full Python + Node regression coverage.
@@ -27,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Lessons Lost by Inactivity (`foxswarm_lesson_attribution.py`)**: A lesson that is simply not used for 40 tasks is no longer quarantined; it stays on probation until its subject comes back. Up to 3 new lessons can now be tried on a task when they match its subject.
+- **French Requests Falling Into the Generic Studio (`studio_profiles.json`)**: Common French requests (site, app, crash, SQL query, stream transition, music, TV, Word or Excel file) now reach the right studio.
 - **Run Status After a Crash or a Long Silence (`listRuns`, `buildRunSnapshot`)**: A run killed mid-flight no longer shows as running forever: after 60 minutes without any sign of life it becomes `Run interrupted`. A run whose agent works silently for more than 10 minutes no longer drops to `paused` in the run list. Both views now share the same rule.
 - **Missed Auto-Resume Label (`formatQuotaResumeEta`)**: A quota pause more than 10 minutes past its resume time shows `Ready` instead of `Soon`.
 - **Slow and Flaky Watchdog Test (`test_69`)**: Disables the 300 s grace extension in the runaway-agent case. The test now takes about 4 seconds instead of 5 minutes.

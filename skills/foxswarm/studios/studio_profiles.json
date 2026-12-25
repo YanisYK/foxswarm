@@ -54,7 +54,20 @@
           "tiktok",
           "youtube short",
           "mp4",
-          "60fps video"
+          "60fps video",
+          "twitch",
+          "stinger",
+          "clip video",
+          "film",
+          "ambient music",
+          "musique d ambiance",
+          "bande son",
+          "bruitage",
+          "bruitages",
+          "sound effect",
+          "sound effects",
+          "transition video",
+          "ecran d attente"
         ],
         "standard": [
           "animation",
@@ -75,7 +88,13 @@
           "musique",
           "jingle",
           "intro",
-          "outro"
+          "outro",
+          "son",
+          "stream",
+          "streamer",
+          "audio",
+          "music",
+          "boucle"
         ]
       },
       "workspace_signals": {
@@ -658,7 +677,11 @@
           "three.js game",
           "boss fight",
           "inventory system",
-          "combat system"
+          "combat system",
+          "mon jeu",
+          "jeu mobile",
+          "jeu 2d",
+          "jeu 3d"
         ],
         "standard": [
           "jeu",
@@ -926,7 +949,27 @@
           "frontend",
           "pricing page",
           "onboarding flow",
-          "mobile app"
+          "mobile app",
+          "page d accueil",
+          "page d'accueil",
+          "site internet",
+          "site vitrine",
+          "appli mobile",
+          "app mobile",
+          "une appli",
+          "extension chrome",
+          "extension navigateur",
+          "browser extension",
+          "manifest v3",
+          "maquette",
+          "boutique en ligne",
+          "ecran d accueil",
+          "mon site",
+          "un site",
+          "mon application",
+          "une application",
+          "mon appli",
+          "website"
         ],
         "standard": [
           "page",
@@ -965,7 +1008,16 @@
           "reanimated",
           "webos",
           "lg tv",
-          "tvos"
+          "tvos",
+          "site",
+          "restaurant",
+          "reservation",
+          "menu",
+          "appli",
+          "application",
+          "tele",
+          "television",
+          "webos tv"
         ]
       },
       "workspace_signals": {
@@ -1337,7 +1389,12 @@
           "ad creative",
           "ecommerce photo",
           "miniature",
-          "canva"
+          "canva",
+          "identite de marque",
+          "carte de visite",
+          "flyer",
+          "banniere",
+          "photo produit"
         ],
         "standard": [
           "brand",
@@ -1352,7 +1409,9 @@
           "keynote",
           "canvas",
           "campagne",
-          "thumbnail"
+          "thumbnail",
+          "marque",
+          "vetements"
         ]
       },
       "workspace_signals": {
@@ -1605,7 +1664,18 @@
           "lean startup",
           "idea validator",
           "fiche interface",
-          "sonarqube"
+          "sonarqube",
+          "plante",
+          "ne s ouvre pas",
+          "ne demarre pas",
+          "ne marche plus",
+          "message d erreur",
+          "root cause",
+          "requete sql",
+          "base de donnees",
+          "serveur",
+          "faille",
+          "deploiement"
         ],
         "standard": [
           "test",
@@ -1625,7 +1695,15 @@
           "business model",
           "roadmap",
           "documentation",
-          "mop"
+          "mop",
+          "corrige",
+          "corriger",
+          "erreur",
+          "error",
+          "lent",
+          "lente",
+          "fix",
+          "regression"
         ]
       },
       "workspace_signals": {
@@ -1832,6 +1910,198 @@
         "Security boundary flaws: hardcoded secrets/keys, SQL/shell injection, unvalidated path traversal, or silent 'except Exception: pass' hiding critical failures.",
         "Over-engineered speculative abstractions (YAGNI factories-for-factories), drive-by refactors breaking unrelated files, or unreadable god functions.",
         "Any em-dash (\\u2014) or en-dash (\\u2013) in specs, reports, docs, or strategic plans."
+      ]
+    },
+    "documents_research": {
+      "id": "documents_research",
+      "display_name": "Documents, Data & Research",
+      "memory_tag": "documents_research",
+      "local_ram_profile": "light",
+      "render_concurrency": 4,
+      "priority_weight": 1.1,
+      "benchmark_targets": [
+        "McKinsey / BCG Report Craft",
+        "The Economist Data Clarity",
+        "Primary-Source Research Standard"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "word",
+          "docx",
+          "document word",
+          "lettre de motivation",
+          "cover letter",
+          "curriculum vitae",
+          "cv",
+          "excel",
+          "xlsx",
+          "spreadsheet",
+          "workbook",
+          "tableur",
+          "classeur",
+          "google sheets",
+          "google docs",
+          "powerpoint",
+          "diaporama",
+          "soutenance",
+          "pdf",
+          "compte rendu",
+          "note de synthese",
+          "etude de marche",
+          "market study",
+          "comparatif",
+          "compare les",
+          "compare the",
+          "recherche documentaire",
+          "research report",
+          "veille",
+          "fiche de test",
+          "fiches de tests",
+          "test cases",
+          "plan de tests",
+          "cas de test",
+          "memoire de fin d'etudes",
+          "memoire de stage",
+          "rapport de stage",
+          "rapport word",
+          "word report"
+        ],
+        "standard": [
+          "redige",
+          "rediger",
+          "redaction",
+          "ecris",
+          "ecrire",
+          "write",
+          "article",
+          "lettre",
+          "letter",
+          "texte",
+          "resumer",
+          "summary",
+          "sources",
+          "meilleur",
+          "meilleurs",
+          "best",
+          "prix",
+          "budget",
+          "suivi",
+          "formules",
+          "formulas",
+          "graphiques",
+          "charts",
+          "bibliographie",
+          "sommaire",
+          "oral",
+          "tests fonctionnels",
+          "report",
+          "dossier",
+          "resume",
+          "contrat",
+          "facture",
+          "rapport"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [],
+        "folders_any": [],
+        "extensions_any": [
+          ".docx",
+          ".xlsx",
+          ".pptx"
+        ],
+        "package_json_deps_any": [],
+        "pyproject_deps_any": [
+          "python-docx",
+          "openpyxl",
+          "python-pptx"
+        ]
+      },
+      "mandatory_local_skills": [
+        "verification-before-completion"
+      ],
+      "situational_local_skills": {
+        "office_files": [
+          "docx",
+          "xlsx",
+          "pptx",
+          "pdf",
+          "docs",
+          "gdocs",
+          "gsheets",
+          "gslides"
+        ],
+        "writing": [
+          "humaniseur-fr",
+          "writing-user-docs",
+          "taste-copywriting"
+        ],
+        "research_and_data": [
+          "agent-reach",
+          "diagram-design",
+          "archify"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "context7",
+          "when": "technical facts and library documentation",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "playwright",
+          "when": "open web sources and check their content, capture pages",
+          "tools": [
+            "browser_navigate",
+            "browser_snapshot"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Write the document in the language of the request, in plain words, and keep the user's own facts, names and numbers untouched.",
+        "Build native Office files (real styles, headings, tables, formulas and charts), never screenshots of text or pasted static values."
+      ],
+      "pre_creation_grounding": [
+        "Read every source file the user supplied before writing, and list the facts, figures and format constraints to respect.",
+        "For research, open primary sources and note the URL and date of every figure that will be quoted."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "doc_render_check",
+          "check": "Render every Word, PowerPoint or PDF deliverable to page images silently and inspect ALL pages with read_file: no clipped text, empty page, broken table or wrong font."
+        },
+        {
+          "id": "doc_formula_check",
+          "check": "Recalculate every spreadsheet: zero #REF!, #NAME? or #DIV/0! error, totals verified by an independent calculation."
+        },
+        {
+          "id": "doc_sources_check",
+          "check": "Every quoted figure, date or claim comes from the user's files or a source that was really opened; anything unverified is marked as such."
+        },
+        {
+          "id": "doc_language_hygiene",
+          "check": "Zero spelling mistake, zero filler, and zero em-dash or en-dash in the delivered text."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "McKinsey / BCG Report Craft",
+          "The Economist Data Clarity",
+          "Primary-Source Research Standard"
+        ],
+        "97_to_100_world_class": "Ready to hand in: exact, sourced, clearly structured, native formatting, every page inspected, nothing to redo by hand.",
+        "90_to_96_strong": "Accurate and well structured, with only small wording or layout touches left.",
+        "80_to_89_solid": "Correct content, but generic structure, weak synthesis or uneven formatting.",
+        "below_80_reject_or_prototype": "Invented facts, broken formulas, unreadable layout, missing sections or unverified sources."
+      },
+      "anti_patterns_instant_reject": [
+        "Invented figures, sources, quotes or references.",
+        "Spreadsheets with hardcoded results where a formula is expected, or with formula errors.",
+        "Generic AI filler and repeated paragraphs that add no information.",
+        "Any em-dash (\\u2014) or en-dash (\\u2013) in deliverables, headings, or copy."
       ]
     },
     "general": {
