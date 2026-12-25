@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Run Status After a Crash or a Long Silence (`listRuns`, `buildRunSnapshot`)**: A run killed mid-flight no longer shows as running forever: after 60 minutes without any sign of life it becomes `Run interrupted`. A run whose agent works silently for more than 10 minutes no longer drops to `paused` in the run list. Both views now share the same rule.
+- **Missed Auto-Resume Label (`formatQuotaResumeEta`)**: A quota pause more than 10 minutes past its resume time shows `Ready` instead of `Soon`.
+- **Slow and Flaky Watchdog Test (`test_69`)**: Disables the 300 s grace extension in the runaway-agent case. The test now takes about 4 seconds instead of 5 minutes.
 - **Security Hardening Across Backend, Sidecar, MCP & UI (H1-H4, M2)**:
   - **Conversation & Run Scoping (`H1`)**: Rejected foreign `convId` values not belonging to `runId` in `getAgentChat` / `/api/chat` and scoped native Sidecar `/api/run` to `defaultConvId`.
   - **Read-Only `GET /api/prefs` & Enforced CSRF Header (`H2`)**: Made `GET /api/prefs` strictly read-only, moved preference writes to `POST /api/prefs`, and enforced `X-FoxSwarm-CSRF: 1` across all standalone Sidecar `POST`/`DELETE` mutations and `ui/bridge_entry.mjs`.

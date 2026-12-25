@@ -3571,6 +3571,26 @@ describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal m
     deq(snapTok.agents.find((a) => a.id === 'stage_2_compete_1').tokens, { fresh: 48000, cached: 300000 });
     deq(snapTok.phase_timings.map((p) => p.tokens), [{ fresh: 48000, cached: 300000, share_pct: 100 }]);
 
+    // A long silent agent keeps its run alive everywhere; a run killed mid-flight stops showing as running
+    const rSilent = '20261217_162000_v30_silent';
+    const silentEv = [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: `${PFX}8`, raw_task: 'Silent run', active_studios: ['code_strategy'] } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder' } },
+    ];
+    const statusAfterSilence = (minutes, events = silentEv) => {
+      putEv(rSilent, events);
+      const at = new Date(Date.now() - minutes * 60 * 1000);
+      utimesSync(join(core.RUNS_DIR, rSilent, 'live_events.jsonl'), at, at);
+      const snap = core.getRunSnapshot(rSilent);
+      return [core.listRuns().find((r) => r.run_id === rSilent).status, snap.status, snap.agents.find((a) => a.id === 'stage_2_compete_1').status];
+    };
+    deq(statusAfterSilence(1), ['running', 'running', 'running']);
+    deq(statusAfterSilence(31), ['running', 'running', 'running'], 'one agent may work 50 min without a run event');
+    deq(statusAfterSilence(61), ['paused', 'paused', 'paused'], 'a killed run must not stay running forever');
+    eq(core.getRunSnapshot(rSilent).live_headline_fr, 'Run interrupted');
+    const betweenAgents = [...silentEv, { ts: iso(50), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder', ok: true, duration_s: 48 } }];
+    deq(statusAfterSilence(11, betweenAgents), ['paused', 'paused', 'done'], 'no agent at work: the short idle limit applies');
+
     // Continuous chat scoping: latest_run_id only + cleared on juryPendingNewRun & parentStartsNewJuryCycle
     const conv = `${PFX}2`;
     const rOld = '20261217_162000_v30_timings_old';
@@ -3675,6 +3695,9 @@ describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal m
     ok(timHtml.includes('jq-timings') && timHtml.includes('Builders') && timHtml.includes('4m') && timHtml.includes('42s'));
     eq(timHtml.includes('jq-timing-sep'), false, 'must avoid trailing separator dots when wrapping at 300px');
     eq(timHtml.includes('jq-tokens'), false, 'no token row without a measurement');
+    runInNewContext(`${pick('formatClockHHMM')}\n${pick('formatQuotaResumeEta')}\nObject.assign(this,{formatQuotaResumeEta});`, sb);
+    const etaAfter = (minutes, auto = true) => sb.formatQuotaResumeEta({ resume_at_iso: '2026-12-17T16:00:00Z', auto_resume_enabled: auto }, Date.parse('2026-12-17T16:00:00Z') + minutes * 60000).shortLabel;
+    deq([etaAfter(-5), etaAfter(1), etaAfter(11), etaAfter(1, false)], ['5m 00s', 'Soon', 'Ready', 'Ready'], 'a missed auto-resume must not promise Soon forever');
     const tokHtml = sb.formatPhaseTimingsHtml([
       { id: 'builders', label: 'Builders', duration_s: 240, tokens: { fresh: 1200000, cached: 9000000, share_pct: 80 } },
       { id: 'jury', label: 'Jury', duration_s: 42, tokens: { fresh: 300000, cached: 0, share_pct: 20 } },

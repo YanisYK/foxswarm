@@ -5713,6 +5713,22 @@ export function resolveRunsForConversation(rawConvId) {
   return [continuousEntry, ...runsWithTitle];
 }
 
+// Between two events a run may stay silent for as long as one agent is allowed to work:
+// the engine stops an agent after 50 min at most (45 min ceiling + 5 min grace).
+const RUN_IDLE_MS = 10 * 60 * 1000;
+const RUN_ABANDONED_MS = 60 * 60 * 1000;
+
+function hasUnfinishedAgent(events) {
+  const open = new Set();
+  for (const e of events) {
+    const key = e?.data?.agent_key;
+    if (!key) continue;
+    if (e.type === 'agent_started') open.add(key);
+    else if (e.type === 'agent_finished' || e.type === 'agent_stalled') open.delete(key);
+  }
+  return open.size > 0;
+}
+
 export function listRuns(preferredConvId = '') {
   const existingRoots = RUNS_DIRS.filter((d) => existsSync(d));
   if (existingRoots.length === 0) return [];
@@ -5803,6 +5819,7 @@ export function listRuns(preferredConvId = '') {
   }
 
   const runs = [];
+  const activeUntilByRun = new Map();
 
   for (const d of validDirs) {
     const full = d.full;
@@ -5849,7 +5866,9 @@ export function listRuns(preferredConvId = '') {
     const isCancelled = artifactCancelled || parentCancel.cancelled;
     const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
     const isPausedQuota = Boolean(quotaPause);
-    const isRunning = !isCancelled && !isDone && !isPausedQuota && Date.now() - mtimeMs < 10 * 60 * 1000;
+    const activeUntilMs = mtimeMs + (hasUnfinishedAgent(events) ? RUN_ABANDONED_MS : RUN_IDLE_MS);
+    const isRunning = !isCancelled && !isDone && !isPausedQuota && Date.now() < activeUntilMs;
+    if (isRunning) activeUntilByRun.set(d.name, activeUntilMs);
 
     const rawTask = extractReadableTask(d.name, startEv, state, latestPtr);
     const activeStudios = startEv.active_studios || state?.active_studios || [];
@@ -5925,7 +5944,7 @@ export function listRuns(preferredConvId = '') {
   let runningExpiresAt = 0;
   for (const r of runs) {
     if (r.status === 'running' && r.mtimeMs > 0) {
-      const exp = r.mtimeMs + 10 * 60 * 1000;
+      const exp = activeUntilByRun.get(r.run_id);
       if (!runningExpiresAt || exp < runningExpiresAt) runningExpiresAt = exp;
     }
   }
@@ -8104,12 +8123,20 @@ function buildRawRunSnapshot(runId) {
   const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
   const isPausedQuota = Boolean(quotaPause);
 
-  if (isCancelled || isPausedQuota) {
+  // A run killed mid-flight (app closed, server restart) never writes a final event.
+  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK), statKeyMtime(cpK));
+  const lastSignMs = Math.max(mt, ...childTks.map((k) => statKeyMtime(k)));
+  const isAbandoned =
+    !isCancelled && !isDone && !isPausedQuota && lastSignMs > 0 && Date.now() - lastSignMs >= RUN_ABANDONED_MS;
+
+  if (isCancelled || isPausedQuota || isAbandoned) {
     for (const ag of agents) {
       if (ag.status === 'running') {
         ag.status = 'paused';
         ag.live_action_fr = '';
-        if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
+        if (isAbandoned) {
+          ag.detail_fr = 'Interrupted before finishing';
+        } else if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
           ag.detail_fr = isCancelled ? 'Stopped when run was cancelled' : 'Paused for quota reset';
         }
       }
@@ -8119,8 +8146,7 @@ function buildRawRunSnapshot(runId) {
   applyIntegratorRecovery(agents, { isDone, isFailed, isCancelled, isPausedQuota });
 
   const runningAgents = isCancelled || isPausedQuota ? [] : agents.filter((a) => a.status === 'running');
-  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK), statKeyMtime(cpK));
-  const recentlyActive = !isCancelled && !isDone && !isPausedQuota && mt > 0 && Date.now() - mt < 10 * 60 * 1000;
+  const recentlyActive = !isCancelled && !isDone && !isPausedQuota && mt > 0 && Date.now() - mt < RUN_IDLE_MS;
   const status = isCancelled
     ? 'cancelled'
     : isPausedQuota
@@ -8174,6 +8200,8 @@ function buildRawRunSnapshot(runId) {
     liveHeadlineFr = 'Run cancelled';
   } else if (isPausedQuota) {
     liveHeadlineFr = 'Paused for quota reset';
+  } else if (isAbandoned) {
+    liveHeadlineFr = 'Run interrupted';
   } else if (isFailed) {
     liveHeadlineFr = 'Run failed';
   } else if (isDone) {
@@ -8488,8 +8516,8 @@ function buildRawRunSnapshot(runId) {
   const artifactTks = artifactPaths.map((p) => statKey(p));
   let expiresAt = 0;
   if (status === 'running') {
-    if (runningAgents.length === 0 && mt > 0) {
-      expiresAt = mt + 10 * 60 * 1000;
+    if (mt > 0) {
+      expiresAt = runningAgents.length > 0 ? lastSignMs + RUN_ABANDONED_MS : mt + RUN_IDLE_MS;
     }
     if (hasUnmatchedAgents) {
       const brainRefreshAt = Date.now() + 2000;

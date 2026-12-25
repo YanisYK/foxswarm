@@ -2174,9 +2174,11 @@
     }
 
     if (remainingS <= 0) {
+      // Auto-resume fires within minutes; long past the target it was lost (app closed) and needs a manual resume.
+      const resumingSoon = autoResume && !(now - targetMs > 10 * 60 * 1000);
       return {
-        shortLabel: autoResume ? 'Soon' : 'Ready',
-        clockLabel: autoResume ? 'Resuming soon' : 'Quota window reached · Ready to resume',
+        shortLabel: resumingSoon ? 'Soon' : 'Ready',
+        clockLabel: resumingSoon ? 'Resuming soon' : 'Quota window reached · Ready to resume',
         remainingS: 0,
         targetClock,
       };
