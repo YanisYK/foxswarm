@@ -71,6 +71,10 @@ _STACK_GATES = (
     ("expo", ("expo", "react native", "eas", "mobile", "ios", "android", "iphone")),
     ("eas", ("expo", "eas", "react native")),
     ("react-native", ("expo", "react native", "mobile", "tv")),
+    ("react-native-tv", ("tv", "tvos", "television")),
+    ("migration", ("migration", "migrate", "migrer")),
+    ("web-to-native", ("website", "web app", "port", "migrate", "nextjs", "vite")),
+    ("python", ("python", "pytest", "django", "fastapi")),
     ("remotion", ("remotion", "video", "film", "motion", "mp4", "mov", "stinger")),
     ("gsap", ("gsap", "scrolltrigger", "website", "landing", "scroll")),
     ("manimce", ("manim", "math", "equation")),
@@ -261,8 +265,10 @@ def _score(doc, query, idf):
 def _stack_allowed(doc, haystack):
     names = {doc["name"].lower(), doc.get("folder", "").lower()}
     for prefix, needles in _STACK_GATES:
-        if any(f"-{prefix}-" in f"-{n}-" for n in names):
-            return any(re.search(r"(?<![a-z0-9])" + re.escape(n) + r"(?![a-z0-9])", haystack) for n in needles)
+        if any(f"-{prefix}-" in f"-{n}-" for n in names) and not any(
+            re.search(r"(?<![a-z0-9])" + re.escape(n) + r"(?![a-z0-9])", haystack) for n in needles
+        ):
+            return False
     return True
 
 
@@ -293,8 +299,10 @@ def match_skills(index, track, mission="", stack_text="", studio_blend=None, lim
         " ".join(str(v) for v in (track or {}).values() if isinstance(v, str)), mission, stack_text,
         expand_concepts(f"{mission} {' '.join(str(v) for v in (track or {}).values() if isinstance(v, str))}"),
     ]))
-    strong_words = {t for t, w in query.items() if w >= 0.6} - _WEAK
-    focus = {t for t, w in query.items() if w >= 1.5} - _WEAK
+    # The stack says where the work happens, not what it is about: "expo" alone picks no skill.
+    stack_words = set(tokenize(stack_text)) | {"react", "native", "expo", "mobile"}
+    strong_words = {t for t, w in query.items() if w >= 0.6} - _WEAK - stack_words
+    focus = {t for t, w in query.items() if w >= 1.5} - _WEAK - stack_words
     ranked, fitting, backbone = [], [], []
     for doc in docs:
         if doc in assigned or not _stack_allowed(doc, haystack):

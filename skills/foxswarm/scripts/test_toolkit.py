@@ -17,6 +17,7 @@ SKILLS = {
     "elevenlabs": "Voice over, music and sound effects",
     "ffmpeg-skill": "Cut, convert and check audio and video files",
     "animate-expo": "Animate an Expo React Native mobile app",
+    "react-native-tv-best-practices": "Review React Native TV apps: focus, remote, crash",
     "docx": "Create and edit Word documents",
     "plain-writing": "Write clear text",
     "systematic-debugging": "Find the root cause of a bug before fixing it",
@@ -77,6 +78,9 @@ class TestToolkitMatching(unittest.TestCase):
         track = {"name": "Motion", "strategy": "Animate the buttons"}
         self.assertNotIn("animate-expo", _names(tk.match_skills(self.index, track, "Website")))
         self.assertIn("animate-expo", _names(tk.match_skills(self.index, track, "", "expo react native mobile")))
+        crash = tk.match_skills(self.index, {"name": "Crash", "strategy": "Root cause of the crash in Expo Go"}, "", "expo react native mobile")
+        self.assertEqual(_names(crash)[0], "systematic-debugging")
+        self.assertNotIn("react-native-tv-best-practices", _names(crash))
         api = tk.match_skills(self.index, {"name": "API", "strategy": "REST API with auth and rate limits"})
         self.assertNotIn("gemini-live-api-dev", _names(api))
 
