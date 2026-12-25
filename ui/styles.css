@@ -4048,6 +4048,15 @@ html.is-kbd-nav .g-node:focus-visible .g-node-box { stroke: var(--ar-fg); stroke
   animation: calm-reveal-in 280ms var(--ease-out) backwards;
 }
 
+.jq-tokens {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 14px;
+  min-width: 0;
+}
+
 .jq-timing-item {
   display: inline-flex;
   align-items: baseline;

@@ -3545,6 +3545,32 @@ describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal m
       { id: 'jury', label: 'Jury', duration_s: 37 },
     ]);
 
+    // Token usage: shares compare fresh tokens, and phases without a measurement keep the previous shape
+    deq(core.normalizeAgentTokens({ input_tokens: 900, output_tokens: 100, cache_read_tokens: 5000 }), { fresh: 1000, cached: 5000 });
+    deq([null, 'x', {}, { input_tokens: 0 }, { input_tokens: -5 }].map((t) => core.normalizeAgentTokens(t)), [null, null, null, null, null]);
+    deq(
+      core.computePhaseTimings([
+        { id: 'b1', raw_stage: 'stage_2_compete', status: 'done', duration_s: 42, tokens: { fresh: 5000, cached: 90000 } },
+        { id: 'b2', raw_stage: 'stage_2_compete', status: 'done', duration_s: 90, tokens: { fresh: 1000, cached: 10000 } },
+        { id: 'i1', raw_stage: 'stage_2_synth', status: 'done', duration_s: 20 },
+        { id: 'j1', raw_stage: 'stage_3_r1_judge', status: 'done', duration_s: 37, tokens: { fresh: 2000, cached: 0 } },
+      ]),
+      [
+        { id: 'builders', label: 'Builders', duration_s: 90, tokens: { fresh: 6000, cached: 100000, share_pct: 75 } },
+        { id: 'integrator', label: 'Integrator', duration_s: 20 },
+        { id: 'jury', label: 'Jury', duration_s: 37, tokens: { fresh: 2000, cached: 0, share_pct: 25 } },
+      ]
+    );
+    const rTok = '20261217_161000_v30_tokens';
+    putEv(rTok, [
+      { ts: iso(0), type: 'run_started', data: { parent_conversation_id: `${PFX}9`, raw_task: 'Token run', active_studios: ['code_strategy'] } },
+      { ts: iso(2), type: 'agent_started', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder' } },
+      { ts: iso(50), type: 'agent_finished', data: { agent_key: 'stage_2_compete_1', stage_id: 'stage_2_compete', role: 'W1 · Builder', ok: true, duration_s: 48, tokens: { input_tokens: 40000, output_tokens: 8000, cache_read_tokens: 300000 } } },
+    ]);
+    const snapTok = core.getRunSnapshot(rTok);
+    deq(snapTok.agents.find((a) => a.id === 'stage_2_compete_1').tokens, { fresh: 48000, cached: 300000 });
+    deq(snapTok.phase_timings.map((p) => p.tokens), [{ fresh: 48000, cached: 300000, share_pct: 100 }]);
+
     // Continuous chat scoping: latest_run_id only + cleared on juryPendingNewRun & parentStartsNewJuryCycle
     const conv = `${PFX}2`;
     const rOld = '20261217_162000_v30_timings_old';
@@ -3630,7 +3656,7 @@ describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal m
     const pick = (name) => appJs.match(new RegExp(`function\\s+${name}\\s*\\([\\s\\S]*?\\r?\\n  \\}`))?.[0];
     const sb = {};
     runInNewContext(
-      `${pick('esc')}\n${pick('stripLongDashes')}\n${pick('renderRecoveryTag')}\n${pick('formatPhaseDurationShort')}\n${pick('formatPhaseTimingsHtml')}\n${pick('isGoalCardPending')}\nObject.assign(this,{renderRecoveryTag,formatPhaseDurationShort,formatPhaseTimingsHtml,isGoalCardPending});`,
+      `${pick('esc')}\n${pick('stripLongDashes')}\n${pick('renderRecoveryTag')}\n${pick('formatPhaseDurationShort')}\n${pick('formatTokenCountShort')}\n${pick('formatPhaseTokensHtml')}\n${pick('formatPhaseTimingsHtml')}\n${pick('isGoalCardPending')}\nObject.assign(this,{renderRecoveryTag,formatPhaseDurationShort,formatPhaseTimingsHtml,isGoalCardPending});`,
       sb
     );
     ok(sb.renderRecoveryTag({ status: 'done', recovered_from_stall: true, stalled_count: 1 }).includes('row-recovery-tag is-recovered'));
@@ -3648,6 +3674,14 @@ describe('FoxSwarm v30 - Recovered badge, Jury wall-clock phase timings & Goal m
     ]);
     ok(timHtml.includes('jq-timings') && timHtml.includes('Builders') && timHtml.includes('4m') && timHtml.includes('42s'));
     eq(timHtml.includes('jq-timing-sep'), false, 'must avoid trailing separator dots when wrapping at 300px');
+    eq(timHtml.includes('jq-tokens'), false, 'no token row without a measurement');
+    const tokHtml = sb.formatPhaseTimingsHtml([
+      { id: 'builders', label: 'Builders', duration_s: 240, tokens: { fresh: 1200000, cached: 9000000, share_pct: 80 } },
+      { id: 'jury', label: 'Jury', duration_s: 42, tokens: { fresh: 300000, cached: 0, share_pct: 20 } },
+    ]);
+    ok(tokHtml.includes('jq-tokens') && tokHtml.includes('1.5M') && tokHtml.includes('80%') && tokHtml.includes('20%'));
+    ok(tokHtml.includes('1.2M fresh tokens, 9.0M cached') && tokHtml.includes('"300k fresh tokens"'));
+    eq(tokHtml.match(/<div/g).length, 1, 'live updates replace the content of a single wrapper');
     for (const shortPick of ['met en place le 1 et 3', 'mets en place le 1 et le 3', 'option A', 'fais le 2', '1 et 3', 'do 1 and 3', 'corrige ca', 'continue']) {
       eq(core.isConversationalPrompt(shortPick), true, `short deictic prompt must defer Goal card: ${shortPick}`);
       eq(core.resolveLiveGoalCard({ rawTask: shortPick, effectiveRunning: true }).is_pending, true, `Goal must stay pending for: ${shortPick}`);

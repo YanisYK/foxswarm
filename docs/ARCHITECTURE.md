@@ -174,6 +174,8 @@ Every line in `live_events.jsonl` is compact, dash-sanitized JSON (`{"ts": "<UTC
 - Worker execution: `wave_progress`, `agent_started`, `agent_finished`, `agent_stalled`
 - Steering and verification: `followup_injected`, `ab_decision`, `preflight_done`, `final_render_ready`, `round_judged`
 
+A successful `agent_finished` event carries `tokens` (`input_tokens`, `output_tokens`, `cache_read_tokens`) when the harness exposes `tokens_used`. Phase shares compare fresh tokens (input + output): cached prefixes are re-read on every step and would otherwise hide which phase does the work. The harness reports `0` for failed or interrupted calls, so those are counted as not measured.
+
 ### Focused Execution Mode (1 Specialist + 2 Independent Judges)
 
 `resolve_execution_mode()` in `foxswarm_core.py` resolves `execution_mode="focused"` explicitly or automatically when `execution_mode="auto"` receives exactly `1` preplanned track in `args["tracks"]`. `fast_start_enabled = len(preplanned_tracks) >= 1` and `is_request_already_sharpened()` (aliased as `is_brief_already_sharpened()`) allow single-track Fast-Start whenever explicit `owned_scope`/`deliverable_contract` and `verification_checks` are present (still rejecting raw or vague prompts). When `execution_mode == "focused"` and `len(raw_angles) == 1`, `foxswarm_workflow.py` executes the single specialist directly on disk in Stage 2, persists lossless handoffs to `tracks/track_1.md` and `champion_r1.md`, bypasses Stage 2 Group Synthesis and redundant Lead Integrator merge, then runs Stage 3 0-token preflight probes, `final_render_ready` emission, independent Jury (`>= 2` judges by default), and the Stage 3 Surgical Improver loop normally.

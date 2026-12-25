@@ -9230,8 +9230,80 @@ def run_subprocess_bounded(cmd, *, timeout=15, cwd=None, env=None, input_data=No
 # ---------------------------------------------------------------------------
 
 
+TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens")
+TOKEN_PHASE_GROUPS = (
+    ("improve", "Improver"),
+    ("semi", "Groups"),
+    ("compete", "Builders"),
+    ("synth", "Integrator"),
+    ("visual_ab", "Integrator"),
+    ("pre_jury", "Integrator"),
+    ("judge", "Jury"),
+    ("stage_1", "Prep"),
+)
+TOKEN_GROUP_ORDER = ("Prep", "Builders", "Groups", "Integrator", "Jury", "Improver", "Other")
+
+
+def read_token_usage(tokens_fn, target, baseline=None):
+    """
+    Read tokens_used(target) defensively: {} when the harness lacks it, fails, or reports nothing.
+    Pass the reading taken before a turn as `baseline` to isolate that turn on a reused agent handle.
+    """
+    if not callable(tokens_fn) or target is None:
+        return {}
+    try:
+        raw = tokens_fn(target)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    usage = {}
+    for key in TOKEN_USAGE_KEYS:
+        try:
+            usage[key] = max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError, OverflowError):
+            usage[key] = 0
+    if baseline and all(usage[k] >= int(baseline.get(k, 0)) for k in TOKEN_USAGE_KEYS):
+        usage = {k: usage[k] - int(baseline.get(k, 0)) for k in TOKEN_USAGE_KEYS}
+    return usage if any(usage.values()) else {}
+
+
+def token_phase_group(phase_name):
+    """Map an engine stage id to the phase label shown in the FoxSwarm panel."""
+    name = str(phase_name or "").lower()
+    for needle, label in TOKEN_PHASE_GROUPS:
+        if needle in name:
+            return label
+    return "Other"
+
+
+def format_token_count(value):
+    """Compact token count: 950, 48k, 1.2M."""
+    n = max(0, int(value or 0))
+    if n < 1000:
+        return str(n)
+    if n < 999_500:
+        return f"{n / 1000:.0f}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def format_token_usage_line(token_usage):
+    """One readable line, heaviest phase first; '' when no agent reported usage."""
+    phases = (token_usage or {}).get("by_phase") or {}
+    fresh = int((token_usage or {}).get("fresh_tokens") or 0)
+    if not phases or fresh <= 0:
+        return ""
+    ranked = sorted(phases.items(), key=lambda kv: -kv[1]["fresh_tokens"])
+    parts = ", ".join(f"{name} {b['share_pct']}% ({format_token_count(b['fresh_tokens'])})" for name, b in ranked)
+    line = f"Tokens: {format_token_count(fresh)} fresh, {format_token_count(token_usage.get('cache_read_tokens'))} cached. {parts}."
+    missing = int(token_usage.get("unmeasured_calls") or 0)
+    if missing:
+        line += f" Not measured: {missing} failed or interrupted call{'s' if missing > 1 else ''}."
+    return line
+
+
 class TelemetryTracker:
-    """Track agent calls, durations, retries, stalls, conversation IDs, declared tools, and cap hits."""
+    """Track agent calls, durations, tokens, retries, stalls, conversation IDs, declared tools, and cap hits."""
 
     def __init__(self, start_time=None):
         self.start_time = start_time if start_time is not None else time.monotonic()
@@ -9241,6 +9313,11 @@ class TelemetryTracker:
         self.benchmark_caps_total = 0
         self.anti_patterns_caught_total = 0
         self.stalled_agents_total = 0
+        self.prior_token_usage = {}
+
+    def seed_token_usage(self, token_usage):
+        """Carry over the token totals of a paused run so a resumed run reports the full cost."""
+        self.prior_token_usage = token_usage if isinstance(token_usage, dict) else {}
 
     def record(
         self,
@@ -9257,6 +9334,7 @@ class TelemetryTracker:
         prompt_bytes=0,
         output_bytes=0,
         truncated=False,
+        tokens=None,
     ):
         entry = {
             "phase": phase_name,
@@ -9272,6 +9350,8 @@ class TelemetryTracker:
             entry["prompt_bytes"] = int(prompt_bytes)
         if output_bytes:
             entry["output_bytes"] = int(output_bytes)
+        if tokens:
+            entry["tokens"] = dict(tokens)
         if truncated:
             entry["truncated"] = True
         if stalled:
@@ -9291,6 +9371,46 @@ class TelemetryTracker:
         self.proof_caps_total += int(ranking.get("proof_caps_triggered", 0))
         self.benchmark_caps_total += int(ranking.get("benchmark_caps_triggered", 0))
         self.anti_patterns_caught_total += int(ranking.get("anti_patterns_caught", 0))
+
+    def token_usage(self):
+        """
+        Token totals per phase. Shares use fresh tokens (input + output) because re-read cached
+        prefixes dominate raw totals and would hide which role does the work.
+        """
+        prior = self.prior_token_usage
+        phases = {}
+        for name, b in (prior.get("by_phase") or {}).items():
+            phases[name] = {k: int(b.get(k) or 0) for k in ("calls", *TOKEN_USAGE_KEYS)}
+        measured = int(prior.get("measured_calls") or 0)
+        unmeasured = int(prior.get("unmeasured_calls") or 0)
+        for c in self.calls:
+            tokens = c.get("tokens")
+            if not tokens:
+                unmeasured += 1
+                continue
+            measured += 1
+            bucket = phases.setdefault(token_phase_group(c["phase"]), dict.fromkeys(("calls", *TOKEN_USAGE_KEYS), 0))
+            bucket["calls"] += 1
+            for key in TOKEN_USAGE_KEYS:
+                bucket[key] += int(tokens.get(key) or 0)
+        if not measured:
+            return {}
+        totals = {k: sum(b[k] for b in phases.values()) for k in TOKEN_USAGE_KEYS}
+        fresh_total = totals["input_tokens"] + totals["output_tokens"]
+        by_phase = {}
+        for name in sorted(phases, key=lambda n: TOKEN_GROUP_ORDER.index(n) if n in TOKEN_GROUP_ORDER else 99):
+            b = phases[name]
+            fresh = b["input_tokens"] + b["output_tokens"]
+            by_phase[name] = {**b, "fresh_tokens": fresh, "share_pct": round(100 * fresh / fresh_total) if fresh_total else 0}
+        usage = {
+            "measured_calls": measured,
+            "unmeasured_calls": unmeasured,
+            **totals,
+            "fresh_tokens": fresh_total,
+            "by_phase": by_phase,
+        }
+        usage["line"] = format_token_usage_line(usage)
+        return usage
 
     def summary(self):
         by_phase = {}
@@ -9322,6 +9442,7 @@ class TelemetryTracker:
             "anti_patterns_caught": self.anti_patterns_caught_total,
             "declared_tools_used": list(self.declared_tools),
             "by_phase": by_phase,
+            "token_usage": self.token_usage(),
             "agent_calls": list(self.calls),
         }
 

@@ -1991,6 +1991,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         class _StubAgent:
             def __init__(self, prompt, schema, role):
                 self.prompt, self.schema, self.role = prompt, schema, role
+                self.turns = 0
                 self.conversation_id = f"conv-{len(calls) + 1:04d}"
                 if role == "Engineering & Proof Judge":
                     m = re.search(r"\[ARENA_TAG\s+run=([^\s\]]+)\s+agent=([^\]]+)\]", self.prompt or "")
@@ -2105,6 +2106,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
 
             async def __call__(self, prompt, schema):
                 self.prompt, self.schema = prompt, schema
+                self.turns += 1
                 if ov.get("hang_stateful_once") and not state_ctr.get("stateful_hung"):
                     state_ctr["stateful_hung"] = True
                     await asyncio.sleep(30)
@@ -2124,6 +2126,8 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 "trajectory": lambda **_kw: asyncio.sleep(0, result=[]),
                 "print": lambda *a, **_kw: buf.write(" ".join(str(x) for x in a) + "\n"),
             }
+            if callable(ov.get("tokens_used")):
+                ns["tokens_used"] = ov["tokens_used"]
             wf_mod = self._load_temp_module("_foxswarm_workflow_harness", wrapped_src, initial_globals=ns)
             asyncio.run(wf_mod._run_foxswarm_workflow())
         res = json.loads(buf.getvalue().strip())
@@ -2146,6 +2150,101 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             "poller_max_batch": int(getattr(poller, "max_batch_size", 0) or 0),
             "poller_ticks": int(getattr(poller, "tick_count", 0) or 0),
         }
+
+    def test_78_token_usage_reading_and_phase_totals(self):
+        raw = {"input_tokens": 300, "output_tokens": 100, "cache_read_tokens": 5000, "total_tokens": 5400}
+        usage = {"input_tokens": 300, "output_tokens": 100, "cache_read_tokens": 5000}
+        self.assertEqual(arena_core.read_token_usage(lambda _a: raw, object()), usage)
+
+        def _boom(_a):
+            raise RuntimeError("no usage")
+
+        for fn, target in ((None, object()), (lambda _a: raw, None), (_boom, object()), (lambda _a: None, object()), (lambda _a: {"input_tokens": 0}, object()), (lambda _a: {"input_tokens": "x"}, object())):
+            self.assertEqual(arena_core.read_token_usage(fn, target), {})
+        before = {"input_tokens": 200, "output_tokens": 40, "cache_read_tokens": 1000}
+        self.assertEqual(
+            arena_core.read_token_usage(lambda _a: raw, object(), baseline=before),
+            {"input_tokens": 100, "output_tokens": 60, "cache_read_tokens": 4000},
+        )
+
+        expected_groups = {
+            "stage_1_director": "Prep", "stage_1_grounding": "Prep", "stage_2_compete": "Builders",
+            "stage_2_semi": "Groups", "stage_2_synth": "Integrator", "stage_2_visual_ab": "Integrator",
+            "stage_3_pre_jury_fix": "Integrator", "stage_3_r1_judge": "Jury", "stage_3_r2_improve": "Improver", "": "Other",
+        }
+        self.assertEqual({k: arena_core.token_phase_group(k) for k in expected_groups}, expected_groups)
+        self.assertEqual([arena_core.format_token_count(n) for n in (0, 950, 48_200, 999_600, 1_240_000)], ["0", "950", "48k", "1.0M", "1.2M"])
+
+        def _call(tracker, phase, fresh=None, ok=True):
+            tokens = {"input_tokens": fresh - 1000, "output_tokens": 1000, "cache_read_tokens": fresh * 10} if fresh else None
+            tracker.record(phase, "R", "inherit", 1, ok, tokens=tokens)
+
+        empty = arena_core.TelemetryTracker()
+        _call(empty, "stage_2_compete")
+        self.assertEqual(empty.token_usage(), {})
+        self.assertEqual(empty.summary()["token_usage"], {})
+
+        first = arena_core.TelemetryTracker()
+        _call(first, "stage_2_compete", 60_000)
+        _call(first, "stage_3_r1_judge", 30_000)
+        _call(first, "stage_3_r1_judge", ok=False)
+        got = first.token_usage()
+        self.assertEqual((got["measured_calls"], got["unmeasured_calls"], got["fresh_tokens"], got["cache_read_tokens"]), (2, 1, 90_000, 900_000))
+        self.assertEqual({k: v["share_pct"] for k, v in got["by_phase"].items()}, {"Builders": 67, "Jury": 33})
+        self.assertEqual(got["line"], "Tokens: 90k fresh, 900k cached. Builders 67% (60k), Jury 33% (30k). Not measured: 1 failed or interrupted call.")
+        self.assertFalse(arena_core.detect_long_dashes(got["line"])["found"])
+
+        # A resumed run adds its own calls to the totals saved at the pause (JSON round trip like arena_state.json)
+        resumed = arena_core.TelemetryTracker()
+        resumed.seed_token_usage(json.loads(json.dumps(got)))
+        self.assertEqual(resumed.token_usage()["fresh_tokens"], 90_000)
+        _call(resumed, "stage_3_r2_improve", 10_000)
+        total = resumed.token_usage()
+        self.assertEqual((total["measured_calls"], total["unmeasured_calls"], total["fresh_tokens"]), (3, 1, 100_000))
+        self.assertEqual({k: v["share_pct"] for k, v in total["by_phase"].items()}, {"Builders": 60, "Jury": 30, "Improver": 10})
+
+    def test_79_token_usage_wired_through_workflow(self):
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_tokens_")
+        try:
+            args = {
+                "task": "Upgrade foxswarm_core.py and foxswarm_workflow.py",
+                **self._sharpened_fast_fields(),
+                "tracks": [
+                    {"name": "Core", "strategy": "Upgrade foxswarm_core.py with bounded helpers", "owned_scope": "foxswarm_core.py"},
+                    {"name": "Flow", "strategy": "Upgrade foxswarm_workflow.py stage wiring", "owned_scope": "foxswarm_workflow.py"},
+                ],
+                "runs_dir": tmp_runs, "enable_grounding": False, "apply_to_workspace": False, "save_memory": False,
+                "judges_count": 2, "max_rounds": 2,
+            }
+            def _tokens_used(handle):
+                # The kept Engineering judge reports a running total across its turns
+                turns = handle.turns if handle.role == "Engineering & Proof Judge" else 1
+                return {"input_tokens": 1000 * turns, "output_tokens": 100 * turns, "cache_read_tokens": 7000 * turns}
+
+            out = self._run_workflow_harness(dict(args), {"tokens_used": _tokens_used, "judge_scores": [80, 96]})
+            usage = out["result"]["telemetry"]["token_usage"]
+            finished = [e["data"] for e in out["events"] if e["type"] == "agent_finished"]
+            self.assertTrue(finished and all(d["tokens"]["input_tokens"] == 1000 for d in finished), finished)
+            self.assertEqual(usage["measured_calls"], len(finished))
+            self.assertEqual(usage["fresh_tokens"], 1100 * len(finished))
+            self.assertEqual(usage["by_phase"]["Builders"]["calls"], 2)
+            self.assertIn("Jury", usage["by_phase"])
+            self.assertIn("Improver", usage["by_phase"])
+            self.assertEqual(out["result"]["token_usage_line"], usage["line"])
+            self.assertEqual(out["state"]["telemetry"]["token_usage"], usage)
+
+            # Harness builds without tokens_used keep the previous output shape
+            plain = self._run_workflow_harness(dict(args))
+            self.assertEqual(plain["result"]["telemetry"]["token_usage"], {})
+            self.assertNotIn("token_usage_line", plain["result"])
+            self.assertTrue(all("tokens" not in e["data"] for e in plain["events"] if e["type"] == "agent_finished"))
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+        with open(os.path.join(ARENA_ROOT, "SKILL.md"), encoding="utf-8") as f:
+            skill_txt = f.read()
+        self.assertIn("token_usage_line", skill_txt)
+        self.assertIn("Deeper, Not Bigger", skill_txt)
 
     def test_30_fast_start_and_legacy_stage1_workflow_execution(self):
         tmp_runs = tempfile.mkdtemp(prefix="foxswarm_wf_e2e_")
