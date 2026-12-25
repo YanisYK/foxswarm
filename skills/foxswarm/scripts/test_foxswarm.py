@@ -8173,6 +8173,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 "telemetry": arena_core.TelemetryTracker(),
                 "agent": lambda prompt, **_kw: _FakeAgent(prompt),
                 "await_with_stall_watchdog": _fake_watchdog,
+                "_tokens_used_fn": None,
                 "_is_quota_exc": lambda _e: False,
                 "_build_quota_error_from_exc": lambda *_a, **_kw: (None, {"delay_s": 0, "resume_at_iso": "", "source": ""}, ""),
                 "quota_wait_cycles_session": 0,
