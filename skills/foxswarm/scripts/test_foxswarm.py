@@ -8092,6 +8092,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                             stall_timeout_s=0.25,
                             initial_think_timeout_s=0.25,
                             hard_timeout_s=0.45,
+                            hard_grace_extension_s=0.0,
                             poll_interval_s=0.03,
                             poller=pol,
                         )
