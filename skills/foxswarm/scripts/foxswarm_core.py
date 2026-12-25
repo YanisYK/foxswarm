@@ -611,8 +611,10 @@ def _compile_keyword_pattern(normalized_kw):
 
 def keyword_matches_text(keyword, normalized_text):
     """Word-boundary match preventing false substring hits (e.g. 'ui' inside 'suite')."""
-    kw = normalize_text(keyword).strip()
-    if not kw or not normalized_text or kw not in normalized_text:
+    # French elisions: "s'ouvre" and "s ouvre" are the same words.
+    kw = normalize_text(keyword).replace("'", " ").strip()
+    normalized_text = (normalized_text or "").replace("'", " ")
+    if not kw or kw not in normalized_text:
         return False
     return _compile_keyword_pattern(kw).search(normalized_text) is not None
 
@@ -4104,7 +4106,7 @@ def read_track_output_candidate(file_path, meta=None):
         "strengths": strengths,
         "solution": solution,
     }
-    for extra_k in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+    for extra_k in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run", "skills_applied"):
         if extra_k in info and info[extra_k] is not None:
             cand[extra_k] = list(info[extra_k]) if isinstance(info[extra_k], (list, tuple)) else info[extra_k]
     return cand

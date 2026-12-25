@@ -161,18 +161,55 @@ class TestLaunchProof(unittest.TestCase):
         self.assertIn("code changed", tk.check_launch_proof(self.proof, target)["reason"])
         self.assertTrue(tk.check_launch_proof(self.proof, None)["ok"])
 
-    def test_expo_without_phone_is_accepted_but_said(self):
+    def test_expo_must_be_seen_opening(self):
         self._write("package.json", json.dumps({"dependencies": {"expo": "1"}}))
         self._write("App.tsx")
         target = tk.find_runnable_target(self.root, ["App.tsx"])
         self._prove(kind="expo", command="npx expo export", opened=False, limits="Not opened on a real phone.")
         result = tk.check_launch_proof(self.proof, target)
+        self.assertFalse(result["ok"])
+        self.assertIn("tested on a phone", tk.format_launch_line(result))
+        self._prove(kind="expo", command="npx expo start --web", opened=True)
+        result = tk.check_launch_proof(self.proof, target)
         self.assertTrue(result["ok"])
-        line = tk.format_launch_line(result)
-        self.assertIn("NOT seen running", line)
-        self.assertIn("real phone", line)
-        self._prove(kind="expo", command="npx expo export", opened=False)
-        self.assertFalse(tk.check_launch_proof(self.proof, target)["ok"])
+        self.assertIn("real phone", tk.format_launch_line(result))
+
+    def test_each_changed_app_needs_its_own_proof(self):
+        self._write("site/index.html")
+        self._write("mobile/package.json", json.dumps({"dependencies": {"expo": "1"}}))
+        self._write("mobile/App.tsx")
+        targets = tk.find_runnable_targets(self.root, ["site/index.html", "mobile/App.tsx"])
+        self.assertEqual([t["kind"] for t in targets], ["web", "expo"])
+        one = {"command": "run", "exit_code": 0, "opened": True, "errors": []}
+        self._prove()
+        self.assertFalse(tk.check_launch_proofs(self.proof, targets)["ok"])
+        self._write("launch_proof.json", json.dumps({"proofs": [{**one, "root": "site"}]}))
+        self.assertIn("mobile", tk.check_launch_proofs(self.proof, targets)["reason"])
+        self._write("launch_proof.json", json.dumps({"proofs": [{**one, "root": "site"}, {**one, "root": "mobile"}]}))
+        result = tk.check_launch_proofs(self.proof, targets)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(tk.format_launch_line(result).count("seen running"), 2)
+
+    def test_exemptions_and_folders(self):
+        client = os.path.join(self.root, "docs", "client")
+        self._write("docs/client/package.json", json.dumps({"dependencies": {"next": "1"}, "scripts": {"dev": "next dev"}}))
+        page = self._write("docs/client/src/App.tsx")
+        self._write("docs/client/server/migrate.mjs")
+        self._write("docs/client/tests/a.ts")
+        self.assertTrue(tk.find_runnable_target(client, [page]))
+        self.assertIsNone(tk.find_runnable_target(client, ["server/migrate.mjs"]))
+        self.assertIsNone(tk.find_runnable_target(client, ["tests/"]))
+        target = tk.find_runnable_target(client, ["src/"])
+        self._prove()
+        self.assertTrue(tk.check_launch_proof(self.proof, target)["ok"])
+        later = os.path.getmtime(self.proof) + 1
+        os.utime(page, (later, later))
+        self.assertIn("code changed", tk.check_launch_proof(self.proof, target)["reason"])
+        self._write("docs/client/package.json", json.dumps({"dependencies": {"next": "1"}, "scripts": {"dev": "node server/index.js"}}))
+        self.assertTrue(tk.find_runnable_target(client, ["server/index.js"]))
+
+    def test_applied_skills_survive_resume(self):
+        self.assertEqual(core.read_track_output_candidate("", meta={"name": "A", "skills_applied": ["docx"]})["skills_applied"], ["docx"])
 
     def test_cap_80_blocks_approval(self):
         verdict = {"judge": "J", "score": 97, "concrete_proof_verified": True, "world_benchmark_passed": True, "blocking_issues": []}
@@ -196,6 +233,8 @@ class TestStudioDetection(unittest.TestCase):
             "Fais une transition Twitch avec du son": "video_motion",
             "Compare les meilleurs PC portables": "documents_research",
             "Write a Word report with a table of contents": "documents_research",
+            "Le logiciel ne s\u2019ouvre pas": "code_strategy",
+            "Fais-moi un CV sur Word": "documents_research",
             "Build an Excel workbook with formulas": "documents_research",
         }
         for task, studio in cases.items():
@@ -203,6 +242,10 @@ class TestStudioDetection(unittest.TestCase):
                 task, "", profiles, installed_skill_names=[], enabled_mcp_names=[], workspace_facts={"exists": False}
             )
             self.assertIn(studio, blend["active_studios"], task)
+        blend = core.detect_and_blend_studios(
+            "Fix word wrap in the React editor", "", profiles, installed_skill_names=[], enabled_mcp_names=[], workspace_facts={"exists": False}
+        )
+        self.assertNotIn("documents_research", blend["active_studios"])
 
 
 if __name__ == "__main__":

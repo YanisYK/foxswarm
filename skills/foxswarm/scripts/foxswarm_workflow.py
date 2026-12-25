@@ -1677,6 +1677,7 @@ def _build_resume_args():
         "backup_safety": backup_safety,
         "save_memory": save_memory,
         "requires_concrete_proof": requires_concrete_proof,
+        **({"require_launch_proof": bool(args.get("require_launch_proof"))} if "require_launch_proof" in args else {}),
         "require_visual_proof": require_visual_proof,
         "strict_world_benchmark": strict_world_benchmark,
         "checkpoint_enabled": checkpoint_enabled,
@@ -2163,6 +2164,7 @@ require_launch_proof = bool(_toolkit_mod is not None and args.get("require_launc
 launch_proof_path = os.path.join(run_dir, "launch_proof.json")
 launch_rule = ""
 launch_check = {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
+best_launch_check = state.get("best_launch_check")  # belongs to the kept champion, not to the last candidate
 
 
 def _check_launch(candidate):
@@ -2170,7 +2172,7 @@ def _check_launch(candidate):
     if not require_launch_proof:
         return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
     touched = (candidate.get("files_touched") if isinstance(candidate, dict) else None) or []
-    return _toolkit_mod.check_launch_proof(launch_proof_path, _toolkit_mod.find_runnable_target(cwd, touched))
+    return _toolkit_mod.check_launch_proofs(launch_proof_path, _toolkit_mod.find_runnable_targets(cwd, touched))
 _run_ledger = (
     _harness_guards_mod.RunLedger()
     if (
@@ -2852,9 +2854,13 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         lead_kit_block = "\n" + _toolkit_mod.format_toolkit_block(_lead_view, arena_core.SKILLS_ROOT, toolkit_catalog_path, role="lead") + "\n"
         judge_kit_block = "\n" + _toolkit_mod.format_toolkit_block(_lead_view, arena_core.SKILLS_ROOT, toolkit_catalog_path, role="judge") + "\n"
         if _merged_kit["assigned"]:
-            director_pack["selected_skills"] = [d["name"] for d in _merged_kit["assigned"]]
+            _installed = {str(d[k]).lower() for d in (_skill_index or {}).get("docs", []) for k in ("name", "folder")}
+            _chosen = [n for n in _toolkit_mod.normalize_names(director_pack.get("selected_skills")) if n.lower() in _installed]
+            director_pack["selected_skills"] = arena_core._dedupe_str_list(_chosen + [d["name"] for d in _merged_kit["assigned"]])
         if _merged_kit["tools"]:
-            director_pack["selected_mcp_servers"] = [t["server"] for t in _merged_kit["tools"]]
+            _enabled = {str(d["name"]).lower() for d in (_tool_index or {}).get("docs", [])}
+            _chosen = [n for n in _toolkit_mod.normalize_names(director_pack.get("selected_mcp_servers")) if n.lower() in _enabled]
+            director_pack["selected_mcp_servers"] = arena_core._dedupe_str_list(_chosen + [t["server"] for t in _merged_kit["tools"]])
         for _tk_angle, _tk_kit in zip(angles, track_kits):
             log(f"[TOOLKIT] {_tk_angle.get('name')}: {', '.join(d['name'] for d in _tk_kit['assigned']) or 'no matching skill'}")
     active_studios_line = ", ".join(active_studios) or "general"
@@ -3270,7 +3276,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             _cand_rec = arena_core.read_track_output_candidate(_t_rec.get("file_path"), meta=_t_rec)
             if is_focused_single and _t_idx == 1 and isinstance(state.get("focused_completed_candidate"), dict):
                 _fc = dict(state["focused_completed_candidate"])
-                for _fk in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+                for _fk in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run", "skills_applied"):
                     if _fk in _fc and _fc[_fk] is not None:
                         _cand_rec[_fk] = _fc[_fk]
                 if _fc.get("solution"):
@@ -3422,6 +3428,7 @@ Constraints & Isolation
                 "name": ang_name,
                 "owned_scope": arena_core._strip_raw_md_symbols((ang_obj.get("owned_scope") if isinstance(ang_obj, dict) else "") or ""),
                 "rel_path": rel_p,
+                "skills_applied": list((cand_val.get("skills_applied") if isinstance(cand_val, dict) else None) or []),
                 "sha256": sha256_hex,
                 "size_bytes": int(size_bytes),
                 "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -5082,6 +5089,7 @@ Scoring Rules & Constraints
             best_min_score = ranking["min_score"]
             best_avg_score = ranking["avg_score"]
             best_champion = current_candidate
+            best_launch_check = launch_check
             best_verdicts = verdicts
             best_ranking = ranking
             best_preflight = preflight
@@ -5193,6 +5201,7 @@ Scoring Rules & Constraints
         state["phase_completed"] = f"stage_3_round_{round_idx}"
         state["stage_3_completed_rounds"] = round_idx
         state["best_champion"] = best_champion
+        state["best_launch_check"] = best_launch_check
         state["best_rank_tuple"] = list(best_rank_tuple)
         state["best_min_score"] = best_min_score
         state["best_avg_score"] = best_avg_score
@@ -5721,7 +5730,11 @@ Constraints & Execution Rule
             }
             for i, (a, k) in enumerate(zip(angles, track_kits), start=1)
         ],
-        **({"launch_proof": launch_check, "launch_proof_line": _toolkit_mod.format_launch_line(launch_check)} if launch_check["required"] else {}),
+        **(
+            {"launch_proof": _final_launch, "launch_proof_line": _toolkit_mod.format_launch_line(_final_launch)}
+            if (_final_launch := best_launch_check or launch_check)["required"]
+            else {}
+        ),
         "grounding_enabled": enable_grounding,
         "grounding_sources_count": len(grounding_dossier.get("verified_references", [])),
         "git_safety_active": git_enabled,

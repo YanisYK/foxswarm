@@ -47,6 +47,11 @@ class TestLessonAttribution(unittest.TestCase):
                 la.record_outcome(tmp, lid, cohort="applied", error_recurred=False, regression=False, isolated=True, outcome_class="prevented")
             st = la.rebuild_store(tmp)
             self.assertEqual(st["lessons"][0]["status"], "active")
+            # A helpful lesson left unused for a long time is never treated as harmful.
+            evs = la._read_events(os.path.join(tmp, la.EVENTS_FILENAME))
+            for idle in (43, 100, 400):
+                _, later = la._derive_state(evs, as_of_seq=evs[-1]["seq"] + idle)
+                self.assertNotEqual(later[lid]["meta"]["status"], "quarantined", idle)
             la.record_outcome(tmp, lid, cohort="applied", error_recurred=True, regression=True, isolated=True, outcome_class="harmed")
             la.record_outcome(tmp, lid, cohort="applied", error_recurred=True, regression=True, isolated=True, outcome_class="harmed")
             st2 = la.rebuild_store(tmp)

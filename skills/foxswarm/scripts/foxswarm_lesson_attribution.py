@@ -374,7 +374,7 @@ def _derive_state(events: list, as_of_seq=None):
         # Being idle is not harm: a lesson about a rarely used craft must survive until that craft returns.
         quarantined = (
             n_isolated_harm >= 2
-            or (n_applied >= 3 and h_hat >= 0.35)
+            or (n_applied >= 3 and h_hat >= 0.35 and w_harm > 0.0 and w_harm >= 0.25 * (w_help + w_miss + w_harm))
             or (lift is not None and n_holdout >= 3 and n_applied >= 3 and lift < -0.10)
             or (n_applied >= 6 and w_help + w_miss + w_harm >= 0.50 and w_help < 0.50)
         )

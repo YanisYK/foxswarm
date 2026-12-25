@@ -452,7 +452,7 @@ _APP_EXTS = frozenset(
 )
 _TEST_PATH_RE = re.compile(r"(?:^|/)(?:tests?|__tests__|e2e|docs)/|\.(?:test|spec)\.[a-z]+$", re.I)
 _LAUNCH_STEPS = {
-    "expo": "bundle iOS AND Android with `npx expo export` into a temporary folder (exit 0) and capture a screen (web build or emulator) when possible",
+    "expo": "bundle iOS AND Android with `npx expo export` into a temporary folder (exit 0), then open the app (web version or emulator) and save a screenshot; if neither can open it, write opened=false: bundling alone never validates the app",
     "web": "start or build the site, open it in a headless browser, check zero page error, and save a screenshot",
     "electron": "start the app offscreen, check zero startup error, and save a screenshot",
     "godot": "run the project headless for a few seconds (exit 0, zero script error) and save a frame",
@@ -493,10 +493,67 @@ def _runnable_kind(folder):
     return "web" if has("index.html") else ""
 
 
-def find_runnable_target(work_dir, files_touched=None):
-    """Find the runnable app that owns the changed files (or the workspace itself).
+_BACKEND_DIRS = frozenset({"server", "backend", "scripts", "migrations", "prisma", "supabase", "db", "database", "tools"})
+_BACKEND_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".json"})
+_API_ROUTE_RE = re.compile(r"^(?:src/)?(?:app|pages)/api/", re.I)
+_GENERATED_DIRS = frozenset({"node_modules", "dist", "build", "out", "coverage", "__pycache__", "venv"})
 
-    Returns {"kind", "root", "files"} or None. Tests, docs and backend scripts need no launch.
+
+def _rel_path(path, base):
+    """Path relative to base with forward slashes, or '' when it lies outside base."""
+    try:
+        rel = os.path.relpath(path, base).replace("\\", "/")
+    except ValueError:
+        return ""
+    return "" if rel == ".." or rel.startswith("../") else rel
+
+
+def _expand_folder(folder):
+    """Every source file under a listed folder, without generated or hidden folders."""
+    found = []
+    for current, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d.lower() not in _GENERATED_DIRS and not d.startswith(".")]
+        found.extend(os.path.join(current, name) for name in files)
+    return found
+
+
+def _is_backend_only(path, root, kind):
+    """True for a server-side script of a packaged web or Expo app that its launch commands never run."""
+    if kind not in ("web", "expo") or os.path.splitext(path)[1].lower() not in _BACKEND_EXTS:
+        return False
+    pkg = _read_package(root)
+    if not pkg:
+        return False
+    rel = _rel_path(path, root)
+    top = rel.split("/")[0].lower() if "/" in rel else ""
+    if not (top in _BACKEND_DIRS or _API_ROUTE_RE.match(rel)):
+        return False
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    launch = " ".join(str(scripts.get(k) or "") for k in ("dev", "start", "build", "preview")).lower()
+    return not (top in _BACKEND_DIRS and re.search(rf"(?<![\w-]){re.escape(top)}[/\\]", launch))
+
+
+def _owning_app(start, base):
+    """Walk up from start to the nearest runnable app: (kind, root) or None."""
+    home = os.path.normcase(os.path.expanduser("~"))
+    folder = start
+    for _ in range(8):
+        if not folder or os.path.normcase(folder) == home:
+            return None
+        kind = _runnable_kind(folder)
+        if kind:
+            return kind, folder
+        parent = os.path.dirname(folder)
+        if parent == folder or os.path.normcase(folder) == os.path.normcase(base) or os.path.exists(os.path.join(folder, ".git")):
+            return None
+        folder = parent
+    return None
+
+
+def find_runnable_targets(work_dir, files_touched=None):
+    """Find every runnable app that owns a changed file (or the workspace itself).
+
+    Returns a list of {"kind", "root", "files", "base"}. Tests, docs and backend scripts need no launch.
     """
     base = os.path.abspath(work_dir) if work_dir else ""
     active = []
@@ -505,26 +562,34 @@ def find_runnable_target(work_dir, files_touched=None):
         if not text:
             continue
         full = os.path.abspath(text if os.path.isabs(text) else os.path.join(base, text))
-        rel = text.replace("\\", "/")
-        is_folder = rel.endswith("/") or os.path.isdir(full)
-        if not _TEST_PATH_RE.search(rel) and (is_folder or os.path.splitext(full)[1].lower() in _APP_EXTS):
-            active.append(os.path.join(full, "") if is_folder else full)
-    if files_touched is not None and not active:
-        return None
-    home = os.path.normcase(os.path.expanduser("~"))
-    for start in [os.path.dirname(p) for p in active] or [base]:
-        folder = start
-        for _ in range(8):
-            if not folder or os.path.normcase(folder) == home:
-                break
-            kind = _runnable_kind(folder)
-            if kind:
-                return {"kind": kind, "root": folder, "files": active}
-            parent = os.path.dirname(folder)
-            if parent == folder or os.path.normcase(folder) == os.path.normcase(base) or os.path.exists(os.path.join(folder, ".git")):
-                break
-            folder = parent
-    return None
+        planned_folder = text.replace("\\", "/").endswith("/") and not os.path.isdir(full)
+        for path in _expand_folder(full) if os.path.isdir(full) else [full]:
+            # Only folders inside the workspace count: a parent called docs/ exempts nothing.
+            rel = _rel_path(path, base) if base else ""
+            rel = (rel or path.replace("\\", "/")) + ("/" if planned_folder else "")
+            if not _TEST_PATH_RE.search(rel) and (planned_folder or os.path.splitext(path)[1].lower() in _APP_EXTS):
+                active.append(os.path.join(path, "") if planned_folder else path)
+    if files_touched is None:
+        app = _owning_app(base, base)
+        return [{"kind": app[0], "root": app[1], "files": [], "base": base}] if app else []
+    targets, owners = {}, {}
+    for path in active:
+        start = os.path.dirname(path)
+        if start not in owners:
+            owners[start] = _owning_app(start, base)
+        if not owners[start]:
+            continue
+        kind, root = owners[start]
+        if _is_backend_only(path, root, kind):
+            continue
+        target = targets.setdefault(os.path.normcase(root), {"kind": kind, "root": root, "files": [], "base": base})
+        target["files"].append(path)
+    return list(targets.values())
+
+
+def find_runnable_target(work_dir, files_touched=None):
+    """First runnable app that owns the changed files, or None."""
+    return next(iter(find_runnable_targets(work_dir, files_touched)), None)
 
 
 def launch_proof_rule(proof_path, kind=""):
@@ -534,12 +599,38 @@ def launch_proof_rule(proof_path, kind=""):
         "LAUNCH PROOF: if the changed files belong to a runnable app, site, game or extension, really start it AFTER your last edit "
         f"({steps}), silently and with a bounded timeout. Then write {proof_path} as JSON: "
         '{"kind", "command", "exit_code", "opened", "screenshot", "errors": [], "limits"}. '
+        'When you changed several apps, start each one and write {"proofs": [one object per app, each with its own "root" folder]}. '
         "`opened` is true only if you saw it run; `limits` states in one plain sentence what could not be tested (for example no real phone). "
         "Without it the Jury score is capped at 80/100."
     )
 
 
-def check_launch_proof(proof_path, target):
+def _select_proof(data, target, single):
+    """Pick the proof that belongs to this app; a proof without root is only clear when one app changed."""
+    entries = data if isinstance(data, list) else data.get("proofs") if isinstance(data, dict) and "proofs" in data else [data]
+    entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+    same = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
+    for entry in entries:
+        root = str(entry.get("root") or "").strip()
+        if root and same(os.path.join(target.get("base") or target["root"], root)) == same(target["root"]):
+            return entry
+    return entries[0] if single and len(entries) == 1 and not str(entries[0].get("root") or "").strip() else None
+
+
+def check_launch_proofs(proof_path, targets):
+    """Every changed app needs its own valid proof; the first failure decides."""
+    results = [check_launch_proof(proof_path, t, single=len(targets) == 1) for t in targets or []]
+    if len(results) < 2:
+        return results[0] if results else check_launch_proof(proof_path, None)
+    failed = [r for r in results if not r["ok"]]
+    out = dict(failed[0] if failed else results[0])
+    out["apps"] = results
+    if failed:
+        out["reason"] = "; ".join(f"{os.path.basename(r['root'])}: {r['reason']}" for r in failed)
+    return out
+
+
+def check_launch_proof(proof_path, target, single=True):
     """Validate the launch proof file against the runnable target (no token cost)."""
     if not target:
         return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
@@ -554,8 +645,9 @@ def check_launch_proof(proof_path, target):
     except ValueError:
         out["reason"] = "the launch proof file is not valid JSON"
         return out
-    if not isinstance(proof, dict):
-        out["reason"] = "the launch proof file is not a JSON object"
+    proof = _select_proof(proof, target, single)
+    if proof is None:
+        out["reason"] = f"no launch proof names this {target['kind']} app"
         return out
     out["limits"] = str(proof.get("limits") or "").strip()[:240]
     out["command"] = str(proof.get("command") or "").strip()[:240]
@@ -576,12 +668,16 @@ def check_launch_proof(proof_path, target):
         out["reason"] = f"the app reported an error at startup: {errors[0][:160]}"
     elif shot and not os.path.isfile(shot if os.path.isabs(shot) else os.path.join(target["root"], shot)):
         out["reason"] = "the launch screenshot does not exist on disk"
-    elif newest > proof_time + 5.0:
+    elif newest > proof_time:
         out["reason"] = "the code changed after the launch proof, so it must be started again"
-    elif not out["opened"] and not (target["kind"] == "expo" and out["limits"]):
-        out["reason"] = "the app was built but never seen running"
+    elif not out["opened"]:
+        out["reason"] = "the app builds but nobody saw it open"
+        if target["kind"] == "expo":
+            out["reason"] += ", so it must be tested on a phone"
     else:
         out["ok"] = True
+        if target["kind"] == "expo" and not out["limits"]:
+            out["limits"] = "a real phone."
     return out
 
 
@@ -591,6 +687,7 @@ def format_launch_line(result):
         return ""
     if not result["ok"]:
         return f"Launch proof: MISSING ({result['reason']})."
-    seen = "seen running" if result.get("opened") else "bundled without error, NOT seen running"
+    if result.get("apps"):
+        return " ".join(format_launch_line(r) for r in result["apps"])
     limits = f" Not tested: {result['limits']}" if result.get("limits") else ""
-    return f"Launch proof: {result['kind']} {seen} with `{result['command']}`.{limits}"
+    return f"Launch proof: {result['kind']} seen running with `{result['command']}`.{limits}"

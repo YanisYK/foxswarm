@@ -245,7 +245,7 @@ Judge scores are never trusted blindly; Python enforces deterministic penalties 
 | Minor Polish Deduction | Each genuine user-visible entry in `minor_polish_issues` | `-1 pt` each, max `-3 pts` (never triggers a hard cap) |
 | `proof_cap_80` | `requires_concrete_proof=True` and `concrete_proof_verified` is false/missing | Hard cap `80/100` + injected blocker |
 | `visual_proof_cap_80` | `require_visual_proof=True` and `0` verified visual artifacts on disk | Hard cap `80/100` + injected blocker |
-| `launch_proof_cap_80` | `require_launch_proof=True`, a runnable app, site, game, or extension was changed, and `runs/<run_id>/launch_proof.json` is missing, failed, or older than the last edit | Hard cap `80/100` + injected blocker |
+| `launch_proof_cap_80` | `require_launch_proof=True`, a runnable app, site, game, or extension was changed, and `runs/<run_id>/launch_proof.json` is missing, failed, older than the last edit, or does not cover every changed app. An Expo app that was only bundled also counts as missing | Hard cap `80/100` + injected blocker |
 | `benchmark_cap_80` | `strict_world_benchmark=True` and `world_benchmark_passed` is false/missing | Hard cap `80/100` + injected blocker |
 | `web_overflow_cap_80` | `strict_world_benchmark=True` and headless web probe detects `> 20px` horizontal overflow | Hard cap `80/100` + injected blocker |
 | `media_loudness_cap_80` | `strict_world_benchmark=True` and FFmpeg EBU R128 deviates `> 3.0 LU` from `-14.0 LUFS` (or `-inf`) | Hard cap `80/100` + injected blocker |
