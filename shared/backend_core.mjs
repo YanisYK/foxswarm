@@ -5713,6 +5713,22 @@ export function resolveRunsForConversation(rawConvId) {
   return [continuousEntry, ...runsWithTitle];
 }
 
+// Between two events a run may stay silent for as long as one agent is allowed to work:
+// the engine stops an agent after 50 min at most (45 min ceiling + 5 min grace).
+const RUN_IDLE_MS = 10 * 60 * 1000;
+const RUN_ABANDONED_MS = 60 * 60 * 1000;
+
+function hasUnfinishedAgent(events) {
+  const open = new Set();
+  for (const e of events) {
+    const key = e?.data?.agent_key;
+    if (!key) continue;
+    if (e.type === 'agent_started') open.add(key);
+    else if (e.type === 'agent_finished' || e.type === 'agent_stalled') open.delete(key);
+  }
+  return open.size > 0;
+}
+
 export function listRuns(preferredConvId = '') {
   const existingRoots = RUNS_DIRS.filter((d) => existsSync(d));
   if (existingRoots.length === 0) return [];
@@ -5803,6 +5819,7 @@ export function listRuns(preferredConvId = '') {
   }
 
   const runs = [];
+  const activeUntilByRun = new Map();
 
   for (const d of validDirs) {
     const full = d.full;
@@ -5849,7 +5866,9 @@ export function listRuns(preferredConvId = '') {
     const isCancelled = artifactCancelled || parentCancel.cancelled;
     const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
     const isPausedQuota = Boolean(quotaPause);
-    const isRunning = !isCancelled && !isDone && !isPausedQuota && Date.now() - mtimeMs < 10 * 60 * 1000;
+    const activeUntilMs = mtimeMs + (hasUnfinishedAgent(events) ? RUN_ABANDONED_MS : RUN_IDLE_MS);
+    const isRunning = !isCancelled && !isDone && !isPausedQuota && Date.now() < activeUntilMs;
+    if (isRunning) activeUntilByRun.set(d.name, activeUntilMs);
 
     const rawTask = extractReadableTask(d.name, startEv, state, latestPtr);
     const activeStudios = startEv.active_studios || state?.active_studios || [];
@@ -5925,7 +5944,7 @@ export function listRuns(preferredConvId = '') {
   let runningExpiresAt = 0;
   for (const r of runs) {
     if (r.status === 'running' && r.mtimeMs > 0) {
-      const exp = r.mtimeMs + 10 * 60 * 1000;
+      const exp = activeUntilByRun.get(r.run_id);
       if (!runningExpiresAt || exp < runningExpiresAt) runningExpiresAt = exp;
     }
   }
@@ -6142,11 +6161,24 @@ function phaseBucketOfAgent(ag) {
   return null;
 }
 
+/** Normalizes engine-reported token usage to { fresh, cached }, or null when nothing was measured. */
+export function normalizeAgentTokens(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const read = (key) => {
+    const n = Number(raw[key]);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  };
+  const fresh = read('input_tokens') + read('output_tokens');
+  const cached = read('cache_read_tokens');
+  return fresh || cached ? { fresh, cached } : null;
+}
+
 /**
  * Computes true wall-clock duration per FoxSwarm phase in chronological order
  * (Prep, Builders, Groups, Integrator, Jury, Improver) without summing parallel CPU durations.
  * Uses max(finished_at) - min(started_at) per phase, falling back to max(duration_s).
- * Returns [{ id, label, duration_s }] strictly for phases >= 1s.
+ * Returns [{ id, label, duration_s }] strictly for phases >= 1s, plus
+ * tokens: { fresh, cached, share_pct } on phases whose agents reported token usage.
  */
 export function computePhaseTimings(agents) {
   if (!Array.isArray(agents) || agents.length === 0) return [];
@@ -6156,7 +6188,7 @@ export function computePhaseTimings(agents) {
     if (!phaseId) continue;
     let b = buckets.get(phaseId);
     if (!b) {
-      b = { minStartMs: Infinity, maxFinishMs: -Infinity, maxDurS: 0 };
+      b = { minStartMs: Infinity, maxFinishMs: -Infinity, maxDurS: 0, fresh: 0, cached: 0 };
       buckets.set(phaseId, b);
     }
     const startMs = ag.started_at ? Date.parse(String(ag.started_at)) : NaN;
@@ -6171,8 +6203,13 @@ export function computePhaseTimings(agents) {
     if (Number.isFinite(dur) && dur > b.maxDurS) {
       b.maxDurS = dur;
     }
+    if (ag.tokens) {
+      b.fresh += ag.tokens.fresh;
+      b.cached += ag.tokens.cached;
+    }
   }
 
+  const freshTotal = [...buckets.values()].reduce((sum, b) => sum + b.fresh, 0);
   const out = [];
   for (const def of PHASE_TIMING_DEFS) {
     const b = buckets.get(def.id);
@@ -6188,6 +6225,9 @@ export function computePhaseTimings(agents) {
       id: def.id,
       label: def.label,
       duration_s: Math.round(rawSec),
+      ...(b.fresh > 0
+        ? { tokens: { fresh: b.fresh, cached: b.cached, share_pct: Math.round((100 * b.fresh) / freshTotal) } }
+        : {}),
     });
   }
   return out;
@@ -7762,6 +7802,7 @@ function buildRawRunSnapshot(runId) {
       existing.status = d.ok ? 'done' : 'error';
       existing.finished_at = ev.ts;
       existing.duration_s = d.duration_s ?? existing.duration_s;
+      existing.tokens = normalizeAgentTokens(d.tokens) || existing.tokens || null;
       existing.conversation_id = d.conversation_id || existing.conversation_id;
       existing.summary_fr = stripLongDashes(d.summary_fr || existing.summary_fr || '');
       const recAttemptsPayload = Number(d.stall_recovery_attempts || 0);
@@ -7813,6 +7854,7 @@ function buildRawRunSnapshot(runId) {
         started_at: state.updated_at || '',
         finished_at: state.updated_at || '',
         duration_s: c.duration_s ?? null,
+        tokens: normalizeAgentTokens(c.tokens),
         conversation_id: c.conversation_id || null,
         detail_fr: c.ok ? 'Completed successfully' : 'Isolated error',
         summary_fr: '',
@@ -8081,12 +8123,20 @@ function buildRawRunSnapshot(runId) {
   const quotaPause = !isCancelled && !isDone && !isFailed ? quotaPauseRaw : null;
   const isPausedQuota = Boolean(quotaPause);
 
-  if (isCancelled || isPausedQuota) {
+  // A run killed mid-flight (app closed, server restart) never writes a final event.
+  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK), statKeyMtime(cpK));
+  const lastSignMs = Math.max(mt, ...childTks.map((k) => statKeyMtime(k)));
+  const isAbandoned =
+    !isCancelled && !isDone && !isPausedQuota && lastSignMs > 0 && Date.now() - lastSignMs >= RUN_ABANDONED_MS;
+
+  if (isCancelled || isPausedQuota || isAbandoned) {
     for (const ag of agents) {
       if (ag.status === 'running') {
         ag.status = 'paused';
         ag.live_action_fr = '';
-        if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
+        if (isAbandoned) {
+          ag.detail_fr = 'Interrupted before finishing';
+        } else if (!ag.detail_fr || /^(Working|En cours)$/i.test(String(ag.detail_fr).trim())) {
           ag.detail_fr = isCancelled ? 'Stopped when run was cancelled' : 'Paused for quota reset';
         }
       }
@@ -8096,8 +8146,7 @@ function buildRawRunSnapshot(runId) {
   applyIntegratorRecovery(agents, { isDone, isFailed, isCancelled, isPausedQuota });
 
   const runningAgents = isCancelled || isPausedQuota ? [] : agents.filter((a) => a.status === 'running');
-  const mt = Math.max(statKeyMtime(stK), statKeyMtime(evK), statKeyMtime(cpK));
-  const recentlyActive = !isCancelled && !isDone && !isPausedQuota && mt > 0 && Date.now() - mt < 10 * 60 * 1000;
+  const recentlyActive = !isCancelled && !isDone && !isPausedQuota && mt > 0 && Date.now() - mt < RUN_IDLE_MS;
   const status = isCancelled
     ? 'cancelled'
     : isPausedQuota
@@ -8151,6 +8200,8 @@ function buildRawRunSnapshot(runId) {
     liveHeadlineFr = 'Run cancelled';
   } else if (isPausedQuota) {
     liveHeadlineFr = 'Paused for quota reset';
+  } else if (isAbandoned) {
+    liveHeadlineFr = 'Run interrupted';
   } else if (isFailed) {
     liveHeadlineFr = 'Run failed';
   } else if (isDone) {
@@ -8425,7 +8476,7 @@ function buildRawRunSnapshot(runId) {
         ),
         tasks.map((t) => `${t.id}:${t.status}:${t.recovered_by_integrator ? 1 : 0}:${t.mascot_key || ''}`),
         needsUserCount,
-        phase_timings.map((p) => `${p.id}:${p.duration_s}`),
+        phase_timings.map((p) => `${p.id}:${p.duration_s}:${p.tokens?.fresh ?? ''}`),
         latestVerdicts.map(
           (v) =>
             `${v.judge}:${v.mascot_key || ''}:${v.score}:${v.score_engineering ?? ''}:${v.score_design ?? ''}:${v.score_polish ?? ''}:${v.conversation_id || ''}`
@@ -8465,8 +8516,8 @@ function buildRawRunSnapshot(runId) {
   const artifactTks = artifactPaths.map((p) => statKey(p));
   let expiresAt = 0;
   if (status === 'running') {
-    if (runningAgents.length === 0 && mt > 0) {
-      expiresAt = mt + 10 * 60 * 1000;
+    if (mt > 0) {
+      expiresAt = runningAgents.length > 0 ? lastSignMs + RUN_ABANDONED_MS : mt + RUN_IDLE_MS;
     }
     if (hasUnmatchedAgents) {
       const brainRefreshAt = Date.now() + 2000;
@@ -9566,6 +9617,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       studio_id: 'apps_web_ui',
       status: 'done',
       duration_s: 24.3,
+      tokens: { fresh: 96000, cached: 540000 },
       step_count: 6,
       detail_fr: 'Sharpens brief and defines 3 competing tracks',
       summary_fr: 'Sharpened brief, 6 objective verification checks, 3 distinct tracks',
@@ -9590,6 +9642,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       studio_id: 'apps_web_ui',
       status: 'done',
       duration_s: 39.2,
+      tokens: { fresh: 412000, cached: 3600000 },
       step_count: 9,
       detail_fr: 'High-density 1px hairline grid and tabular numerals',
       summary_fr: 'Responsive 4-column layout + complete WCAG keyboard navigation',
@@ -9627,6 +9680,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       studio_id: 'apps_web_ui',
       status: phaseIdx === 1 ? 'pending' : phaseIdx === 2 ? 'running' : 'done',
       duration_s: phaseIdx >= 3 ? 51.4 : null,
+      tokens: phaseIdx >= 3 ? { fresh: 268000, cached: 2900000 } : null,
       step_count: phaseIdx >= 3 ? 14 : phaseIdx === 2 ? 7 : 0,
       live_action_fr: phaseIdx === 2 ? 'Capturing silent screenshot for visual QA (420px and 1440px)' : undefined,
       detail_fr: 'Fuses top breakthroughs across tracks and renders A/B variants silently',
@@ -9652,6 +9706,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       studio_id: 'code_strategy',
       status: phaseIdx < 3 ? 'pending' : phaseIdx === 3 ? 'running' : 'done',
       duration_s: phaseIdx === 4 ? 22.1 : null,
+      tokens: phaseIdx === 4 ? { fresh: 141000, cached: 1200000 } : null,
       step_count: phaseIdx === 4 ? 8 : phaseIdx === 3 ? 5 : 0,
       live_action_fr: phaseIdx === 3 ? 'Running automated test suite and verifying zero console errors' : undefined,
       detail_fr: 'Tests exit 0, zero leaked secrets, zero long dashes on disk',
@@ -9665,6 +9720,7 @@ export function buildDemoRunSnapshot(stepOverride = null) {
       studio_id: 'apps_web_ui',
       status: phaseIdx < 3 ? 'pending' : phaseIdx === 3 ? 'running' : 'done',
       duration_s: phaseIdx === 4 ? 26.8 : null,
+      tokens: phaseIdx === 4 ? { fresh: 156000, cached: 1400000 } : null,
       step_count: phaseIdx === 4 ? 6 : phaseIdx === 3 ? 3 : 0,
       live_action_fr: phaseIdx === 3 ? 'Inspecting 420px and 1440px captures against Apple / Linear bar' : undefined,
       detail_fr: 'Benchmarks against Apple / Linear and hunts down any visual defect',

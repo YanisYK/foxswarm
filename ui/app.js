@@ -1553,6 +1553,8 @@
                   : 'Done';
     const clkPart = agentClock(ag) ? ` · ${agentClock(ag)}` : '';
     const durPart = ag.duration_s ? ` · ${Math.round(ag.duration_s)}s` : '';
+    const tokCount = formatTokenCountShort(ag.tokens?.fresh);
+    const tokPart = tokCount ? ` · ${tokCount} tokens` : '';
     const rawErr = typeof ag.error === 'string' ? stripLongDashes(ag.error.trim()) : '';
     const errHtml = rawErr
       ? `<div class="drawer-error" role="note"><span class="drawer-error-label">Error</span><p class="drawer-error-text">${esc(rawErr)}</p></div>`
@@ -1560,7 +1562,7 @@
     const hasNative = Boolean(ag.conversation_id && window.ArenaBridge.canOpenNativeConversation());
     const footHtml = `
       <div class="drawer-foot">
-        <span class="tnum">${esc(statusLabel)}${esc(clkPart)}${esc(durPart)}</span>
+        <span class="tnum">${esc(statusLabel)}${esc(clkPart)}${esc(durPart)}${esc(tokPart)}</span>
         ${hasNative ? `<button type="button" class="row-link-btn" style="margin:0" data-open-native-agent="${esc(ag.conversation_id)}">Open chat</button>` : ''}
       </div>
     `;
@@ -2172,9 +2174,11 @@
     }
 
     if (remainingS <= 0) {
+      // Auto-resume fires within minutes; long past the target it was lost (app closed) and needs a manual resume.
+      const resumingSoon = autoResume && !(now - targetMs > 10 * 60 * 1000);
       return {
-        shortLabel: autoResume ? 'Soon' : 'Ready',
-        clockLabel: autoResume ? 'Resuming soon' : 'Quota window reached · Ready to resume',
+        shortLabel: resumingSoon ? 'Soon' : 'Ready',
+        clockLabel: resumingSoon ? 'Resuming soon' : 'Quota window reached · Ready to resume',
         remainingS: 0,
         targetClock,
       };
@@ -5609,6 +5613,28 @@
     return `${h}h ${String(m).padStart(2, '0')}m`;
   }
 
+  function formatTokenCountShort(count) {
+    const n = Number(count);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 1000) return String(Math.round(n));
+    if (n < 999500) return `${Math.round(n / 1000)}k`;
+    return `${(n / 1e6).toFixed(1)}M`;
+  }
+
+  function formatPhaseTokensHtml(phaseTimings) {
+    const measured = phaseTimings.filter((p) => p?.tokens?.fresh > 0);
+    if (measured.length === 0) return '';
+    const total = formatTokenCountShort(measured.reduce((sum, p) => sum + p.tokens.fresh, 0));
+    const itemsHtml = measured
+      .map((p) => {
+        const cached = formatTokenCountShort(p.tokens.cached);
+        const tip = `${formatTokenCountShort(p.tokens.fresh)} fresh tokens${cached ? `, ${cached} cached` : ''}`;
+        return `<span class="jq-timing-item" title="${esc(tip)}"><span class="jq-timing-lbl">${esc(p.label)}</span><span class="jq-timing-dur tnum">${esc(p.tokens.share_pct)}%</span></span>`;
+      })
+      .join('');
+    return `<span class="jq-tokens" role="group" aria-label="Token share per phase"><span class="jq-timing-item"><span class="jq-timing-lbl">Tokens</span><span class="jq-timing-dur tnum">${esc(total)}</span></span>${itemsHtml}</span>`;
+  }
+
   function formatPhaseTimingsHtml(phaseTimings) {
     if (!Array.isArray(phaseTimings) || phaseTimings.length === 0) return '';
     const valid = [];
@@ -5626,7 +5652,7 @@
           `<span class="jq-timing-item" data-phase="${esc(item.id)}"><span class="jq-timing-lbl">${esc(item.label)}</span><span class="jq-timing-dur tnum">${esc(item.dur)}</span></span>`
       )
       .join('');
-    return `<div class="jq-timings tnum" aria-label="Phase durations">${itemsHtml}</div>`;
+    return `<div class="jq-timings tnum" aria-label="Phase durations">${itemsHtml}${formatPhaseTokensHtml(phaseTimings)}</div>`;
   }
 
   function animateJuryScoreEl(el, nextScore, reducedMotion) {

@@ -153,6 +153,10 @@ cwd = arena_core.resolve_effective_work_dir(
     tracks=preplanned_tracks,
 )
 telemetry = arena_core.TelemetryTracker()
+try:
+    _tokens_used_fn = tokens_used
+except NameError:  # Harness builds without the tokens_used primitive
+    _tokens_used_fn = None
 
 requested_studios = args.get("studios", "auto")
 studio_profiles_path = args.get("studio_profiles_path") or arena_core.STUDIO_PROFILES_PATH
@@ -410,6 +414,7 @@ if resume_run_id:
             if not state.get(_rk) and _preloaded_resume_ckpt.get(_rk) is not None:
                 state[_rk] = _preloaded_resume_ckpt[_rk]
     run_id = resume_run_id
+    telemetry.seed_token_usage((state.get("telemetry") or {}).get("token_usage"))
     state["status"] = "running"
     state["paused_stage"] = ""
     state["quota_reason"] = ""
@@ -1049,6 +1054,7 @@ async def safe_run_agent(
             conv_id = getattr(a, "conversation_id", None)
             if conv_id:
                 last_conv_id = conv_id
+            _tokens = arena_core.read_token_usage(_tokens_used_fn, a)
             telemetry.record(
                 phase_name=phase_name,
                 role=role,
@@ -1060,6 +1066,7 @@ async def safe_run_agent(
                 type_name=active_type,
                 prompt_bytes=_prompt_bytes,
                 output_bytes=_estimate_payload_bytes(val),
+                tokens=_tokens,
             )
             summary_fr = ""
             if isinstance(val, dict):
@@ -1090,6 +1097,7 @@ async def safe_run_agent(
                     "ok": True,
                     "duration_s": dur,
                     "conversation_id": conv_id,
+                    **({"tokens": _tokens} if _tokens else {}),
                     "summary_fr": summary_fr,
                     **(
                         {
@@ -1413,6 +1421,7 @@ async def safe_call_stateful_agent(
             if pre_path:
                 initial_sig = arena_core.read_transcript_progress_signature(pre_path)
         turn_call = None
+        _tokens_before = arena_core.read_token_usage(_tokens_used_fn, handle)
         try:
             turn_call = handle(tagged_turn, schema)
             val = await await_with_stall_watchdog(
@@ -1435,6 +1444,7 @@ async def safe_call_stateful_agent(
                 or getattr(handle, "conversation_id", None)
                 or pre_cid
             )
+            _tokens = arena_core.read_token_usage(_tokens_used_fn, handle, baseline=_tokens_before)
             telemetry.record(
                 phase_name=phase_name,
                 role=role,
@@ -1445,6 +1455,7 @@ async def safe_call_stateful_agent(
                 conversation_id=conv_id,
                 prompt_bytes=_turn_bytes,
                 output_bytes=_estimate_payload_bytes(val),
+                tokens=_tokens,
             )
             summary_fr = (
                 arena_core.truncate_clean_boundary(
@@ -1464,6 +1475,7 @@ async def safe_call_stateful_agent(
                     "ok": True,
                     "duration_s": dur,
                     "conversation_id": conv_id,
+                    **({"tokens": _tokens} if _tokens else {}),
                     "summary_fr": summary_fr,
                     **({"judge_partial": judge_partial} if judge_partial else {}),
                 },
@@ -5579,6 +5591,9 @@ Constraints & Execution Rule
     }
 
     telemetry_summary = telemetry.summary()
+    token_usage = telemetry_summary["token_usage"]
+    if token_usage:
+        log(f"[TOKENS] {token_usage['line']}")
     result = {
         "engine_version": "foxswarm-1.0-adaptive",
         "status": final_status,
@@ -5632,6 +5647,7 @@ Constraints & Execution Rule
         "quota_wait_attempts": int(quota_wait_attempts),
         **({"run_ledger": _run_ledger.summary()} if _run_ledger is not None else {}),
         **({"diversity_check": _diversity_check} if isinstance(_diversity_check, dict) else {}),
+        **({"token_usage_line": token_usage["line"]} if token_usage else {}),
         "telemetry": telemetry_summary,
     }
     if final_approved and final_status == "done":
@@ -5717,6 +5733,9 @@ except _quota_exc_types() as q_exc:
     state["execution_mode"] = execution_mode
     state["effective_workspace"] = comp_workspace if "comp_workspace" in locals() else workspace_mode
     state["telemetry"] = telemetry.summary()
+    paused_token_line = state["telemetry"]["token_usage"].get("line", "")
+    if paused_token_line:
+        log(f"[TOKENS] {paused_token_line}")
     paused_ckpt = _persist_resume_checkpoint(
         status="paused_quota",
         paused_stage=paused_stage,
@@ -5736,6 +5755,8 @@ except _quota_exc_types() as q_exc:
     r_args_final = dict(paused_ckpt.get("resume_args") or _build_resume_args())
     r_args_final["resume_run_id"] = str(run_id)
     handoff["status"] = "paused_quota"
+    if paused_token_line:
+        handoff["token_usage_line"] = paused_token_line
     handoff["approved"] = False
     handoff["run_id"] = str(run_id)
     handoff["resume_run_id"] = str(run_id)

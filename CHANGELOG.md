@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Token Usage per Agent and Phase (`TelemetryTracker.token_usage`, `computePhaseTimings`)**: Reads the harness `tokens_used` primitive after each agent call and reports which phase spends the tokens: a `Tokens` row in the Jury card, a count in each agent's detail, a `[TOKENS]` log line, and `token_usage_line` in the final and `paused_quota` results. Resumed runs keep the totals from before the pause. Harness builds without `tokens_used` behave as before.
+- **Deeper, Not Bigger on Fast-Start (`SKILL.md`)**: Launch instructions now ask the Orchestrator to answer the Director's four sharpening questions itself when sharpened `tracks` skip Stage 1.
 - **Zero-Token Quota-Wait Auto-Resume & Reliable Checkpointing (PR #41, Issue #39)**: Added deterministic HTTP 429 / quota-exhaustion detection, `paused_quota` checkpointing (`resume_checkpoint.json` with SHA-256 track integrity verification), automatic resume on quota reset without burning tokens, anti-zombie stale-pause protection in `shared/backend_core.mjs`, monochrome `--warn` Dynamic Island / header pill countdown states in `ui/app.js` & `ui/styles.css`, and full Python + Node regression coverage.
 - **Global MCP App-Only Run Switcher (C3)**: Added a compact accessible popover listbox run switcher inside `#sessionTitle` strictly in full-screen Global MCP App mode (when `!isStrictConversationScope(convId)` and `runs.length > 1`), leaving the Sidecar right pane header untouched and preserving zero search bars across HTML/JS/CSS.
 - **UI Parity for Focused Mode, Failed Runs, Read-Only Jury Notes & 6-View Visual Switcher (H12, H5)**: Added Focused mode stage routing/badges (`execution_mode="focused"`), honest `status="failed"` header pills and escaped `ag.error` surfacing, collapsible Preflight summaries, post-run read-only Jury notes visibility after `jury_chat_open` closes, a 6-view visual render switcher (raising `final_render.items` cap to `6`), and explicit oversized-artifact error handling.
@@ -25,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Run Status After a Crash or a Long Silence (`listRuns`, `buildRunSnapshot`)**: A run killed mid-flight no longer shows as running forever: after 60 minutes without any sign of life it becomes `Run interrupted`. A run whose agent works silently for more than 10 minutes no longer drops to `paused` in the run list. Both views now share the same rule.
+- **Missed Auto-Resume Label (`formatQuotaResumeEta`)**: A quota pause more than 10 minutes past its resume time shows `Ready` instead of `Soon`.
+- **Slow and Flaky Watchdog Test (`test_69`)**: Disables the 300 s grace extension in the runaway-agent case. The test now takes about 4 seconds instead of 5 minutes.
 - **Security Hardening Across Backend, Sidecar, MCP & UI (H1-H4, M2)**:
   - **Conversation & Run Scoping (`H1`)**: Rejected foreign `convId` values not belonging to `runId` in `getAgentChat` / `/api/chat` and scoped native Sidecar `/api/run` to `defaultConvId`.
   - **Read-Only `GET /api/prefs` & Enforced CSRF Header (`H2`)**: Made `GET /api/prefs` strictly read-only, moved preference writes to `POST /api/prefs`, and enforced `X-FoxSwarm-CSRF: 1` across all standalone Sidecar `POST`/`DELETE` mutations and `ui/bridge_entry.mjs`.
