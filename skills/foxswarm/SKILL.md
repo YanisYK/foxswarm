@@ -43,12 +43,12 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 3. **Anti-Hang Watchdog, 0-Token Probes, Independent Jury & Automatic Rollback:**
    - Active stall watchdog monitors real transcript progress and sibling task logs (`../tasks/*.log`) and enforces per-agent/per-command timeouts; if a worker freezes silently, it cancels cleanly, retries once, or lets Lead Integrator take over the missing module without blocking peers.
    - Local silent preflight probes run with bounded process-tree timeouts to verify syntax/typecheck (Python/JSON/JS/TS/TOML/YAML), contract drift, diff digests, secrets, personal-path and dash hygiene, visual artifacts, optional headless Playwright web health, and optional FFmpeg `-14 LUFS` loudness at 0 token cost.
-   - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers).
+   - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers). **Launch proof:** a changed app, site, game or extension must be seen starting after the last edit (`runs/<run_id>/launch_proof.json`) or the score is capped at 80: never pass `require_launch_proof: False` or `require_visual_proof: False` on such work, and quote `launch_proof_line` in your reply so the user knows what was really opened and what was not.
    - Git tree checkpoints (and local file backups outside Git repos) guarantee automatic rollback on regressions and clean cancellation (`status: "cancelled"`).
 
 4. **Quota-Wait Auto-Resume, Exact Checkpointing & Zero-Config Auto-Discovery:**
    - On quota/rate limits (`RESOURCE_EXHAUSTED`, HTTP `429`), `quota_auto_resume=True` pauses cleanly without workspace rollback, writes atomic `arena_state.json` + `resume_checkpoint.json` (with SHA-256 track digests), and waits in 0-token cancellable `5s` slices (up to `quota_max_wait_minutes=330`, `quota_max_wait_cycles=3`). Resuming via `resume_run_id` skips verified `tracks/track_X.md` outputs; when waiting is disabled or capped, `status: "paused_quota"` returns `schedule_tool_call` for native `schedule` handoff, and `scripts/foxswarm_resume.py` offers `--list-paused`, `--status`, `--export-args`, and `--wait`.
-   - Dynamically discovers installed skills (global, plugins, project-local) and MCP servers with zero hardcoded paths or mandatory external dependencies.
+   - Dynamically discovers installed skills (global, plugins, project-local) and MCP servers with zero hardcoded paths or mandatory external dependencies. **A Toolkit per Agent (No Ceiling):** The engine compares EVERY installed skill and MCP server with each track and tells each sub-agent which ones to read in full and apply before building (full list in `runs/<run_id>/toolkit.md`). Name the best ones yourself in each track's `skills` and `tools` (several per track, different tracks get different ones): your picks are always kept and the engine completes them. Never tell sub-agents to skip skills.
 
 ## Standard Launch (`run_workflow`)
 
@@ -63,7 +63,7 @@ run_workflow(
         "task": "<complete request>",
         "goal_title": "<4 to 8 word reformulated goal>",
         "goal_subtitle": "<1 crisp line <= 14 words>",
-        "studios": "auto",               # video_motion, 3d_webgl, games, apps_web_ui, ai_visuals_brand, code_strategy
+        "studios": "auto",               # video_motion, 3d_webgl, games, apps_web_ui, ai_visuals_brand, code_strategy, documents_research
         "execution_mode": "auto",        # "focused" (1 Specialist + 2 Judges) for tiny tweaks; "auto" on multi-file (never force "compete")
         "apply_to_workspace": True,      # True on any real file/code workspace
         "requires_concrete_proof": True, # enforces verified proof
@@ -75,8 +75,8 @@ run_workflow(
         "use_trajectory": True,          # recent conversation context + live follow-ups
         "model": "inherit",              # flagship model across all stages
         # Focused Fast-Start (1 Specialist + 2 Judges): "execution_mode": "focused", "judges_count": 2, "skip_grounding": "auto",
-        # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "..."}], "must_haves": ["..."], "verification_checks": ["node --test ..."],
-        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "..."}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
+        # "tracks": [{"name": "Focused Polish", "strategy": "...", "owned_scope": "ui/styles.css", "deliverable_contract": "...", "skills": ["impeccable", "webapp-testing"], "tools": ["chrome-devtools"]}], "must_haves": ["..."], "verification_checks": ["node --test ..."],
+        # Multi-Track Fast-Start (>= 2 disjoint tracks): "tracks": [{"name": "API", "strategy": "...", "owned_scope": "api/", "do_not_touch": "ui/", "deliverable_contract": "...", "skills": ["..."], "tools": ["..."]}, ...], "shared_contracts": [{"contract": "...", "why": "..."}], "look_dev": "...",
         # Quota Auto-Resume & Checkpoint Resume: "quota_auto_resume": True, "quota_max_wait_minutes": 330, "quota_max_wait_cycles": 3, "resume_run_id": "<paused_run_id>",
     },
 )

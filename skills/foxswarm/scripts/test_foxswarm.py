@@ -3040,7 +3040,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 l_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_2_synth"))
                 j_call = next(c for c in r_git14["calls"] if c["key"].startswith("stage_3_r1_judge"))
                 for c in (w_call, l_call, j_call):
-                    self.assertIn("skip skills_index.md, SKILL.md", c["prompt"])
+                    self.assertNotIn("skip skills_index.md, SKILL.md", c["prompt"])
                     self.assertIn("update_steps/update_focus", c["prompt"])
                     self.assertIn("Local runtimes (use directly, skip hunting):", c["prompt"])
                     self.assertLessEqual(c["prompt_bytes"], 8192)

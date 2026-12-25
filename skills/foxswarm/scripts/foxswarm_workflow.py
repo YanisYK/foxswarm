@@ -1677,6 +1677,7 @@ def _build_resume_args():
         "backup_safety": backup_safety,
         "save_memory": save_memory,
         "requires_concrete_proof": requires_concrete_proof,
+        **({"require_launch_proof": bool(args.get("require_launch_proof"))} if "require_launch_proof" in args else {}),
         "require_visual_proof": require_visual_proof,
         "strict_world_benchmark": strict_world_benchmark,
         "checkpoint_enabled": checkpoint_enabled,
@@ -2135,6 +2136,43 @@ best_git_tree = state.get("best_git_tree") or None
 best_git_files = set(state.get("best_git_files") or ())
 _harness_guards_mod = _load_sibling_module("foxswarm_harness_guards")
 _lesson_attr_mod = _load_sibling_module("foxswarm_lesson_attribution")
+_toolkit_mod = _load_sibling_module("foxswarm_toolkit")
+
+
+def _workspace_stack_text():
+    """Names of the stacks really present in the workspace (they steer skill matching)."""
+    facts = workspace_facts if isinstance(workspace_facts, dict) else {}
+    deps = set(facts.get("package_json_deps") or ())
+    entries = set(facts.get("entries") or ())
+    known = {"expo": "expo react native mobile", "react-native": "react native", "next": "nextjs", "three": "threejs webgl 3d",
+             "@react-three/fiber": "threejs r3f", "remotion": "remotion video", "gsap": "gsap", "electron": "electron", "hyperframes": "hyperframes video"}
+    words = [text for dep, text in known.items() if dep in deps]
+    if "project.godot" in entries:
+        words.append("godot gdscript game")
+    return " ".join(words)
+
+
+_skill_index = _tool_index = None
+toolkit_catalog_path = ""
+_stack_text = _workspace_stack_text()
+if _toolkit_mod is not None:
+    _skill_index = _toolkit_mod.build_skill_index(workspace_facts.get("installed_skills"), arena_core.SKILLS_ROOT)
+    _tool_index = _toolkit_mod.build_tool_index(workspace_facts.get("installed_mcps"), studio_blend)
+    _skill_index = _skill_index if _skill_index["docs"] else None
+    _tool_index = _tool_index if _tool_index["docs"] else None
+require_launch_proof = bool(_toolkit_mod is not None and args.get("require_launch_proof", requires_concrete_proof and apply_to_workspace))
+launch_proof_path = os.path.join(run_dir, "launch_proof.json")
+launch_rule = ""
+launch_check = {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
+best_launch_check = state.get("best_launch_check")  # belongs to the kept champion, not to the last candidate
+
+
+def _check_launch(candidate):
+    """Launch proof verdict for the files the candidate really changed."""
+    if not require_launch_proof:
+        return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
+    touched = (candidate.get("files_touched") if isinstance(candidate, dict) else None) or []
+    return _toolkit_mod.check_launch_proofs(launch_proof_path, _toolkit_mod.find_runnable_targets(cwd, touched))
 _run_ledger = (
     _harness_guards_mod.RunLedger()
     if (
@@ -2287,6 +2325,8 @@ try:
                         "owned_scope": {"type": "string"},
                         "do_not_touch": {"type": "string"},
                         "deliverable_contract": {"type": "string"},
+                        "skills": {"type": "array", "items": {"type": "string"}},
+                        "tools": {"type": "array", "items": {"type": "string"}},
                     },
                     "required": ["name", "strategy"],
                 },
@@ -2377,8 +2417,13 @@ try:
             studio_rules_text = arena_core.render_studio_rules_text(studio_rules_brief)
             _skills_idx_plain = arena_core._strip_raw_md_symbols(filtered_skills_index) if filtered_skills_index else "- (none installed yet; rely on built-in studio rubrics)"
             _past_lessons_plain = arena_core._strip_raw_md_symbols(past_lessons) if past_lessons else "- (none)"
+            _mission_kit = (
+                _toolkit_mod.match_skills(_skill_index, {"name": arg_goal_title, "strategy": raw_task}, "", _stack_text, studio_blend)
+                if _skill_index
+                else {"assigned": []}
+            )
             _recommended_skill_lines = arena_core.resolve_skill_paths_for_prompt(
-                studio_blend["mandatory_local_skills"],
+                [d["folder"] for d in _mission_kit["assigned"]] or studio_blend["mandatory_local_skills"],
                 workspace_facts.get("installed_skills"),
             )
             _studio_mcp_line = (
@@ -2404,7 +2449,7 @@ Detected Environment
 - Execution mode context: requested={requested_execution_mode}, preliminary={execution_mode}, apply_to_workspace={apply_to_workspace}, git_enabled={git_enabled}
 {repo_accel["context_block"] if repo_accel.get("context_block") else ""}
 Recommended Studio Skills
-Read ONLY the 2 to 4 highest-impact SKILL.md files below via read_file (exact discovered paths):
+Read the SKILL.md files below that shape scoping decisions, in one batched read_file (exact discovered paths):
 {arena_core.format_markdown_bullets(_recommended_skill_lines)}
 
 Installed Skills Index (Filtered)
@@ -2425,6 +2470,7 @@ Scoping Instructions
 2. Synthesize a dense look_dev_and_anti_slop (palette/tone/craft/audience + banned cliches): RAW USER REQUEST always takes absolute precedence; when the user does not lock a specific aesthetic, anchor Look-Dev in current flagship studio aesthetics (Apple, Google, Linear, Pixar, Awwwards SOTD) rather than dated templates. Also synthesize skills_playbook (max 15 crisp actionable rules).
 3. Define verifiable must_haves (max 8) and concrete objective verification_checks (max 6, including mandatory visual PNG/capture inspection whenever producing visual UI, video, 3D, game, or brand assets).
 {scaling_rule}
+   For EVERY angle also fill `skills` (every installed skill from the index that raises the quality of THAT track, no ceiling) and `tools` (MCP servers it should use). Different tracks get different skills.
 5. Set optional execution_mode to "parallel_builders" ONLY when apply_to_workspace=True and disjoint modules (or >= 8 specialists) can be coded and tested independently in parallel, and declare 3 to 8 concrete cross-module interface/type/API/file-boundary contracts in shared_contracts as {{"contract": "...", "why": "..."}} entries pinning EXACT shared DOM IDs, CSS state classes (e.g. .is-current, .is-expanded), exported function names, and JSON keys, each paired with a short optional "why" rationale explaining the intentional boundary so workers never refactor it away or "clean up" deliberate isolation; set "focused" when designing 1 single-specialist track; otherwise set "compete" and shared_contracts: [].
 6. Populate concise goal_title (4 to 8 words reformulating the core goal cleanly, never echoing file paths or prefixes) and goal_subtitle (1 crisp line <= 14 words summarizing scope/outcome).
 7. Strictly ZERO em-dashes or en-dashes. Write concise, crystal-clear English (preserving any target language explicitly requested in User Request). Do NOT use raw Markdown hashes (#, ##) or ** bold wrappers in fields.
@@ -2528,7 +2574,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 da_list = [dict(a) for a in (director_pack.get("angles") or []) if isinstance(a, dict)]
                 da_map = {arena_core.normalize_text(a.get("name") or ""): a for a in da_list if a.get("name")}
                 merged = [
-                    {"name": da.get("name") or p["name"], "strategy": da.get("strategy") or p["strategy"], "owned_scope": p.get("owned_scope") or da.get("owned_scope") or "", "do_not_touch": p.get("do_not_touch") or da.get("do_not_touch") or "", "deliverable_contract": da.get("deliverable_contract") or p.get("deliverable_contract") or ""}
+                    {"name": da.get("name") or p["name"], "strategy": da.get("strategy") or p["strategy"], "owned_scope": p.get("owned_scope") or da.get("owned_scope") or "", "do_not_touch": p.get("do_not_touch") or da.get("do_not_touch") or "", "deliverable_contract": da.get("deliverable_contract") or p.get("deliverable_contract") or "", **{k: list(p.get(k) or []) + list(da.get(k) or []) for k in ("skills", "tools") if p.get(k) or da.get(k)}}
                     for i, p in enumerate(preplanned_tracks)
                     for da in [da_map.get(arena_core.normalize_text(p.get("name") or "")) or (da_list[i] if i < len(da_list) else {})]
                 ]
@@ -2774,16 +2820,49 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     compact_contracts_block = f"\n{_compact_contracts_text}\n" if _compact_contracts_text else ""
     inline_req_block = f"\nMust-Haves\n{must_haves_inline_md}\n\nVerification Checks\n{verification_checks_inline_md}\n"
     opt_brief_line = f"- Optional deep reference (skip unless needed): {brief_file_path}"
-    speed_rule_worker = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules inline here) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
-    speed_rule_focused = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; NEVER read or edit do_not_touch files; batch read_file; NO scratch clones; run verification tests, lint, and silent QA ONCE in 1-2 combined commands with explicit bounded timeouts."
-    speed_rule_semi = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; read-only synthesis only (do NOT edit files or run builds/tests); batch read_file on every listed track file."
-    speed_rule_lead = "- Speed & Anti-Hang: Stage 0/1 already ran Skills Router (rules/contracts inline) -> skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; inspect ONLY edited line ranges and cross-module glue (never re-read whole untouched files); batch read_file; combine final syntax/build/tests/hygiene into 1-2 shell commands ONCE with explicit bounded timeouts."
-    speed_rule_judge = "Stage 0/1 rules/criteria are inline; skip skills_index.md, SKILL.md, and brief.md unless blocked; skip update_steps/update_focus churn; audit from 0-token preflight probes, Changed Lines Digest/diff file, and PNG read_file first (only open full source files on suspicious lines); NEVER re-run heavy builds/tests/renders; keep every check bounded."
+    speed_rule_worker = "- Speed & Anti-Hang: read the Toolkit skills listed in this brief in full first, then skip skills_index.md and brief.md unless you need more; skip update_steps/update_focus churn; NEVER read do_not_touch files or run full/VM/Playwright test harnesses inside Stage 2 (1 fast syntax check only; Lead runs full tests and Playwright ONCE); batch read_file; NO scratch clones; put explicit bounded timeouts on every command."
+    speed_rule_focused = "- Speed & Anti-Hang: read the Toolkit skills listed in this brief in full first, then skip skills_index.md and brief.md unless you need more; skip update_steps/update_focus churn; NEVER read or edit do_not_touch files; batch read_file; NO scratch clones; run verification tests, lint, and silent QA ONCE in 1-2 combined commands with explicit bounded timeouts."
+    speed_rule_semi = "- Speed & Anti-Hang: rules and contracts are inline; open a SKILL.md or brief.md only when it settles a conflict; skip update_steps/update_focus churn; read-only synthesis only (do NOT edit files or run builds/tests); batch read_file on every listed track file."
+    speed_rule_lead = "- Speed & Anti-Hang: read the Toolkit skills listed in this brief in full first, then skip skills_index.md and brief.md unless you need more; skip update_steps/update_focus churn; inspect ONLY edited line ranges and cross-module glue (never re-read whole untouched files); batch read_file; combine final syntax/build/tests/hygiene into 1-2 shell commands ONCE with explicit bounded timeouts."
+    speed_rule_judge = "Rules and criteria are inline; open a Toolkit skill when it defines the craft you judge, skip brief.md unless needed; skip update_steps/update_focus churn; audit from 0-token preflight probes, Changed Lines Digest/diff file, and PNG read_file first (only open full source files on suspicious lines); NEVER re-run heavy builds/tests/renders; keep every check bounded."
     goal_line = (
         f"{effective_goal_title} ({effective_goal_subtitle})"
         if (effective_goal_title and effective_goal_subtitle)
         else (effective_goal_title or arena_core.truncate_clean_boundary(task_plain, 140))
     )
+    track_kits = []
+    lead_kit_block = judge_kit_block = ""
+    if require_launch_proof:
+        _scope_paths = [tok for a in angles for tok in arena_core._split_scope_tokens(a.get("owned_scope"))]
+        _run_target = _toolkit_mod.find_runnable_target(cwd, _scope_paths) or _toolkit_mod.find_runnable_target(cwd)
+        if _run_target or set(active_studios) & {"apps_web_ui", "games", "3d_webgl"}:
+            launch_rule = _toolkit_mod.launch_proof_rule(launch_proof_path, (_run_target or {}).get("kind", ""))
+    _stack_text = _workspace_stack_text()
+    if _skill_index or _tool_index:
+        track_kits = _toolkit_mod.assign_toolkits(angles, _skill_index, _tool_index, task_plain, _stack_text, studio_blend)
+        _unknown_skills = arena_core._dedupe_str_list([n for k in track_kits for n in k["unknown"]])
+        if _unknown_skills:
+            log(f"[TOOLKIT] Requested skill(s) not installed, ignored: {', '.join(_unknown_skills[:8])}")
+        toolkit_catalog_path = os.path.join(run_dir, "toolkit.md")
+        try:
+            with open(toolkit_catalog_path, "w", encoding="utf-8", newline="\n") as _tk_f:
+                _tk_f.write(_toolkit_mod.build_catalog(angles, track_kits, _skill_index, _tool_index))
+        except OSError:
+            toolkit_catalog_path = ""
+        _merged_kit = _toolkit_mod.merge_toolkits(track_kits)
+        _lead_view = {**_merged_kit, "assigned": _merged_kit["assigned"][:12], "extra": _merged_kit["assigned"][12:]}
+        lead_kit_block = "\n" + _toolkit_mod.format_toolkit_block(_lead_view, arena_core.SKILLS_ROOT, toolkit_catalog_path, role="lead") + "\n"
+        judge_kit_block = "\n" + _toolkit_mod.format_toolkit_block(_lead_view, arena_core.SKILLS_ROOT, toolkit_catalog_path, role="judge") + "\n"
+        if _merged_kit["assigned"]:
+            _installed = {str(d[k]).lower() for d in (_skill_index or {}).get("docs", []) for k in ("name", "folder")}
+            _chosen = [n for n in _toolkit_mod.normalize_names(director_pack.get("selected_skills")) if n.lower() in _installed]
+            director_pack["selected_skills"] = arena_core._dedupe_str_list(_chosen + [d["name"] for d in _merged_kit["assigned"]])
+        if _merged_kit["tools"]:
+            _enabled = {str(d["name"]).lower() for d in (_tool_index or {}).get("docs", [])}
+            _chosen = [n for n in _toolkit_mod.normalize_names(director_pack.get("selected_mcp_servers")) if n.lower() in _enabled]
+            director_pack["selected_mcp_servers"] = arena_core._dedupe_str_list(_chosen + [t["server"] for t in _merged_kit["tools"]])
+        for _tk_angle, _tk_kit in zip(angles, track_kits):
+            log(f"[TOOLKIT] {_tk_angle.get('name')}: {', '.join(d['name'] for d in _tk_kit['assigned']) or 'no matching skill'}")
     active_studios_line = ", ".join(active_studios) or "general"
     selected_skills_line = ", ".join(director_pack.get("selected_skills") or []) or "(none)"
     look_dev_brief = arena_core.truncate_clean_boundary(look_dev_plain, 360)
@@ -3051,6 +3130,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             "key_decisions": {"type": "array", "items": {"type": "string"}},
             "solution": {"type": "string"},
             "strengths": {"type": "array", "items": {"type": "string"}},
+            "skills_applied": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["angle_name", "summary", "key_decisions", "solution", "strengths"],
     }
@@ -3076,6 +3156,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                 },
             },
             "self_checks_run": {"type": "array", "items": {"type": "string"}},
+            "skills_applied": {"type": "array", "items": {"type": "string"}},
         },
         "required": [
             "summary",
@@ -3195,7 +3276,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             _cand_rec = arena_core.read_track_output_candidate(_t_rec.get("file_path"), meta=_t_rec)
             if is_focused_single and _t_idx == 1 and isinstance(state.get("focused_completed_candidate"), dict):
                 _fc = dict(state["focused_completed_candidate"])
-                for _fk in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+                for _fk in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run", "skills_applied"):
                     if _fk in _fc and _fc[_fk] is not None:
                         _cand_rec[_fk] = _fc[_fk]
                 if _fc.get("solution"):
@@ -3223,6 +3304,8 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
             if require_visual_proof
             else "Put any generated image/video/SVG/PDF preview paths in `rendered_artifacts` (or [] if pure text/code)."
         )
+        if launch_rule:
+            visual_artifact_rule += f"\n- {launch_rule}"
         if enable_visual_ab:
             os.makedirs(visual_ab_dir, exist_ok=True)
             visual_ab_rule = (
@@ -3345,6 +3428,7 @@ Constraints & Isolation
                 "name": ang_name,
                 "owned_scope": arena_core._strip_raw_md_symbols((ang_obj.get("owned_scope") if isinstance(ang_obj, dict) else "") or ""),
                 "rel_path": rel_p,
+                "skills_applied": list((cand_val.get("skills_applied") if isinstance(cand_val, dict) else None) or []),
                 "sha256": sha256_hex,
                 "size_bytes": int(size_bytes),
                 "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -3517,6 +3601,10 @@ Constraints & Isolation
                     if is_focused_single
                     else "- Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly."
                 )
+                kit_block = ""
+                if track_kits and 1 <= track_idx <= len(track_kits):
+                    _kit_txt = _toolkit_mod.format_toolkit_block(track_kits[track_idx - 1], arena_core.SKILLS_ROOT, toolkit_catalog_path)
+                    kit_block = f"{_kit_txt}\n\n" if _kit_txt else ""
                 write_why = (
                     "BECAUSE concise, concrete reporting speeds independent Jury verification."
                     if is_focused_single
@@ -3533,7 +3621,7 @@ Assignment
 - Do not touch: {do_not_touch}
 {opt_brief_line}
 
-{worker_workspace_block}
+{kit_block}{worker_workspace_block}
 Deliverable Contract
 {deliverable_contract}
 {focused_req_block}{scoped_contracts_block}{focused_proof_block}
@@ -4153,7 +4241,7 @@ Execution Mandate
 - Visual A/B: {visual_ab_rule}
 {video_fast_line}
 - Look-Dev bar: {look_dev_brief}
-{inline_req_block}{worker_workspace_block}{compact_contracts_block}{smart_memory_lead_block}{missing_tracks_block}
+{lead_kit_block}{inline_req_block}{worker_workspace_block}{compact_contracts_block}{smart_memory_lead_block}{missing_tracks_block}
 {track_files_heading} ({len(current_track_entries)} Files, Read Every File via read_file)
 {lead_track_index}
 
@@ -4398,7 +4486,7 @@ Choose the strongest pixel direction (return only its variant ID, such as A or B
 
     tech_judge_system_prompt = f"""Role: Engineering & Proof Judge (FoxSwarm)
 
-Fast read-only technical audit across all rounds (1 to 2 min max). Rely on unforgeable 0-token local preflight probes, git diff, and targeted file reads. NEVER re-run heavy multi-minute full network scans, full builds, or full video renders.
+Focused read-only technical audit across all rounds: take the time to open every risky change. Rely on unforgeable 0-token local preflight probes, git diff, and targeted file reads. NEVER re-run heavy multi-minute full network scans, full builds, or full video renders.
 
 Mandate
 - Goal: {goal_line}
@@ -4699,6 +4787,11 @@ Constraints
             )
         )
 
+        launch_check = _check_launch(current_candidate)
+        launch_line = ""
+        if launch_check["required"]:
+            launch_line = f"- {_toolkit_mod.format_launch_line(launch_check)}\n"
+            log(f"[LAUNCH] {_toolkit_mod.format_launch_line(launch_check)}")
         preflight_md = arena_core.format_preflight_markdown(preflight)
         champ_file_path = arena_core.write_champion_deliverable_file(
             run_id,
@@ -4742,7 +4835,7 @@ Constraints
         if judges_count == 1:
             combined_prompt = f"""Role: Full Jury Judge (Round {round_idx}/{effective_max_rounds})
 
-Fast read-only audit of proofs and world benchmark (1 to 2 min max). Rely on 0-token local preflight probes and targeted file/image reads. NEVER re-run heavy multi-minute scans, full builds, or full video renders.
+Focused read-only audit of proofs and world benchmark: take the time to open every rendered proof and risky change. Rely on 0-token local preflight probes and targeted file/image reads. NEVER re-run heavy multi-minute scans, full builds, or full video renders.
 
 Audit Mandate
 - Goal: {goal_line}
@@ -4754,7 +4847,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict concrete proof required: {requires_concrete_proof} (unverified -> auto-capped 80/100); strict world benchmark: {strict_world_benchmark}.
 - Animation & opportunistic probes: Never approve if animation_quality.low_fps_hits is non-empty; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{judge_followup_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
+{launch_line}{judge_kit_block}{inline_req_block}{judge_followup_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -4794,7 +4887,7 @@ Scoring Rules & Constraints
 
 {delta_note}
 {opt_brief_line}
-{judge_followup_block}{judge_jury_notes_block}{backstage_visual_diff_block}
+{launch_line}{judge_followup_block}{judge_jury_notes_block}{backstage_visual_diff_block}
 {preflight_md}
 {candidate_md}
 
@@ -4805,7 +4898,7 @@ Scoring Rules
 
             bench_prompt = f"""Role: World Benchmark Judge (Round {round_idx}/{effective_max_rounds})
 
-Fresh-eyes fast read-only audit (1 to 2 min max). {speed_rule_judge}
+Fresh-eyes read-only audit: take the time to open every rendered proof at full size. {speed_rule_judge}
 
 Audit Mandate
 - Goal: {goal_line}
@@ -4815,7 +4908,7 @@ Audit Mandate
 - Visual & probe rule: {vis_inspect_rule}
 - Strict world benchmark required: {strict_world_benchmark}; set concrete_proof_verified: true when local preflight probes, self-checks, and required visual artifacts are clean on disk.
 - Animation & opportunistic probes: Any choppy low-frame slideshow (< 20 frames or < 15 fps) on an animation/mascot/video request is a hard blocker; check active web/media probes below (ignore skipped ones).
-{inline_req_block}{judge_followup_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
+{launch_line}{judge_kit_block}{inline_req_block}{judge_followup_block}{judge_jury_notes_block}{ab_judge_md}{backstage_visual_diff_block}{worker_workspace_block}{compact_contracts_block}
 {preflight_md}
 {candidate_md}
 
@@ -4972,6 +5065,7 @@ Scoring Rules & Constraints
             web_probe=preflight.get("web_probe"),
             media_probe=preflight.get("media_probe"),
             contract_drift=preflight.get("contract_drift"),
+            launch_proof=launch_check,
         )
         ranking = arena_core.compute_round_ranking(verdicts)
         telemetry.record_round_caps(ranking)
@@ -4995,6 +5089,7 @@ Scoring Rules & Constraints
             best_min_score = ranking["min_score"]
             best_avg_score = ranking["avg_score"]
             best_champion = current_candidate
+            best_launch_check = launch_check
             best_verdicts = verdicts
             best_ranking = ranking
             best_preflight = preflight
@@ -5106,6 +5201,7 @@ Scoring Rules & Constraints
         state["phase_completed"] = f"stage_3_round_{round_idx}"
         state["stage_3_completed_rounds"] = round_idx
         state["best_champion"] = best_champion
+        state["best_launch_check"] = best_launch_check
         state["best_rank_tuple"] = list(best_rank_tuple)
         state["best_min_score"] = best_min_score
         state["best_avg_score"] = best_avg_score
@@ -5299,6 +5395,8 @@ Scoring Rules & Constraints
             )
         else:
             imp_vision_rule = ""
+        if launch_rule or launch_check["required"]:
+            imp_vision_rule += f"{_toolkit_mod.launch_proof_rule(launch_proof_path, launch_check['kind'])}\n"
 
         ab_block = (
             f"\nVisual A/B Decision to Honor\n- Winner: {ab_visual_decision.get('winner_label', '?')} ({ab_visual_decision.get('winner_artifact_path', '')})\n- Rationale: {arena_core.truncate_clean_boundary(ab_visual_decision.get('visual_rationale_fr', ''), 200)}\n"
@@ -5364,7 +5462,7 @@ Mission & Project Dossier
 - Goal: {goal_line}
 - Look-Dev bar: {look_dev_brief}
 {opt_brief_line}{imp_scope_lines}
-{inline_req_block}{ab_block}{worker_workspace_block}{compact_contracts_block}
+{lead_kit_block}{inline_req_block}{ab_block}{worker_workspace_block}{compact_contracts_block}
 {best_champ_md}
 
 Constraints & Execution Rule
@@ -5624,6 +5722,19 @@ Constraints & Execution Rule
         "judges_panel_size": judges_count,
         "skills_used": director_pack.get("selected_skills", []),
         "mcp_servers_used": director_pack.get("selected_mcp_servers", []),
+        "skills_by_agent": [
+            {
+                "track": str(a.get("name") or ""),
+                "assigned": [d["name"] for d in k["assigned"]],
+                "applied": _toolkit_mod.normalize_names((_completed_candidates_by_idx.get(i) or {}).get("skills_applied")),
+            }
+            for i, (a, k) in enumerate(zip(angles, track_kits), start=1)
+        ],
+        **(
+            {"launch_proof": _final_launch, "launch_proof_line": _toolkit_mod.format_launch_line(_final_launch)}
+            if (_final_launch := best_launch_check or launch_check)["required"]
+            else {}
+        ),
         "grounding_enabled": enable_grounding,
         "grounding_sources_count": len(grounding_dossier.get("verified_references", [])),
         "git_safety_active": git_enabled,

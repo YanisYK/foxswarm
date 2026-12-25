@@ -47,6 +47,11 @@ class TestLessonAttribution(unittest.TestCase):
                 la.record_outcome(tmp, lid, cohort="applied", error_recurred=False, regression=False, isolated=True, outcome_class="prevented")
             st = la.rebuild_store(tmp)
             self.assertEqual(st["lessons"][0]["status"], "active")
+            # A helpful lesson left unused for a long time is never treated as harmful.
+            evs = la._read_events(os.path.join(tmp, la.EVENTS_FILENAME))
+            for idle in (43, 100, 400):
+                _, later = la._derive_state(evs, as_of_seq=evs[-1]["seq"] + idle)
+                self.assertNotEqual(later[lid]["meta"]["status"], "quarantined", idle)
             la.record_outcome(tmp, lid, cohort="applied", error_recurred=True, regression=True, isolated=True, outcome_class="harmed")
             la.record_outcome(tmp, lid, cohort="applied", error_recurred=True, regression=True, isolated=True, outcome_class="harmed")
             st2 = la.rebuild_store(tmp)
@@ -202,12 +207,12 @@ class TestAutoAttributionMode(unittest.TestCase):
                                          "run_id": "single_run", "lesson_ids": ["L-other"]}) + "\n")
             self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "shadow")
 
-            # 40 distinct task_id/run_id tasks DO quarantine L-idle and graduate auto mode to enforce
+            # 40 distinct idle tasks must not quarantine it either: idle is not harm
             with open(ev_path, "a", encoding="utf-8") as fh:
                 for i in range(1, 41):
                     fh.write(json.dumps({"seq": 41 + i, "type": "inject", "task_id": f"t_dist_{i}",
                                          "run_id": f"r_dist_{i}", "lesson_ids": ["L-other"]}) + "\n")
-            self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "enforce")
+            self.assertEqual(la.resolve_effective_attribution_mode(idle_tmp), "shadow")
 
     def test_explicit_env_overrides_and_typo_fallback(self):
         with tempfile.TemporaryDirectory() as mature, tempfile.TemporaryDirectory() as empty:
@@ -365,7 +370,7 @@ class TestAutoAttributionMode(unittest.TestCase):
             self.assertEqual(d_15[lid]["stats"]["idle_tasks"], 15)
             self.assertAlmostEqual(d_15[lid]["stats"]["w_help"], w_help_initial * 0.5, places=6)
 
-            # Advance to 20 distinct idle tasks -> probation; 40 distinct idle tasks -> quarantined
+            # Advance to 20 distinct idle tasks -> probation; 40 distinct idle tasks -> still probation
             for idx in range(16, 21):
                 la.record_injection(tmp, ["L-unrelated"], task_id=f"run_step_{idx}", run_id=f"run_step_{idx}")
             _, d_20 = la._derive_state(la._read_events(os.path.join(tmp, la.EVENTS_FILENAME)))
@@ -376,7 +381,7 @@ class TestAutoAttributionMode(unittest.TestCase):
                 la.record_injection(tmp, ["L-unrelated"], task_id=f"run_step_{idx}", run_id=f"run_step_{idx}")
             _, d_40 = la._derive_state(la._read_events(os.path.join(tmp, la.EVENTS_FILENAME)))
             self.assertEqual(d_40[lid]["stats"]["idle_tasks"], 40)
-            self.assertEqual(d_40[lid]["meta"]["status"], "quarantined")
+            self.assertEqual(d_40[lid]["meta"]["status"], "probation")
 
 
 if __name__ == "__main__":

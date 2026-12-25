@@ -176,6 +176,7 @@ REQUIRED_STUDIO_IDS = (
     "apps_web_ui",
     "ai_visuals_brand",
     "code_strategy",
+    "documents_research",
     "general",
 )
 
@@ -598,7 +599,7 @@ def normalize_text(text):
     """Accent-folded lowercase string for deterministic keyword matching."""
     if not text:
         return ""
-    decomposed = unicodedata.normalize("NFKD", str(text))
+    decomposed = unicodedata.normalize("NFKD", str(text).replace("\u2019", "'"))
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return stripped.lower()
 
@@ -610,8 +611,10 @@ def _compile_keyword_pattern(normalized_kw):
 
 def keyword_matches_text(keyword, normalized_text):
     """Word-boundary match preventing false substring hits (e.g. 'ui' inside 'suite')."""
-    kw = normalize_text(keyword).strip()
-    if not kw or not normalized_text or kw not in normalized_text:
+    # French elisions: "s'ouvre" and "s ouvre" are the same words.
+    kw = normalize_text(keyword).replace("'", " ").strip()
+    normalized_text = (normalized_text or "").replace("'", " ")
+    if not kw or kw not in normalized_text:
         return False
     return _compile_keyword_pattern(kw).search(normalized_text) is not None
 
@@ -1267,9 +1270,11 @@ def discover_installed_mcps(
                 if not isinstance(sc, dict):
                     continue
                 raw_tools = []
+                about = []
                 for entry in sc.get("tools") or []:
                     if isinstance(entry, dict):
                         t_name = str(entry.get("name") or "").strip()
+                        about.append(str(entry.get("description") or "")[:120])
                     elif isinstance(entry, str):
                         t_name = entry.strip()
                     else:
@@ -1280,6 +1285,8 @@ def discover_installed_mcps(
                         if srv_name not in owners:
                             owners.append(srv_name)
                 tools_by_server[srv_name] = raw_tools
+                if isinstance(servers.get(srv_name), dict):
+                    servers[srv_name]["about"] = " ".join(about)[:2400]
 
             for raw_t, owners in sorted(raw_tool_owners.items()):
                 if len(owners) > 1:
@@ -3181,6 +3188,10 @@ def normalize_preplanned_tracks(raw_tracks):
             "do_not_touch": _coerce_track_field(entry.get("do_not_touch"), joiner=", "),
             "deliverable_contract": _coerce_track_field(entry.get("deliverable_contract"), joiner="; "),
         })
+        for key in ("skills", "tools"):
+            names = _coerce_clean_str_list(entry.get(key))
+            if names:
+                out[-1][key] = names
     return out
 
 
@@ -4095,7 +4106,7 @@ def read_track_output_candidate(file_path, meta=None):
         "strengths": strengths,
         "solution": solution,
     }
-    for extra_k in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run"):
+    for extra_k in ("files_touched", "rendered_artifacts", "ab_variants", "self_checks_run", "skills_applied"):
         if extra_k in info and info[extra_k] is not None:
             cand[extra_k] = list(info[extra_k]) if isinstance(info[extra_k], (list, tuple)) else info[extra_k]
     return cand
@@ -6947,12 +6958,14 @@ def enforce_dual_caps(
     web_probe=None,
     media_probe=None,
     contract_drift=None,
+    launch_proof=None,
 ):
     """
     Hard code-level enforcement on judge verdicts:
     1. Missing/false concrete_proof_verified (defaults False!) when strict_proof=True -> cap 80/100.
     2. Visual studio with apply_to_workspace=True and zero verified visual artifacts on disk
        when require_visual_proof=True -> cap 80/100 (`visual_proof_cap_80`).
+       Runnable app, site or game changed without a valid launch proof -> cap 80/100 (`launch_proof_cap_80`).
     3. Missing/false world_benchmark_passed (defaults False!) when strict_benchmark=True -> cap 80/100.
     4. Non-empty anti_patterns_triggered, deterministic text/disk long-dash hit, or fatal static
        syntax/secret/web-runtime/media-corrupt hit when strict_benchmark=True -> cap 75/100 and inject blockers.
@@ -7084,6 +7097,10 @@ def enforce_dual_caps(
             clean_blockers.append(
                 "Auto-cap 80/100 applied: no rendered visual artifact (PNG, screenshot, or SVG) verified on disk."
             )
+
+        if isinstance(launch_proof, dict) and launch_proof.get("required") and not launch_proof.get("ok"):
+            capped_score = min(capped_score, _apply_cap("launch_proof_cap_80", 80, "The app was never proven to start"))
+            clean_blockers.append(f"Auto-cap 80/100 applied: {launch_proof.get('reason')}. Start it for real and write the launch proof file.")
 
         if strict_benchmark and not bench_ok:
             capped_score = min(capped_score, _apply_cap("benchmark_cap_80", 80, "World benchmark standard not met"))
@@ -7247,6 +7264,7 @@ def compute_round_ranking(verdicts):
         for v in graded_verdicts
         if "proof_cap_80" in (v.get("caps_applied") or [])
         or "visual_proof_cap_80" in (v.get("caps_applied") or [])
+        or "launch_proof_cap_80" in (v.get("caps_applied") or [])
     )
     bench_caps = sum(1 for v in graded_verdicts if "benchmark_cap_80" in (v.get("caps_applied") or []))
     ap_caught = sum(len(v.get("anti_patterns_triggered") or []) for v in graded_verdicts)
