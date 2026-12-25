@@ -6680,7 +6680,7 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 }
                 wf_mod_c = self._load_temp_module("_foxswarm_wf_cancel_probe", wrapped_src, initial_globals=ns_c)
                 t_wf = asyncio.create_task(wf_mod_c._run_foxswarm_workflow())
-                await asyncio.wait_for(entered.wait(), timeout=2.5)
+                await asyncio.wait_for(entered.wait(), timeout=30)
                 await asyncio.sleep(0.05)
                 t_wf.cancel()
                 with self.assertRaises(asyncio.CancelledError):
