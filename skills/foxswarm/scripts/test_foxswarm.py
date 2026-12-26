@@ -71,6 +71,35 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertNotIn("StudioMobileDock", blob)
             self.assertNotIn("Ultimate_AI_Workspace", blob)
 
+    def test_mobile_native_profile_detection_and_web_isolation(self):
+        with tempfile.TemporaryDirectory() as mobile, tempfile.TemporaryDirectory() as web, tempfile.TemporaryDirectory() as empty:
+            with open(os.path.join(mobile, "app.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(mobile, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"dependencies": {"expo": "*", "react-native": "*", "react": "*"}}, f)
+            with open(os.path.join(web, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"dependencies": {"react": "*", "next": "*"}}, f)
+
+            def detect(task, work_dir):
+                return arena_core.detect_and_blend_studios(
+                    task, work_dir, self.profiles,
+                    enabled_mcp_names=set(), installed_skill_names=set(),
+                )
+
+            for task in ("Build an Expo app", "Build a React Native app"):
+                with self.subTest(task=task):
+                    blend = detect(task, mobile)
+                    self.assertEqual(blend["active_studios"][0], "mobile_native")
+                    gates = {gate["id"] for gate in blend["hard_quality_gates"]}
+                    self.assertIn("mobile_native_touch_targets", gates)
+                    self.assertIn("mobile_native_build", gates)
+            for task in ("SwiftUI", "Kotlin", "Jetpack Compose", "Capacitor", "React Native"):
+                with self.subTest(task=task):
+                    self.assertEqual(detect(task, empty)["active_studios"][0], "mobile_native")
+            web_blend = detect("Build a responsive Next.js dashboard in React", web)
+            self.assertEqual(web_blend["active_studios"][0], "apps_web_ui")
+            self.assertNotIn("mobile_native", web_blend["active_studios"])
+
     def test_02_plugin_mcps_discovered_and_blended(self):
         # Dynamic MCP discovery with ZERO hardcoded PLUGIN_MCP_MAP across config, plugins, and optional gateway
         self.assertFalse(hasattr(arena_core, "PLUGIN_MCP_MAP"))

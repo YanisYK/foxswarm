@@ -915,7 +915,6 @@
           "landing page",
           "site web",
           "application web",
-          "application mobile",
           "web app",
           "webapp",
           "dashboard",
@@ -929,10 +928,6 @@
           "react",
           "tailwind",
           "shadcn",
-          "expo",
-          "react native",
-          "ios app",
-          "android app",
           "apple hig",
           "liquid glass",
           "mobbin",
@@ -949,13 +944,10 @@
           "frontend",
           "pricing page",
           "onboarding flow",
-          "mobile app",
           "page d accueil",
           "page d'accueil",
           "site internet",
           "site vitrine",
-          "appli mobile",
-          "app mobile",
           "une appli",
           "extension chrome",
           "extension navigateur",
@@ -1022,8 +1014,6 @@
       },
       "workspace_signals": {
         "files_any": [
-          "app.json",
-          "eas.json",
           "DESIGN.md",
           "tailwind.config.ts",
           "tailwind.config.js",
@@ -1036,8 +1026,7 @@
         ],
         "folders_any": [
           "src/components",
-          "components",
-          "app/(tabs)"
+          "components"
         ],
         "extensions_any": [
           ".tsx",
@@ -1049,8 +1038,6 @@
         "package_json_deps_any": [
           "next",
           "react",
-          "expo",
-          "react-native",
           "tailwindcss",
           "vite",
           "astro",
@@ -1335,6 +1322,169 @@
         "In Chrome MV3 extensions: using window.alert() or window.confirm() inside sidePanel (causes renderer crash/black screen).",
         "In Expo/RN: hand-built fake iOS/Android chrome instead of @expo/ui / native controls, JS-thread Animated or setState per frame, img/div outside DOM components, or missing Android Material icon fallbacks for SF Symbols.",
         "Any em-dash or en-dash in UI copy, titles, or deliverables."
+      ]
+    },
+    "mobile_native": {
+      "id": "mobile_native",
+      "display_name": "Studio Native Mobile (React Native, Expo, SwiftUI & Jetpack Compose)",
+      "memory_tag": "mobile_native",
+      "local_ram_profile": "medium",
+      "render_concurrency": 2,
+      "priority_weight": 1.0,
+      "benchmark_targets": [
+        "Apple Human Interface Guidelines",
+        "Material Design Android adaptive layouts",
+        "Platform-native navigation and accessible touch interactions"
+      ],
+      "detection_keywords": {
+        "high_weight": [
+          "react native",
+          "expo",
+          "swiftui",
+          "swift",
+          "jetpack compose",
+          "kotlin",
+          "ios",
+          "android",
+          "capacitor",
+          "mobile app",
+          "application mobile",
+          "appli mobile",
+          "app mobile"
+        ],
+        "standard": [
+          "safe area",
+          "touch target",
+          "native navigation",
+          "reanimated",
+          "eas dev client",
+          "xcode",
+          "android studio",
+          "native build"
+        ]
+      },
+      "workspace_signals": {
+        "files_any": [
+          "app.json",
+          "eas.json",
+          "Podfile",
+          "ios/Podfile",
+          "build.gradle",
+          "build.gradle.kts",
+          "android/build.gradle",
+          "android/build.gradle.kts",
+          "capacitor.config.*"
+        ],
+        "folders_any": [
+          "ios",
+          "android",
+          "app/(tabs)"
+        ],
+        "extensions_any": [
+          ".swift",
+          ".kt",
+          ".kts"
+        ],
+        "package_json_deps_any": [
+          "react-native",
+          "expo",
+          "@capacitor/core"
+        ],
+        "pyproject_deps_any": []
+      },
+      "mandatory_local_skills": [
+        "best-practices",
+        "better-accessibility",
+        "apple-design",
+        "mobile-native"
+      ],
+      "situational_local_skills": {
+        "expo_react_native_mobile": [
+          "expo-overview",
+          "expo-native-ui",
+          "expo-ui",
+          "expo-router",
+          "expo-design-system",
+          "expo-data-fetching",
+          "expo-dev-client",
+          "expo-mascot",
+          "expo-project-structure",
+          "animate-expo",
+          "react-native-best-practices",
+          "react-native-skills",
+          "ios-icon-gen",
+          "eas-app-stores",
+          "eas-update",
+          "eas-workflows",
+          "eas-hosting",
+          "eas-observe",
+          "eas-simulator",
+          "write-swift"
+        ]
+      },
+      "mandatory_mcp_servers": [
+        {
+          "server": "context7",
+          "when": "always",
+          "tools": [
+            "resolve-library-id",
+            "query-docs"
+          ]
+        },
+        {
+          "server": "expo-mcp",
+          "when": "Expo / React Native mobile app",
+          "tools": [
+            "search_documentation",
+            "read_documentation",
+            "simulator_start",
+            "automation_take_screenshot",
+            "automation_tap",
+            "build_run"
+          ]
+        }
+      ],
+      "billing_and_tool_rules": [
+        "Use the existing project's platform tooling and installed skills. Do not require an external MCP, signing credential, store upload, or paid remote build to validate local development changes."
+      ],
+      "pre_creation_grounding": [
+        "Inspect the existing native navigation hierarchy, screen structure, theme tokens and available local device or emulator before changing UI.",
+        "Use platform documentation for safe-area, adaptive layout, accessibility and navigation conventions."
+      ],
+      "hard_quality_gates": [
+        {
+          "id": "mobile_native_safe_areas",
+          "check": "Verify safe-area insets and keyboard avoidance on affected screens. Ensure system bars, cutouts, and the software keyboard do not obscure controls."
+        },
+        {
+          "id": "mobile_native_touch_targets",
+          "check": "Verify touch targets are at least 44x44 pt on iOS or 48x48 dp on Android, including icon-only controls; confirm accessible labels, text scaling, and screen-reader navigation."
+        },
+        {
+          "id": "mobile_native_states",
+          "check": "Exercise applicable loading, empty, error, and offline states, including a retry path and preservation of user input where expected."
+        },
+        {
+          "id": "mobile_native_build",
+          "check": "Run the project's available native build, typecheck, lint, and tests for the affected target. Capture and inspect the result on an emulator or device when available; explicitly report skipped platform checks rather than claiming a native build passed."
+        }
+      ],
+      "world_benchmark_rubric": {
+        "reference_standards": [
+          "Apple Human Interface Guidelines",
+          "Material Design",
+          "Native platform accessibility conventions"
+        ],
+        "97_to_100_world_class": "Cohesive platform-native experience with verified safe areas, responsive touch feedback, accessible navigation, resilient data states, and successful build/test evidence on each affected supported platform.",
+        "90_to_96_strong": "Clean native UI with platform usability and build checks demonstrated, but some secondary polish or device coverage remains incomplete.",
+        "80_to_89_solid": "Functional core flow with incomplete accessible interaction, device-layout, state, or verification coverage.",
+        "below_80_reject_or_prototype": "Unverified build, clipped system bars, inaccessible controls, or missing basic loading and error handling."
+      },
+      "anti_patterns_instant_reject": [
+        "Clipped controls under system bars or keyboard",
+        "Tiny or unlabeled touch targets",
+        "Web-only interaction assumptions applied to native screens",
+        "Pretending an unrun native build or device test passed"
       ]
     },
     "ai_visuals_brand": {

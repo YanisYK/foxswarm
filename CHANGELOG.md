@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Native Mobile Studio (Issue #21)**: Added a dedicated React Native, Expo, SwiftUI, Kotlin, Jetpack Compose and Capacitor profile with native workspace signals, safe-area and accessible touch-target checks, offline/error-state verification, and platform build evidence.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added
