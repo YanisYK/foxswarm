@@ -725,6 +725,65 @@ def validate_studio_profiles(data):
     return errors
 
 
+def _inspect_native_project_types(work_dir, folders, rel_paths):
+    """Return platform evidence from bounded build metadata, not generic language files."""
+    kinds = set()
+    root = os.path.realpath(work_dir)
+
+    def project_file(relative):
+        full = os.path.realpath(os.path.join(root, relative))
+        try:
+            if os.path.commonpath((root, full)) != root or not os.path.isfile(full):
+                return None
+        except ValueError:
+            return None
+        return full
+
+    def read_metadata(relative):
+        full = project_file(relative)
+        if not full:
+            return ""
+        try:
+            with open(full, "r", encoding="utf-8", errors="ignore") as file:
+                return file.read(128 * 1024)
+        except OSError:
+            return ""
+
+    # Android modules can use version-catalog plugin aliases, so a manifest is
+    # independent corroboration even when the build file has no literal plugin ID.
+    module_dirs = [""] + sorted(f for f in folders if "/" not in f and f not in SKIP_SCAN_DIRS)[:200]
+    for module in module_dirs:
+        manifest = os.path.join(module, "src/main/AndroidManifest.xml")
+        if project_file(manifest):
+            kinds.add("android")
+            break
+    android_plugin = re.compile(r"""(?:\bid\s*\(?\s*|\bapply\s+plugin:\s*)['"]com\.android\.(?:application|library|test|dynamic-feature)['"]""")
+    gradle_files = sorted(
+        path for path in rel_paths
+        if path.rsplit("/", 1)[-1] in ("build.gradle", "build.gradle.kts")
+    )[:32]
+    for relative in gradle_files:
+        if android_plugin.search(read_metadata(relative)):
+            kinds.add("android")
+            break
+
+    # Xcode bundles also support macOS and other Apple targets. Require an
+    # iPhone/iPad platform marker in the project metadata, not just the bundle
+    # suffix or a .swift source file. Only shallow discovered projects are read.
+    ios_settings = re.compile(
+        r"\b(?:IPHONEOS_DEPLOYMENT_TARGET\s*=|SDKROOT\s*=\s*\"?iphone(?:os|simulator)\b|SUPPORTED_PLATFORMS\s*=\s*[^;]*\biphone(?:os|simulator)\b)",
+        re.IGNORECASE,
+    )
+    xcode_projects = sorted(f for f in folders if f.lower().endswith(".xcodeproj"))[:32]
+    for directory in xcode_projects:
+        if ios_settings.search(read_metadata(directory + "/project.pbxproj")):
+            kinds.add("ios")
+            break
+    if re.search(r"""\bplatform\s+:ios\b""", read_metadata("Podfile")):
+        kinds.add("ios")
+    return kinds
+
+
 def inspect_workspace_facts(work_dir):
     """Inspect top-level and 1-level nested workspace files, extensions, and package deps."""
     facts = {
@@ -735,6 +794,7 @@ def inspect_workspace_facts(work_dir):
         "extensions": set(),
         "package_json_deps": set(),
         "pyproject_text": "",
+        "native_project_types": set(),
     }
     if not work_dir or not os.path.isdir(work_dir):
         return facts
@@ -794,6 +854,9 @@ def inspect_workspace_facts(work_dir):
             except OSError:
                 pass
     facts["pyproject_text"] = normalize_text("\n".join(py_chunks))
+    facts["native_project_types"] = _inspect_native_project_types(
+        work_dir, facts["folders"], facts["rel_paths"]
+    )
     return facts
 
 
@@ -1831,6 +1894,7 @@ def _score_single_studio(profile, norm_task, workspace_facts):
         exts = workspace_facts.get("extensions", set())
         pkg_deps = workspace_facts.get("package_json_deps", set())
         py_text = workspace_facts.get("pyproject_text", "")
+        native_types = workspace_facts.get("native_project_types", set())
 
         for pat in ws.get("files_any", []):
             if any(fnmatch.fnmatch(rp.lower(), pat.lower()) for rp in rel_paths):
@@ -1851,6 +1915,11 @@ def _score_single_studio(profile, norm_task, workspace_facts):
             if dep.lower() in pkg_deps:
                 ws_hits.append(f"npm:{dep}")
                 ws_raw_score += 2.0
+
+        for kind in ws.get("native_project_types_any", []):
+            if kind in native_types:
+                ws_hits.append(f"platform:{kind}")
+                ws_raw_score += 3.0
 
         for dep in ws.get("pyproject_deps_any", []):
             if keyword_matches_text(dep, py_text):
@@ -1967,6 +2036,46 @@ def detect_and_blend_studios(
             key=lambda kv: (kv[1]["total_score"], kv[1]["task_score"], kv[0]),
             reverse=True,
         )
+        mobile_info = scores_by_studio.get("mobile_native")
+        if mobile_info:
+            explicit_web = any(keyword_matches_text(word, norm_task) for word in (
+                "web page", "web app", "web application", "website", "web site", "web ui",
+                "web frontend", "react web", "react frontend",
+                "browser", "next.js", "nextjs", "shadcn", "html",
+                "landing page", "webapp", "pwa", "site web", "application web",
+                "vue", "svelte", "react-dom",
+            ))
+            backend_intent = any(keyword_matches_text(word, norm_task) for word in (
+                "backend", "database", "api", "server", "dependencies",
+            ))
+            native_ui_in_workspace = (
+                mobile_info["workspace_score"] >= 3.0
+                and not backend_intent
+                and any(keyword_matches_text(word, norm_task) for word in (
+                    "screen", "login flow", "onboarding flow", "interface",
+                    "ui", "layout", "button", "navigation",
+                ))
+                and not explicit_web
+            )
+            # Shared React/TSX/UI words are not sufficient to require browser-only
+            # gates for a native-only request. Keep explicit cross-platform work mixed.
+            native_task = bool(mobile_info["high_hits"]) or (
+                mobile_info["task_score"] >= 3.0
+                and any(hit in {"xcode", "android studio", "native build", "eas dev client", "reanimated"}
+                        for hit in mobile_info["standard_hits"])
+            )
+            if (native_task or native_ui_in_workspace) and not explicit_web:
+                ranked = [item for item in ranked if item[0] != "apps_web_ui"]
+            # Workspace affinity alone must not add native visual gates to an
+            # explicitly non-native task. A generic UI request in a proven native
+            # workspace remains eligible; explicit studio overrides are handled above.
+            if (
+                mobile_info["task_score"] <= 0.0
+                and not native_ui_in_workspace
+                and any(sid != "mobile_native" and info["task_score"] >= 3.0 for sid, info in ranked)
+            ):
+                ranked = [item for item in ranked if item[0] != "mobile_native"]
+
         # Prevent workspace-only apps_web_ui signals (package.json/css/tsx) from hijacking
         # or polluting a task that explicitly targets another domain with zero apps_web_ui keywords.
         if (
