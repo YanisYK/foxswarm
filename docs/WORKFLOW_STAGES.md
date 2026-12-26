@@ -1,6 +1,6 @@
 # FoxSwarm Workflow Stages
 
-This guide documents the end-to-end execution lifecycle of `skills/foxswarm/scripts/foxswarm_workflow.py`, `skills/foxswarm/scripts/foxswarm_core.py`, `skills/foxswarm/scripts/foxswarm_quota.py`, and `skills/foxswarm/scripts/foxswarm_resume.py`, covering every stage from Stage 0 ecosystem auto-discovery through Stage 3 independent Jury verification, Quota-Wait Auto-Resume and checkpointing, all 7 built-in studio profiles, and every supported `run_workflow` argument.
+This guide documents the end-to-end execution lifecycle of `skills/foxswarm/scripts/foxswarm_workflow.py`, `skills/foxswarm/scripts/foxswarm_core.py`, `skills/foxswarm/scripts/foxswarm_quota.py`, and `skills/foxswarm/scripts/foxswarm_resume.py`, covering every stage from Stage 0 ecosystem auto-discovery through Stage 3 independent Jury verification, Quota-Wait Auto-Resume and checkpointing, all 9 built-in studio profiles, and every supported `run_workflow` argument.
 
 ---
 
@@ -344,7 +344,7 @@ Exit codes: `0` (ready / ok), `1` (error / corrupt checkpoint), `2` (cancelled v
 
 ## Studio Profiles Reference
 
-All 8 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.json` (`schema_version: "5.5"`, validated by `validate_studio_profiles()`). Global invariants enforce `zero_long_dashes_fr: true` and `silent_verification_only: true`.
+All 9 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.json` (`schema_version: "5.5"`, validated by `validate_studio_profiles()`). Global invariants enforce `zero_long_dashes_fr: true` and `silent_verification_only: true`.
 
 | Studio ID | Visual Studio | RAM Profile | Render Concurrency | Priority Weight | Reference Benchmarks |
 | --- | --- | --- | --- | --- | --- |
@@ -352,6 +352,7 @@ All 8 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.
 | `3d_webgl` | Yes | `heavy` | `1` | `1.0` | Awwwards SOTD WebGL/WebGPU, Pixar/Blender Studio AgX Lookdev, Precision Parametric CAD/DfAM |
 | `games` | Yes | `heavy` | `1` | `1.0` | Nintendo, Supercell, Indie-GOTY (Celeste, Hades, Hollow Knight, Balatro) |
 | `apps_web_ui` | Yes | `medium` | `2` | `1.0` | Apple iOS HIG & Liquid Glass, Linear & Raycast, Stripe / Vercel / Awwwards SOTD |
+| `mobile_native` | Yes | `medium` | `2` | `1.0` | Apple HIG, Material Design, platform-native accessible interactions |
 | `ai_visuals_brand` | Yes | `medium` | `2` | `1.0` | Pentagram / Collins / Wolff Olins, Apple Keynote / Deck.gallery, Cannes Lions / D&AD Craft |
 | `code_strategy` | No | `light` | `4` | `1.0` | Google Staff/Principal Engineering, Stripe Engineering, Trail of Bits / OWASP ASVS, Clean Architecture |
 | `documents_research` | No | `light` | `4` | `1.1` | McKinsey / BCG Report Craft, The Economist Data Clarity, Primary-Source Research |
@@ -375,9 +376,14 @@ All 8 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.
   - **Key anti-patterns**: Primitive boxes substituting for 3D props, unpadded sprites with clipped shadows (`< 20px` margin), linear stiff tweens, frame-rate-dependent physics, or unverified gameplay code.
 
 - **`apps_web_ui` (Studio Apps, Mobile & Web UI)**
-  - **Workspace signals**: `app.json`, `eas.json`, `DESIGN.md`, `tailwind.config.*`, `components.json`, `manifest.json`, `next.config.*`, `.tsx`/`.jsx`/`.css`/`.svelte`/`.vue`, `next`/`react`/`expo`/`react-native`/`tailwindcss`/`vite` deps.
+  - **Workspace signals**: `DESIGN.md`, `tailwind.config.*`, `components.json`, `manifest.json`, `next.config.*`, `.tsx`/`.jsx`/`.css`/`.svelte`/`.vue`, `next`/`react`/`tailwindcss`/`vite` deps.
   - **Core gates**: `ui_build_typecheck`, `ui_multi_viewport_visual` (`1440x900`, `1280x800`, `390x844`, `0` horizontal scroll), `ui_zero_runtime_errors` (0 console/hydration/404 errors), `ui_anti_slop_lint`, `ui_a11y_lighthouse` (WCAG 2.2 AA `>= 4.5:1`, `:focus-visible`, `prefers-reduced-motion`, `>= 44x44px` touch targets), `ui_60fps_and_worst_case` (composite-only motion, loading/error/empty/populated states, `tabular-nums`), `ui_expo_mobile_native`.
   - **Key anti-patterns**: `transition: all`, layout-property animations, `window.alert()`/`confirm()` in Chrome MV3 `sidePanel`, `100vh` breaking mobile viewports, invented vanity metrics, or AI slop purple-indigo gradients and emoji icons.
+
+- **`mobile_native` (Studio Native Mobile)**
+  - **Workspace signals**: `app.json`, `eas.json`, `Podfile`, `build.gradle` / `build.gradle.kts`, `.swift` / `.kt`, `expo` / `react-native` / `@capacitor/core` deps.
+  - **Core gates**: `mobile_native_safe_areas`, `mobile_native_touch_targets` (44 pt on iOS, 48 dp on Android), `mobile_native_states`, `mobile_native_build`.
+  - **Key anti-patterns**: Obscured controls, tiny unlabeled touch targets, untested native builds or device checks.
 
 - **`ai_visuals_brand` (Studio Visuels IA, Identite de Marque & Decks)**
   - **Workspace signals**: `slides_plan.json`, `BRAND.md`, `DESIGN.md`, `tokens.json`, `.pptx`/`.svg`, `pptxgenjs`/`python-pptx` deps.

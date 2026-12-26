@@ -127,6 +127,7 @@ _CONV_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$")
 
 VISUAL_STUDIO_IDS = frozenset({
     "apps_web_ui",
+    "mobile_native",
     "video_motion",
     "3d_webgl",
     "games",

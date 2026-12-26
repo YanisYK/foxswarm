@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native Mobile Studio (Issue #21)**: Added a dedicated React Native, Expo, SwiftUI, Kotlin, Jetpack Compose and Capacitor profile with native workspace signals, safe-area and accessible touch-target checks, offline/error-state verification, and platform build evidence.
+
 - **A Toolkit per Agent (`foxswarm_toolkit.py`)**: Every sub-agent now starts with the installed skills and MCP tools that fit its own track, instead of being told to skip them. The engine compares everything installed (name, description, headings) with the track, the mission, and the workspace stack, in English and French. The launcher and the Director can request `skills` and `tools` per track: all of them are kept, with no ceiling, and the engine completes the list. The full catalog is written to `runs/<run_id>/toolkit.md`, and the final result reports `skills_by_agent` (assigned and really applied).
 - **Launch Proof (`launch_proof_cap_80`)**: A changed Expo, web, Electron, Godot, or browser extension project can no longer be approved without proof that it starts after the last edit. The check costs 0 token, tests, docs, and backend-only changes are exempt, and the final result says plainly what could not be tested, such as a real phone. An app that was only built, never seen opening, stays capped at 80, and each changed app needs its own proof.
 - **Documents, Data & Research Studio (`documents_research`)**: Word, Excel, PowerPoint, PDF, reports, letters, test sheets, and sourced research now get their own quality gates instead of the generic studio.
