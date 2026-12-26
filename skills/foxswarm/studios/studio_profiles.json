@@ -1367,10 +1367,7 @@
         "files_any": [
           "app.json",
           "eas.json",
-          "Podfile",
           "ios/Podfile",
-          "build.gradle",
-          "build.gradle.kts",
           "android/build.gradle",
           "android/build.gradle.kts",
           "capacitor.config.*"
@@ -1380,17 +1377,17 @@
           "android",
           "app/(tabs)"
         ],
-        "extensions_any": [
-          ".swift",
-          ".kt",
-          ".kts"
-        ],
+        "extensions_any": [],
         "package_json_deps_any": [
           "react-native",
           "expo",
           "@capacitor/core"
         ],
-        "pyproject_deps_any": []
+        "pyproject_deps_any": [],
+        "native_project_types_any": [
+          "android",
+          "ios"
+        ]
       },
       "mandatory_local_skills": [
         "best-practices",

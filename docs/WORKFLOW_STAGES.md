@@ -381,8 +381,8 @@ All 9 built-in studio profiles live in `skills/foxswarm/studios/studio_profiles.
   - **Key anti-patterns**: `transition: all`, layout-property animations, `window.alert()`/`confirm()` in Chrome MV3 `sidePanel`, `100vh` breaking mobile viewports, invented vanity metrics, or AI slop purple-indigo gradients and emoji icons.
 
 - **`mobile_native` (Studio Native Mobile)**
-  - **Workspace signals**: `app.json`, `eas.json`, `Podfile`, `build.gradle` / `build.gradle.kts`, `.swift` / `.kt`, `expo` / `react-native` / `@capacitor/core` deps.
-  - **Core gates**: `mobile_native_safe_areas`, `mobile_native_touch_targets` (44 pt on iOS, 48 dp on Android), `mobile_native_states`, `mobile_native_build`.
+  - **Workspace signals**: Expo/Capacitor configs and dependencies, native project directories, Android manifests or Android-specific Gradle plugins, and iOS-specific Xcode project settings or Podfiles. Generic Gradle filenames, Swift/Kotlin source extensions and macOS-only Xcode projects alone are not mobile evidence. Explicit native-only UI requests omit browser-only gates; explicit mixed web/native requests retain both, while backend-only requests do not inherit workspace-only native visual gates.
+  - **Core gates**: `mobile_native_safe_areas`, `mobile_native_touch_targets` (44 pt on iOS, 48 dp on Android), `mobile_native_states`, `mobile_native_build`. The existing automated launch-proof checker supports Expo, web, Electron, Godot and browser extensions. Standalone Xcode and Android/Gradle apps are not yet recognized by that checker; the native profile calls for applicable build checks and device/emulator inspection where available, but startup must be verified separately. Unsupported or unrun platform checks must be explicitly reported. A screenshot or Jury approval alone is not proof that the app launched.
   - **Key anti-patterns**: Obscured controls, tiny unlabeled touch targets, untested native builds or device checks.
 
 - **`ai_visuals_brand` (Studio Visuels IA, Identite de Marque & Decks)**
