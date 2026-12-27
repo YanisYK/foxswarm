@@ -27,6 +27,9 @@ Scale from **Focused Mode** (1 specialist + 2 judges) to **50+ disjoint parallel
   <a href="https://github.com/TensorBlock/awesome-mcp-servers">
     <img src="https://img.shields.io/badge/TensorBlock-Awesome%20MCP-181A1F?style=flat-square" alt="Listed on TensorBlock Awesome MCP Servers" />
   </a>
+  <a href="https://m8ven.ai/mcp/yanisyk-foxswarm-zhnxue?s=readme">
+    <img src="https://m8ven.ai/badge/mcp/yanisyk-foxswarm-zhnxue?v=c23dacfeb816e60e54c6cbff95fa6bc3" alt="M8ven Score" />
+  </a>
 </p>
 
 [Launch Film](#launch-film) · [What It Does](#what-foxswarm-does) · [Case Studies](#verified-case-studies) · [Live Monitor](#live-monitor) · [Quick Start](#quick-start) · [Documentation](#documentation)
@@ -45,10 +48,9 @@ Scale from **Focused Mode** (1 specialist + 2 judges) to **50+ disjoint parallel
 
 ## Launch Film
 
-<!-- V6_VIDEO_ASSET_URL -->
-https://github.com/user-attachments/assets/3c1d2d7e-319e-4dc3-9c71-e5899e6a8032
+https://github.com/user-attachments/assets/7cc1e039-8f71-4831-ba68-21dfef774329
 
-<sub>1080p60 launch film with audio. Full-bitrate master available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.4.0">Release v1.4.0</a>.</sub>
+<sub>42s · 1080p60 launch film with audio. Full-bitrate master available in <a href="https://github.com/YanisYK/foxswarm/releases/tag/v1.4.0">Release v1.4.0</a>.</sub>
 
 ---
 
