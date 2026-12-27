@@ -225,6 +225,7 @@ studio_blend = arena_core.detect_and_blend_studios(
 active_studios = studio_blend["active_studios"]
 is_visual_studio = bool(set(active_studios) & arena_core.VISUAL_STUDIO_IDS)
 is_video_studio = "video_motion" in set(active_studios)
+heavy_media_render_hint = arena_core.format_heavy_media_render_hint(active_studios)
 
 _ws_rel_files = sorted(workspace_facts.get("rel_paths") or [])[:64] if isinstance(workspace_facts, dict) else []
 champion_rules_brief = arena_core.format_studio_rules_brief(studio_blend, keyframes_first=is_video_studio)
@@ -775,6 +776,10 @@ async def await_with_stall_watchdog(
     poller=None,
     hard_grace_extension_s=300.0,
     hard_grace_idle_s=60.0,
+    hard_override_explicit=None,
+    heavy_media_hard_step_s=900.0,
+    heavy_media_hard_ceiling_s=4500.0,
+    heavy_media_active_idle_s=120.0,
 ):
     """Await an agent while polling its transcript progress; cancel cleanly on stall or hard timeout."""
     bounds = arena_core.resolve_agent_timeouts(
@@ -791,6 +796,11 @@ async def await_with_stall_watchdog(
     hard_lim = bounds["hard_timeout_s"]
     poll_s = bounds["poll_interval_s"]
     grace_used = False
+    heavy_media = bool({str(s).lower() for s in (active_studios or [])} & {"video_motion", "3d_webgl"})
+    if hard_override_explicit is None:
+        hard_was_overridden = (hard_timeout_s is not None) or (agent_hard_timeout_override is not None)
+    else:
+        hard_was_overridden = bool(hard_override_explicit)
 
     active_poller = poller if poller is not None else transcript_poller
     task = asyncio.ensure_future(awaitable_obj)
@@ -808,15 +818,38 @@ async def await_with_stall_watchdog(
             idle = now - waiter["last_progress_mono"]
             active_stall_lim = stall_lim if waiter["has_seen_progress"] else init_lim
             if elapsed >= hard_lim:
+                tr_p_h = waiter["transcript_path"]
+                if tr_p_h is not None:
+                    sig_h = arena_core.read_transcript_progress_signature(tr_p_h)
+                    if sig_h is not None and sig_h != waiter["last_sig"]:
+                        if waiter["last_sig"] is not None:
+                            waiter["has_seen_progress"] = True
+                        waiter["last_sig"], waiter["last_progress_mono"] = sig_h, now
+                        idle = 0.0
+                hm_step = float(heavy_media_hard_step_s or 0.0)
+                hm_ceil = float(heavy_media_hard_ceiling_s or 0.0)
+                hm_idle_lim = float(heavy_media_active_idle_s or 0.0)
+                if (
+                    heavy_media
+                    and not hard_was_overridden
+                    and hm_step > 0.0
+                    and hard_lim < hm_ceil
+                    and waiter["has_seen_progress"]
+                    and idle < hm_idle_lim
+                ):
+                    prev_hard_lim = hard_lim
+                    hard_lim = min(hm_ceil, round(hard_lim + hm_step, 3))
+                    grace_used = True
+                    _log_fn = globals().get("log")
+                    if callable(_log_fn):
+                        _log_fn(
+                            f"[WATCHDOG] Heavy-media agent '{role}' actively progressing "
+                            f"(idle {idle:.1f}s < {hm_idle_lim:.0f}s) at hard timeout {prev_hard_lim:.1f}s; "
+                            f"extending hard limit by +{hard_lim - prev_hard_lim:.0f}s to {hard_lim:.1f}s "
+                            f"(ceiling {hm_ceil:.0f}s)."
+                        )
+                    continue
                 if not grace_used and float(hard_grace_extension_s or 0.0) > 0.0:
-                    tr_p_h = waiter["transcript_path"]
-                    if tr_p_h is not None:
-                        sig_h = arena_core.read_transcript_progress_signature(tr_p_h)
-                        if sig_h is not None and sig_h != waiter["last_sig"]:
-                            if waiter["last_sig"] is not None:
-                                waiter["has_seen_progress"] = True
-                            waiter["last_sig"], waiter["last_progress_mono"] = sig_h, now
-                            idle = 0.0
                     if waiter["has_seen_progress"] and idle < float(hard_grace_idle_s):
                         grace_used = True
                         hard_lim += float(hard_grace_extension_s)
@@ -965,6 +998,7 @@ async def safe_run_agent(
     type_name="self",
     transient_retries=2,
     is_focused=False,
+    wave_quota_state=None,
 ):
     chosen_model = model or model_tier
     chosen_type = arena_core.resolve_worker_type_name(
@@ -1016,7 +1050,63 @@ async def safe_run_agent(
     cur_stall_lim = base_bounds["stall_timeout_s"]
     cur_init_lim = base_bounds["initial_think_timeout_s"]
     cur_hard_lim = base_bounds["hard_timeout_s"]
+
+    def _finish_quota_short_circuit(q_err, q_delay, q_reason, err_text, log_msg, *, deferred=False):
+        arena_core.trip_wave_quota_state(wave_quota_state, q_err)
+        emit_live(
+            "agent_finished",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "model": chosen_model,
+                "type_name": active_type,
+                "workspace": active_workspace,
+                "workspace_fallback": workspace_fallback_used,
+                "studio_id": studio_id,
+                "ok": False,
+                "stalled": False,
+                "quota_exhausted": True,
+                "quota_reason": q_reason,
+                "retry_after_s": q_delay["delay_s"],
+                "resume_at_iso": q_delay["resume_at_iso"],
+                "duration_s": round(time.monotonic() - overall_t0, 2),
+                "conversation_id": last_conv_id,
+                "error": str(err_text or "")[:220],
+            },
+        )
+        log(log_msg)
+        return {
+            "ok": False,
+            "label": role,
+            "stalled": False,
+            "timed_out": False,
+            "quota_exhausted": True,
+            **({"quota_deferred": True} if deferred else {}),
+            "quota_reason": q_reason,
+            "retry_after_s": q_delay["delay_s"],
+            "resume_at_iso": q_delay["resume_at_iso"],
+            "quota_source": q_delay["source"],
+            "quota_error": q_err,
+            "error": str(err_text or "")[:300],
+            "workspace_used": active_workspace,
+            "workspace_fallback": workspace_fallback_used,
+        }
+
     while attempt < attempts:
+        if isinstance(wave_quota_state, dict) and wave_quota_state.get("hit"):
+            w_err = wave_quota_state.get("error") or RuntimeError("Wave quota limit reached")
+            q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                w_err, phase_name, role, attempt=quota_wait_cycles_session
+            )
+            return _finish_quota_short_circuit(
+                q_err,
+                q_delay,
+                q_reason,
+                "Short-circuited before launch: sibling agent in wave hit quota limit",
+                f"[QUOTA] Agent '{role}' short-circuited before launch (wave quota already tripped).",
+                deferred=True,
+            )
         t0 = time.monotonic()
         attempt_wall_t0 = time.time()
         a = None
@@ -1049,6 +1139,7 @@ async def safe_run_agent(
                 hard_timeout_s=cur_hard_lim,
                 initial_think_timeout_s=cur_init_lim,
                 is_focused=is_focused,
+                hard_override_explicit=(agent_hard_timeout_override is not None),
             )
             dur = round(time.monotonic() - t0, 2)
             conv_id = getattr(a, "conversation_id", None)
@@ -1229,56 +1320,61 @@ async def safe_run_agent(
                 )
                 active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 continue
-            _is_long_quota = _is_quota_exc(exc) or (
-                arena_core.is_quota_or_rate_limit_error(last_err)
-                and not arena_core.is_transient_transport_error(exc)
-            )
-            if _is_long_quota:
+            _wave_hit_now = isinstance(wave_quota_state, dict) and bool(wave_quota_state.get("hit"))
+            _is_rate_limit_err = _is_quota_exc(exc) or arena_core.is_quota_or_rate_limit_error(last_err)
+            _is_transient_err = arena_core.is_transient_transport_error(exc)
+            _is_long_quota = _is_quota_exc(exc) or (_is_rate_limit_err and not _is_transient_err)
+            if _is_long_quota or (_wave_hit_now and (_is_rate_limit_err or _is_transient_err)):
+                q_src = exc if _is_rate_limit_err else (wave_quota_state.get("error") or exc)
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    q_src, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                return _finish_quota_short_circuit(
+                    q_err,
+                    q_delay,
+                    q_reason,
+                    last_err,
+                    f"[QUOTA] Agent '{role}' intercepted quota limit ({q_reason[:120]}; retry_after={q_delay['delay_s']}s).",
+                )
+            if _is_rate_limit_err:
                 q_err, q_delay, q_reason = _build_quota_error_from_exc(
                     exc, phase_name, role, attempt=quota_wait_cycles_session
                 )
-                emit_live(
-                    "agent_finished",
-                    {
-                        "agent_key": agent_key,
-                        "stage_id": phase_name,
-                        "role": role,
-                        "model": chosen_model,
-                        "type_name": active_type,
-                        "workspace": active_workspace,
-                        "workspace_fallback": workspace_fallback_used,
-                        "studio_id": studio_id,
-                        "ok": False,
-                        "stalled": False,
-                        "quota_exhausted": True,
-                        "quota_reason": q_reason,
-                        "retry_after_s": q_delay["delay_s"],
-                        "resume_at_iso": q_delay["resume_at_iso"],
-                        "duration_s": round(time.monotonic() - overall_t0, 2),
-                        "conversation_id": last_conv_id,
-                        "error": last_err[:220],
-                    },
-                )
+                _wave_tripped = arena_core.record_wave_rate_limit_hit(wave_quota_state, q_err, threshold=2)
+                _rl_retry_cap = min(1, max_transient)
+                if _wave_tripped or transient_attempt >= _rl_retry_cap:
+                    return _finish_quota_short_circuit(
+                        q_err,
+                        q_delay,
+                        q_reason,
+                        last_err,
+                        f"[QUOTA] Agent '{role}' short-circuited HTTP 429 retry loop "
+                        f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s).",
+                    )
+                backoff_s = 2.0 * (2 ** transient_attempt)
+                transient_attempt += 1
+                retry_seq += 1
+                active_tag_key = f"{agent_key}_r{retry_seq}"
+                active_prompt = arena_core.attach_arena_tag(base_prompt, run_id, active_tag_key)
                 log(
-                    f"[QUOTA] Agent '{role}' intercepted quota limit "
-                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                    f"[AUTO-RETRY] Agent '{role}' hit isolated HTTP 429; "
+                    f"waiting {int(backoff_s)}s for 1 bounded retry (attempt {transient_attempt}/{_rl_retry_cap})."
                 )
-                return {
-                    "ok": False,
-                    "label": role,
-                    "stalled": False,
-                    "timed_out": False,
-                    "quota_exhausted": True,
-                    "quota_reason": q_reason,
-                    "retry_after_s": q_delay["delay_s"],
-                    "resume_at_iso": q_delay["resume_at_iso"],
-                    "quota_source": q_delay["source"],
-                    "quota_error": q_err,
-                    "error": last_err[:300],
-                    "workspace_used": active_workspace,
-                    "workspace_fallback": workspace_fallback_used,
-                }
-            if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
+                if await arena_core.wait_backoff_or_wave_quota(backoff_s, wave_quota_state):
+                    w_err = (wave_quota_state or {}).get("error") or q_err
+                    q_err_w, q_delay_w, q_reason_w = _build_quota_error_from_exc(
+                        w_err, phase_name, role, attempt=quota_wait_cycles_session
+                    )
+                    return _finish_quota_short_circuit(
+                        q_err_w,
+                        q_delay_w,
+                        q_reason_w,
+                        last_err,
+                        f"[QUOTA] Agent '{role}' aborted HTTP 429 retry after wave quota flag tripped.",
+                        deferred=True,
+                    )
+                continue
+            if _is_transient_err and transient_attempt < max_transient:
                 backoff_s = 2.0 * (2 ** transient_attempt)
                 transient_attempt += 1
                 retry_seq += 1
@@ -1288,53 +1384,20 @@ async def safe_run_agent(
                     f"[AUTO-RETRY] Agent '{role}' hit transient transport error; "
                     f"retrying in {int(backoff_s)}s (attempt {transient_attempt}/{max_transient})."
                 )
-                await asyncio.sleep(backoff_s)
+                if await arena_core.wait_backoff_or_wave_quota(backoff_s, wave_quota_state):
+                    w_err = (wave_quota_state or {}).get("error") or RuntimeError("Wave quota limit reached")
+                    q_err_w, q_delay_w, q_reason_w = _build_quota_error_from_exc(
+                        w_err, phase_name, role, attempt=quota_wait_cycles_session
+                    )
+                    return _finish_quota_short_circuit(
+                        q_err_w,
+                        q_delay_w,
+                        q_reason_w,
+                        last_err,
+                        f"[QUOTA] Agent '{role}' aborted transient retry after wave quota flag tripped.",
+                        deferred=True,
+                    )
                 continue
-            if arena_core.is_quota_or_rate_limit_error(last_err):
-                q_err, q_delay, q_reason = _build_quota_error_from_exc(
-                    exc, phase_name, role, attempt=quota_wait_cycles_session
-                )
-                emit_live(
-                    "agent_finished",
-                    {
-                        "agent_key": agent_key,
-                        "stage_id": phase_name,
-                        "role": role,
-                        "model": chosen_model,
-                        "type_name": active_type,
-                        "workspace": active_workspace,
-                        "workspace_fallback": workspace_fallback_used,
-                        "studio_id": studio_id,
-                        "ok": False,
-                        "stalled": False,
-                        "quota_exhausted": True,
-                        "quota_reason": q_reason,
-                        "retry_after_s": q_delay["delay_s"],
-                        "resume_at_iso": q_delay["resume_at_iso"],
-                        "duration_s": round(time.monotonic() - overall_t0, 2),
-                        "conversation_id": last_conv_id,
-                        "error": last_err[:220],
-                    },
-                )
-                log(
-                    f"[QUOTA] Agent '{role}' hit persistent rate limit after retries "
-                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
-                )
-                return {
-                    "ok": False,
-                    "label": role,
-                    "stalled": False,
-                    "timed_out": False,
-                    "quota_exhausted": True,
-                    "quota_reason": q_reason,
-                    "retry_after_s": q_delay["delay_s"],
-                    "resume_at_iso": q_delay["resume_at_iso"],
-                    "quota_source": q_delay["source"],
-                    "quota_error": q_err,
-                    "error": last_err[:300],
-                    "workspace_used": active_workspace,
-                    "workspace_fallback": workspace_fallback_used,
-                }
             attempt += 1
             if attempt < attempts:
                 retry_seq += 1
@@ -1381,6 +1444,7 @@ async def safe_call_stateful_agent(
     fallback_tag_key=None,
     known_conv_id=None,
     transient_retries=2,
+    wave_quota_state=None,
 ):
     agent_key = next_agent_key(phase_name)
     if handle is None:
@@ -1402,7 +1466,56 @@ async def safe_call_stateful_agent(
     last_conv_id = getattr(handle, "conversation_id", None) or known_conv_id
     was_stalled = False
 
+    def _finish_stateful_quota(q_err, q_delay, q_reason, err_text, log_msg, *, deferred=False):
+        arena_core.trip_wave_quota_state(wave_quota_state, q_err)
+        emit_live(
+            "agent_finished",
+            {
+                "agent_key": agent_key,
+                "stage_id": phase_name,
+                "role": role,
+                "model": model_label,
+                "ok": False,
+                "stalled": False,
+                "quota_exhausted": True,
+                "quota_reason": q_reason,
+                "retry_after_s": q_delay["delay_s"],
+                "resume_at_iso": q_delay["resume_at_iso"],
+                "duration_s": round(time.monotonic() - overall_t0, 2),
+                "conversation_id": last_conv_id,
+                "error": str(err_text or "")[:220],
+            },
+        )
+        log(log_msg)
+        return {
+            "ok": False,
+            "label": role,
+            "stalled": False,
+            "timed_out": False,
+            "quota_exhausted": True,
+            **({"quota_deferred": True} if deferred else {}),
+            "quota_reason": q_reason,
+            "retry_after_s": q_delay["delay_s"],
+            "resume_at_iso": q_delay["resume_at_iso"],
+            "quota_source": q_delay["source"],
+            "quota_error": q_err,
+            "error": str(err_text or "")[:300],
+        }
+
     while True:
+        if isinstance(wave_quota_state, dict) and wave_quota_state.get("hit"):
+            w_err = wave_quota_state.get("error") or RuntimeError("Wave quota limit reached")
+            q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                w_err, phase_name, role, attempt=quota_wait_cycles_session
+            )
+            return _finish_stateful_quota(
+                q_err,
+                q_delay,
+                q_reason,
+                "Short-circuited before launch: sibling agent in wave hit quota limit",
+                f"[QUOTA] Stateful agent '{role}' short-circuited before launch (wave quota already tripped).",
+                deferred=True,
+            )
         t0 = time.monotonic()
         active_key = agent_key if transient_attempt == 0 else f"{agent_key}_r{transient_attempt}"
         tagged_turn = arena_core.attach_arena_tag(turn_prompt, run_id, active_key)
@@ -1538,97 +1651,78 @@ async def safe_call_stateful_agent(
                 conversation_id=conv_id,
                 error=last_err,
             )
-            _is_long_quota = _is_quota_exc(exc) or (
-                arena_core.is_quota_or_rate_limit_error(last_err)
-                and not arena_core.is_transient_transport_error(exc)
-            )
-            if _is_long_quota:
+            _wave_hit_now = isinstance(wave_quota_state, dict) and bool(wave_quota_state.get("hit"))
+            _is_rate_limit_err = _is_quota_exc(exc) or arena_core.is_quota_or_rate_limit_error(last_err)
+            _is_transient_err = arena_core.is_transient_transport_error(exc)
+            _is_long_quota = _is_quota_exc(exc) or (_is_rate_limit_err and not _is_transient_err)
+            if _is_long_quota or (_wave_hit_now and (_is_rate_limit_err or _is_transient_err)):
+                q_src = exc if _is_rate_limit_err else (wave_quota_state.get("error") or exc)
+                q_err, q_delay, q_reason = _build_quota_error_from_exc(
+                    q_src, phase_name, role, attempt=quota_wait_cycles_session
+                )
+                return _finish_stateful_quota(
+                    q_err,
+                    q_delay,
+                    q_reason,
+                    last_err,
+                    f"[QUOTA] Stateful agent '{role}' intercepted quota limit ({q_reason[:120]}; retry_after={q_delay['delay_s']}s).",
+                )
+            if _is_rate_limit_err:
                 q_err, q_delay, q_reason = _build_quota_error_from_exc(
                     exc, phase_name, role, attempt=quota_wait_cycles_session
                 )
-                emit_live(
-                    "agent_finished",
-                    {
-                        "agent_key": agent_key,
-                        "stage_id": phase_name,
-                        "role": role,
-                        "model": model_label,
-                        "ok": False,
-                        "stalled": False,
-                        "quota_exhausted": True,
-                        "quota_reason": q_reason,
-                        "retry_after_s": q_delay["delay_s"],
-                        "resume_at_iso": q_delay["resume_at_iso"],
-                        "duration_s": round(time.monotonic() - overall_t0, 2),
-                        "conversation_id": last_conv_id,
-                        "error": last_err[:220],
-                    },
-                )
+                _wave_tripped = arena_core.record_wave_rate_limit_hit(wave_quota_state, q_err, threshold=2)
+                _rl_retry_cap = min(1, max_transient)
+                if _wave_tripped or transient_attempt >= _rl_retry_cap:
+                    return _finish_stateful_quota(
+                        q_err,
+                        q_delay,
+                        q_reason,
+                        last_err,
+                        f"[QUOTA] Stateful agent '{role}' short-circuited HTTP 429 retry loop "
+                        f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s).",
+                    )
+                backoff_s = 2.0 * (2 ** transient_attempt)
+                transient_attempt += 1
                 log(
-                    f"[QUOTA] Stateful agent '{role}' intercepted quota limit "
-                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
+                    f"[AUTO-RETRY] Stateful agent '{role}' hit isolated HTTP 429; "
+                    f"waiting {int(backoff_s)}s for 1 bounded retry (attempt {transient_attempt}/{_rl_retry_cap})."
                 )
-                return {
-                    "ok": False,
-                    "label": role,
-                    "stalled": False,
-                    "timed_out": False,
-                    "quota_exhausted": True,
-                    "quota_reason": q_reason,
-                    "retry_after_s": q_delay["delay_s"],
-                    "resume_at_iso": q_delay["resume_at_iso"],
-                    "quota_source": q_delay["source"],
-                    "quota_error": q_err,
-                    "error": last_err[:300],
-                }
-            if arena_core.is_transient_transport_error(exc) and transient_attempt < max_transient:
+                if await arena_core.wait_backoff_or_wave_quota(backoff_s, wave_quota_state):
+                    w_err = (wave_quota_state or {}).get("error") or q_err
+                    q_err_w, q_delay_w, q_reason_w = _build_quota_error_from_exc(
+                        w_err, phase_name, role, attempt=quota_wait_cycles_session
+                    )
+                    return _finish_stateful_quota(
+                        q_err_w,
+                        q_delay_w,
+                        q_reason_w,
+                        last_err,
+                        f"[QUOTA] Stateful agent '{role}' aborted HTTP 429 retry after wave quota flag tripped.",
+                        deferred=True,
+                    )
+                continue
+            if _is_transient_err and transient_attempt < max_transient:
                 backoff_s = 2.0 * (2 ** transient_attempt)
                 transient_attempt += 1
                 log(
                     f"[AUTO-RETRY] Stateful agent '{role}' hit transient transport error; "
                     f"retrying in {int(backoff_s)}s (attempt {transient_attempt}/{max_transient})."
                 )
-                await asyncio.sleep(backoff_s)
+                if await arena_core.wait_backoff_or_wave_quota(backoff_s, wave_quota_state):
+                    w_err = (wave_quota_state or {}).get("error") or RuntimeError("Wave quota limit reached")
+                    q_err_w, q_delay_w, q_reason_w = _build_quota_error_from_exc(
+                        w_err, phase_name, role, attempt=quota_wait_cycles_session
+                    )
+                    return _finish_stateful_quota(
+                        q_err_w,
+                        q_delay_w,
+                        q_reason_w,
+                        last_err,
+                        f"[QUOTA] Stateful agent '{role}' aborted transient retry after wave quota flag tripped.",
+                        deferred=True,
+                    )
                 continue
-            if arena_core.is_quota_or_rate_limit_error(last_err):
-                q_err, q_delay, q_reason = _build_quota_error_from_exc(
-                    exc, phase_name, role, attempt=quota_wait_cycles_session
-                )
-                emit_live(
-                    "agent_finished",
-                    {
-                        "agent_key": agent_key,
-                        "stage_id": phase_name,
-                        "role": role,
-                        "model": model_label,
-                        "ok": False,
-                        "stalled": False,
-                        "quota_exhausted": True,
-                        "quota_reason": q_reason,
-                        "retry_after_s": q_delay["delay_s"],
-                        "resume_at_iso": q_delay["resume_at_iso"],
-                        "duration_s": round(time.monotonic() - overall_t0, 2),
-                        "conversation_id": last_conv_id,
-                        "error": last_err[:220],
-                    },
-                )
-                log(
-                    f"[QUOTA] Stateful agent '{role}' hit persistent rate limit after retries "
-                    f"({q_reason[:120]}; retry_after={q_delay['delay_s']}s)."
-                )
-                return {
-                    "ok": False,
-                    "label": role,
-                    "stalled": False,
-                    "timed_out": False,
-                    "quota_exhausted": True,
-                    "quota_reason": q_reason,
-                    "retry_after_s": q_delay["delay_s"],
-                    "resume_at_iso": q_delay["resume_at_iso"],
-                    "quota_source": q_delay["source"],
-                    "quota_error": q_err,
-                    "error": last_err[:300],
-                }
             log(f"[ANTI-CRASH] Stateful agent '{role}' skipped: {arena_core.strip_long_dashes(last_err)[:160]}")
             break
 
@@ -2160,7 +2254,21 @@ if _toolkit_mod is not None:
     _tool_index = _toolkit_mod.build_tool_index(workspace_facts.get("installed_mcps"), studio_blend)
     _skill_index = _skill_index if _skill_index["docs"] else None
     _tool_index = _tool_index if _tool_index["docs"] else None
-require_launch_proof = bool(_toolkit_mod is not None and args.get("require_launch_proof", requires_concrete_proof and apply_to_workspace))
+_explicit_require_launch_proof = (
+    bool(args.get("require_launch_proof")) if "require_launch_proof" in args else None
+)
+require_launch_proof = bool(
+    _toolkit_mod is not None
+    and (
+        _explicit_require_launch_proof
+        if _explicit_require_launch_proof is not None
+        else (
+            requires_concrete_proof
+            and apply_to_workspace
+            and not arena_core.is_pure_media_or_3d_run(active_studios)
+        )
+    )
+)
 launch_proof_path = os.path.join(run_dir, "launch_proof.json")
 launch_rule = ""
 launch_check = {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
@@ -2172,7 +2280,13 @@ def _check_launch(candidate):
     if not require_launch_proof:
         return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
     touched = (candidate.get("files_touched") if isinstance(candidate, dict) else None) or []
-    return _toolkit_mod.check_launch_proofs(launch_proof_path, _toolkit_mod.find_runnable_targets(cwd, touched))
+    raw_targets = _toolkit_mod.find_runnable_targets(cwd, touched)
+    targets = arena_core.filter_runnable_targets_for_launch_proof(
+        raw_targets,
+        active_studios=active_studios,
+        explicit_require_launch_proof=_explicit_require_launch_proof,
+    )
+    return _toolkit_mod.check_launch_proofs(launch_proof_path, targets)
 _run_ledger = (
     _harness_guards_mod.RunLedger()
     if (
@@ -2198,6 +2312,7 @@ tech_judge_state = {"conv_id": None, "handle": None}
 effective_goal_title = arg_goal_title
 effective_goal_subtitle = arg_goal_subtitle
 _final_workflow_output = None
+_run_finished_emitted = False
 
 try:
     if git_enabled:
@@ -2485,6 +2600,8 @@ Scoping Instructions
             installed_skill_names, enabled_mcp_names, available_binaries
         )
 
+        s1_wave_quota_state = arena_core.create_wave_quota_state()
+
         async def run_stage1_job(job):
             kind, sid = job
             if kind == "director":
@@ -2499,6 +2616,7 @@ Scoping Instructions
                         model=model_tier,
                         retries=1,
                         detail_fr="Reframes brief, selects skills, and sizes the parallel squad",
+                        wave_quota_state=s1_wave_quota_state,
                     ),
                 )
             prof = profiles_data["studios"].get(sid, profiles_data["studios"]["general"])
@@ -2538,6 +2656,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
                     retries=0,
                     studio_id=sid,
                     detail_fr=f"Gathering live references and baselines for {prof['display_name']}",
+                    wave_quota_state=s1_wave_quota_state,
                 ),
             )
 
@@ -2545,6 +2664,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         pending_s1_jobs = list(stage1_jobs)
         completed_s1_map = {}
         while pending_s1_jobs:
+            s1_wave_quota_state = arena_core.create_wave_quota_state()
             s1_batch = await parallel(pending_s1_jobs, run_stage1_job)
             retry_s1_jobs = []
             s1_quota_outs = []
@@ -2834,8 +2954,14 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
     lead_kit_block = judge_kit_block = ""
     if require_launch_proof:
         _scope_paths = [tok for a in angles for tok in arena_core._split_scope_tokens(a.get("owned_scope"))]
-        _run_target = _toolkit_mod.find_runnable_target(cwd, _scope_paths) or _toolkit_mod.find_runnable_target(cwd)
-        if _run_target or set(active_studios) & {"apps_web_ui", "games", "3d_webgl"}:
+        _raw_targets = _toolkit_mod.find_runnable_targets(cwd, _scope_paths) or _toolkit_mod.find_runnable_targets(cwd)
+        _filtered_targets = arena_core.filter_runnable_targets_for_launch_proof(
+            _raw_targets,
+            active_studios=active_studios,
+            explicit_require_launch_proof=_explicit_require_launch_proof,
+        )
+        _run_target = next(iter(_filtered_targets), None)
+        if _run_target or set(active_studios) & {"apps_web_ui", "games"}:
             launch_rule = _toolkit_mod.launch_proof_rule(launch_proof_path, (_run_target or {}).get("kind", ""))
     _stack_text = _workspace_stack_text()
     if _skill_index or _tool_index:
@@ -3336,7 +3462,7 @@ Keep output ultra-compact: max 5 verified references, 5 exact specs/tokens, 5 ba
         _pipeline_mod = _load_sibling_module("foxswarm_pipeline")
         _pipeline_fn = getattr(_pipeline_mod, "run_wave_with_pipelined_groups", None) if _pipeline_mod is not None else None
 
-        async def _run_group_synth_for_pass(pass_num, g_idx, g_entries):
+        async def _run_group_synth_for_pass(pass_num, g_idx, g_entries, wave_quota_state=None):
             group_track_index = arena_core.format_track_index_for_prompt(
                 g_entries,
                 heading_prefix="Builder" if is_parallel_builders else "Specialist",
@@ -3387,6 +3513,7 @@ Constraints & Isolation
                     else f"Condensing group {g_idx} ({len(g_entries)} agents) in read-only sandbox"
                 ),
                 type_name=arena_core.resolve_worker_type_name("stage_2_semi"),
+                wave_quota_state=wave_quota_state,
             )
 
         all_candidates = []
@@ -3514,16 +3641,10 @@ Constraints & Isolation
                 can_apply=apply_to_workspace,
             )
             word_cap_hint = "600 words" if direct_disjoint_write else ("1,400 words" if is_focused_single else ("2,200 words" if is_parallel_builders else "1,200 words"))
-            wave_quota_state = {"hit": False, "error": None, "delay_s": -1}
+            wave_quota_state = arena_core.create_wave_quota_state()
 
             def _record_wave_quota(q_err_obj):
-                if q_err_obj is None:
-                    return
-                wave_quota_state["hit"] = True
-                d_s = int(getattr(q_err_obj, "retry_after_s", 0) or 0)
-                if wave_quota_state["error"] is None or d_s > wave_quota_state["delay_s"]:
-                    wave_quota_state["error"] = q_err_obj
-                    wave_quota_state["delay_s"] = d_s
+                arena_core.trip_wave_quota_state(wave_quota_state, q_err_obj)
 
             async def run_comp(indexed_item):
                 pos_idx, pair_or_ang = indexed_item
@@ -3591,10 +3712,13 @@ Constraints & Isolation
                     focused_proof_lines.append(f"- Visual A/B: {visual_ab_rule}")
                 if video_fast_rule:
                     focused_proof_lines.append(f"- Video keyframes-first: {video_fast_rule}")
+                if heavy_media_render_hint:
+                    focused_proof_lines.append(f"- {heavy_media_render_hint}")
                 focused_proof_lines.append(
                     f"- Live jury notes check: Before any heavy final render and before finish, check {jury_notes_path} via read_file if present."
                 )
                 focused_proof_block = ("\nExecution & Proof Rules\n" + "\n".join(focused_proof_lines) + "\n") if is_focused_single else ""
+                worker_heavy_hint_line = f"\n- {heavy_media_render_hint}" if (heavy_media_render_hint and not is_focused_single) else ""
                 active_speed_rule = speed_rule_focused if is_focused_single else speed_rule_worker
                 isolation_line = (
                     "- Isolation: You are the sole specialist on this run; never invent missing files or APIs, report gaps explicitly."
@@ -3630,7 +3754,7 @@ Look-Dev & Quality Bar
 {curated_vocab_block}{grounding_block}{smart_memory_specialist_block}
 Working Rules
 {isolation_line}
-{active_speed_rule}
+{active_speed_rule}{worker_heavy_hint_line}
 - DON'T violate workspace write rules or dump whole files/boilerplate. INSTEAD follow: {comp_write_rule} Keep solution under {word_cap_hint} with exact patches/decisions and 3 to 6 sharpest items in key_decisions. {write_why}
 - DON'T guess unseen interfaces or emit em-dashes/en-dashes. INSTEAD inspect real files before referencing symbols, report any missing contract explicitly, and keep zero long dashes. BECAUSE fabricated APIs or dash leaks trigger automatic Jury rejection.
 """,
@@ -3640,6 +3764,7 @@ Working Rules
                     model=model_tier,
                     retries=1 if is_focused_single else 0,
                     is_focused=is_focused_single,
+                    wave_quota_state=wave_quota_state,
                     detail_fr=(
                         f"Executing focused specialist '{a['name']}'"
                         if is_focused_single
@@ -3748,7 +3873,7 @@ Working Rules
                                 ),
                             },
                         )
-                    g_res = await _run_group_synth_for_pass(1, g_idx_p, g_entries_p)
+                    g_res = await _run_group_synth_for_pass(1, g_idx_p, g_entries_p, wave_quota_state=wave_quota_state)
                     if isinstance(g_res, dict) and g_res.get("quota_exhausted"):
                         _record_wave_quota(g_res.get("quota_error"))
                     elif isinstance(g_res, dict) and g_res.get("ok"):
@@ -4026,14 +4151,17 @@ Working Rules
                 },
             )
 
+            g_wave_quota_state = arena_core.create_wave_quota_state()
+
             async def run_group_synth(indexed_group):
                 g_idx, g_entries = indexed_group
-                return await _run_group_synth_for_pass(synth_pass, g_idx, g_entries)
+                return await _run_group_synth_for_pass(synth_pass, g_idx, g_entries, wave_quota_state=g_wave_quota_state)
 
             _current_stage_id = "stage_2_semi"
             pending_groups = list(enumerate(groups, start=1))
             settled_groups_map = {}
             while pending_groups:
+                g_wave_quota_state = arena_core.create_wave_quota_state()
                 batch_g_outcomes = await parallel(pending_groups, run_group_synth)
                 retry_groups = []
                 quota_g_outs = []
@@ -4224,6 +4352,7 @@ Working Rules
         )
 
         video_fast_line = f"- Video keyframes-first: {video_fast_rule}" if video_fast_rule else ""
+        heavy_render_line = f"- {heavy_media_render_hint}\n" if heavy_media_render_hint else ""
         track_files_heading = "Parallel Module Patch Files" if is_parallel_builders else "Specialist Track Files"
         _current_stage_id = "stage_2_synth"
         while True:
@@ -4240,7 +4369,7 @@ Execution Mandate
 - Visual proof: {visual_artifact_rule}
 - Visual A/B: {visual_ab_rule}
 {video_fast_line}
-- Look-Dev bar: {look_dev_brief}
+{heavy_render_line}- Look-Dev bar: {look_dev_brief}
 {lead_kit_block}{inline_req_block}{worker_workspace_block}{compact_contracts_block}{smart_memory_lead_block}{missing_tracks_block}
 {track_files_heading} ({len(current_track_entries)} Files, Read Every File via read_file)
 {lead_track_index}
@@ -4920,6 +5049,8 @@ Scoring Rules & Constraints
 - DON'T set world_benchmark_passed: false or anti_patterns_triggered for minor polish or out-of-scope viewports. INSTEAD reserve them for real critical defects and place optional user-visible polish tweaks in minor_polish_issues (-1 pt each, max -3, never triggers a hard cap). BECAUSE fair scoring separates polish from blockers.
 """
 
+            judge_wave_quota_state = arena_core.create_wave_quota_state()
+
             async def run_dual_judge(slot):
                 if slot == "tech":
                     active_handle = tech_judge_state.get("handle")
@@ -4934,6 +5065,7 @@ Scoring Rules & Constraints
                             detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
                             fallback_tag_key="stage_3_tech_judge",
                             known_conv_id=tech_judge_state["conv_id"],
+                            wave_quota_state=judge_wave_quota_state,
                         )
                         if res_t.get("conversation_id"):
                             tech_judge_state["conv_id"] = res_t["conversation_id"]
@@ -4957,6 +5089,7 @@ Scoring Rules & Constraints
                                 model=model_tier,
                                 retries=0,
                                 detail_fr=f"Fresh stateless engineering recovery audit (round {round_idx})",
+                                wave_quota_state=judge_wave_quota_state,
                             )
                         return res_t
                     return await safe_run_agent(
@@ -4968,6 +5101,7 @@ Scoring Rules & Constraints
                         model=model_tier,
                         retries=0,
                         detail_fr=f"Auditing proofs and engineering quality (round {round_idx})",
+                        wave_quota_state=judge_wave_quota_state,
                     )
                 extra_num = int(slot.split("_", 1)[1]) if slot != "bench" else 2
                 j_title = "World Benchmark Judge" if slot == "bench" else {3: "Adversarial Edge-Case & Security Judge", 4: "Spec Traceability & UX Flow Judge"}.get(extra_num, f"Independent Specialist Judge #{extra_num}")
@@ -4989,12 +5123,14 @@ Scoring Rules & Constraints
                         if slot == "bench"
                         else f"Running {j_title.lower()} audit (round {round_idx})"
                     ),
+                    wave_quota_state=judge_wave_quota_state,
                 )
 
             all_judge_slots = ["tech", "bench"] + [f"extra_{k}" for k in range(3, judges_count + 1)]
             pending_judge_slots = list(all_judge_slots)
             settled_judge_map = {}
             while pending_judge_slots:
+                judge_wave_quota_state = arena_core.create_wave_quota_state()
                 batch_j_out = await parallel(pending_judge_slots, run_dual_judge)
                 retry_judge_slots = []
                 quota_j_outs = []
@@ -5066,6 +5202,9 @@ Scoring Rules & Constraints
             media_probe=preflight.get("media_probe"),
             contract_drift=preflight.get("contract_drift"),
             launch_proof=launch_check,
+            raw_task=raw_task,
+            active_studios=(None if _explicit_require_launch_proof else active_studios),
+            work_dir=cwd,
         )
         ranking = arena_core.compute_round_ranking(verdicts)
         telemetry.record_round_caps(ranking)
@@ -5451,6 +5590,7 @@ Scoring Rules & Constraints
                 imp_scope_lines += f"\n- Owned scope (strict): {_f_own}"
             if _f_dnt:
                 imp_scope_lines += f"\n- Do not touch: {_f_dnt}"
+        imp_heavy_hint_line = f"\n- {heavy_media_render_hint}" if heavy_media_render_hint else ""
         imp_prompt = f"""Role: Surgical Improver (Round {round_idx + 1} · {fix_mode})
 
 Fix EVERY blocking issue, minor polish issue, cap trigger, disk error, and anti-pattern listed right below WITHOUT breaking existing strengths, Look-Dev, or quality gates.
@@ -5467,7 +5607,7 @@ Mission & Project Dossier
 
 Constraints & Execution Rule
 - Isolation: You have zero visibility into other concurrent workers beyond this brief; never invent missing files or APIs, report gaps explicitly.
-{speed_rule_lead}
+{speed_rule_lead}{imp_heavy_hint_line}
 - Live jury notes check: Before any heavy final render (e.g. MP4 export) and before finish, re-read {jury_notes_path} via read_file (and inspect any new attachment paths via read_file) so fresh remarks fold into this pass without double renders.
 - DON'T return the prior deliverable unchanged or regress strengths_to_preserve. INSTEAD resolve every blocker, minor polish item, cap trigger, and Live User Follow-Up Steering surgically. BECAUSE regressions trigger automatic Git/backup rollback.
 - DON'T edit visual UI blind, spawn visible windows, or loop heavy builds mid-patch. INSTEAD inspect current PNGs via read_file, apply patches, run the full verification suite ONCE silently (headless, 0 visible windows), and inspect refreshed PNGs via read_file. BECAUSE verified pixels and single-pass QA protect quality and wall budget.
@@ -5803,6 +5943,7 @@ Constraints & Execution Rule
             "summary_fr": summary_line,
         },
     )
+    _run_finished_emitted = True
     arena_core.update_latest_run_pointer(
         run_id,
         final_status,
@@ -5821,215 +5962,297 @@ Constraints & Execution Rule
         runs_dir=runs_dir,
     )
     _final_workflow_output = result
-except _quota_exc_types() as q_exc:
-    if _git_snap_task is not None and not _git_snap_task.done():
-        try:
-            pre_run_git_tree, pre_run_git_files = await asyncio.wait_for(asyncio.shield(_git_snap_task), timeout=2.0)
-            _git_snap_task = None
-            if not best_git_tree:
-                best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
-            state["pre_run_git_tree"] = pre_run_git_tree
-            state["pre_run_git_files"] = sorted(pre_run_git_files)
-        except BaseException:
-            pass
-    # Rollback-safe graceful paused_quota exit: NEVER roll back completed tracks or workspace progress.
-    paused_stage = str(getattr(q_exc, "stage_id", "") or _current_stage_id or "unknown")
-    clean_reason = arena_core.sanitize_quota_reason(getattr(q_exc, "reason", "") or str(q_exc))
-    resume_after_s = max(1, int(getattr(q_exc, "retry_after_s", 0) or quota_default_wait_seconds))
-    resume_at_iso = str(getattr(q_exc, "resume_at_iso", "") or "")
-    if not resume_at_iso:
-        resume_at_iso = datetime.datetime.fromtimestamp(
-            time.time() + resume_after_s, tz=datetime.timezone.utc
-        ).isoformat(timespec="seconds").replace("+00:00", "Z")
-    state["execution_mode"] = execution_mode
-    state["effective_workspace"] = comp_workspace if "comp_workspace" in locals() else workspace_mode
-    state["telemetry"] = telemetry.summary()
-    paused_token_line = state["telemetry"]["token_usage"].get("line", "")
-    if paused_token_line:
-        log(f"[TOKENS] {paused_token_line}")
-    paused_ckpt = _persist_resume_checkpoint(
-        status="paused_quota",
-        paused_stage=paused_stage,
-        quota_reason=clean_reason,
-        resume_after_s=resume_after_s,
-        resume_at_iso=resume_at_iso,
-        auto_resume_enabled=False,
-        force_write=True,
-    )
-    handoff = arena_core.build_paused_quota_handoff(
-        run_id,
-        paused_ckpt,
-        workflow_script_path="skills/foxswarm/scripts/foxswarm_workflow.py",
-    )
-    if not isinstance(handoff, dict):
-        handoff = {}
-    r_args_final = dict(paused_ckpt.get("resume_args") or _build_resume_args())
-    r_args_final["resume_run_id"] = str(run_id)
-    handoff["status"] = "paused_quota"
-    if paused_token_line:
-        handoff["token_usage_line"] = paused_token_line
-    handoff["approved"] = False
-    handoff["run_id"] = str(run_id)
-    handoff["resume_run_id"] = str(run_id)
-    handoff.setdefault("paused_stage", paused_stage)
-    handoff.setdefault("quota_reason", clean_reason)
-    handoff.setdefault("resume_after_s", int(resume_after_s))
-    handoff.setdefault("resume_at_iso", resume_at_iso)
-    handoff.setdefault("quota_wait_attempts", int(quota_wait_attempts))
-    handoff.setdefault("completed_tracks", _get_completed_tracks_list())
-    handoff.setdefault("pending_tracks", _get_pending_tracks_list())
-    handoff.setdefault("completed_groups", list(_completed_groups_records))
-    handoff.setdefault("current_round", int(_current_round_num or 0))
-    handoff.setdefault("best_git_tree", best_git_tree)
-    handoff.setdefault("resume_args", r_args_final)
-    if not isinstance(handoff.get("schedule_tool_call"), dict) or not handoff["schedule_tool_call"].get("Prompt"):
-        handoff["schedule_tool_call"] = {
-            "DurationSeconds": int(resume_after_s),
-            "Prompt": (
-                f"Resume FoxSwarm run {run_id} after quota reset by calling run_workflow with "
-                f"ScriptPath=skills/foxswarm/scripts/foxswarm_workflow.py and resume_run_id={run_id}."
-            ),
-        }
-    handoff.setdefault("resume_cli_command", f"python skills/foxswarm/scripts/foxswarm_resume.py --run-id {run_id}")
-    emit_live(
-        "quota_paused",
-        {
-            "status": "paused_quota",
-            "stage_id": paused_stage,
-            "paused_stage": paused_stage,
-            "quota_reason": clean_reason,
-            "reason": clean_reason,
-            "resume_after_s": int(resume_after_s),
-            "retry_after_s": int(resume_after_s),
-            "resume_at_iso": resume_at_iso,
-            "quota_wait_attempts": int(quota_wait_attempts),
-            "auto_resume": False,
-            "auto_resume_enabled": False,
-            "handoff_ready": True,
-            "completed_tracks_count": len(handoff["completed_tracks"]),
-            "pending_tracks_count": len(handoff["pending_tracks"]),
-            "current_round": int(handoff["current_round"]),
-            "schedule_tool_call": handoff["schedule_tool_call"],
-            "detail_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
-        },
-    )
-    emit_live(
-        "run_finished",
-        {
-            "status": "paused_quota",
-            "approved": False,
-            "run_id": str(run_id),
-            "resume_run_id": str(run_id),
-            "paused_stage": paused_stage,
-            "quota_reason": clean_reason,
-            "resume_at_iso": resume_at_iso,
-            "resume_after_s": int(resume_after_s),
-            "quota_wait_attempts": int(quota_wait_attempts),
-            "completed_tracks_count": len(handoff["completed_tracks"]),
-            "pending_tracks_count": len(handoff["pending_tracks"]),
-            "summary_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
-        },
-    )
-    arena_core.update_latest_run_pointer(
-        run_id,
-        "paused_quota",
-        raw_task=raw_task,
-        extra={
-            "profile": profile_name,
-            "active_studios": active_studios,
-            "execution_mode": execution_mode,
-            "fast_start": fast_start_enabled,
-            "paused_stage": paused_stage,
-            "quota_reason": clean_reason,
-            "resume_after_s": int(resume_after_s),
-            "resume_at_iso": resume_at_iso,
-            "quota_wait_attempts": int(quota_wait_attempts),
-            "completed_tracks_count": len(handoff["completed_tracks"]),
-            "pending_tracks_count": len(handoff["pending_tracks"]),
-            **({"goal_title": effective_goal_title} if effective_goal_title else {}),
-            **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
-        },
-        runs_dir=runs_dir,
-    )
-    log(
-        f"[QUOTA-HANDOFF] Run {run_id} paused cleanly at '{paused_stage}' "
-        f"(0 rollback, {len(handoff['completed_tracks'])} completed track(s) preserved, "
-        f"{len(handoff['pending_tracks'])} pending, ETA {resume_at_iso})."
-    )
-    _final_workflow_output = handoff
 except BaseException as exc:
-    if _git_snap_task is not None and not _git_snap_task.done():
-        _git_snap_task.cancel()
-    try:
-        exc_name = type(exc).__name__
-        low_exc = str(exc).lower()
-        is_cancel = (
-            isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit))
-            or exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit")
-            or any(tok in low_exc for tok in ("cancelled by user", "workflow cancelled", "canceled by user"))
-        )
-        term_status = "cancelled" if is_cancel else "failed"
-        err_msg = f"{exc_name}: {str(exc)[:220]}"
-        rollback_action = "none"
-        if apply_to_workspace and workspace_touched_by_run and (not has_verified_keep or workspace_dirty_unverified):
+    if _is_quota_exc(exc):
+        q_exc = exc
+        if _git_snap_task is not None and not _git_snap_task.done():
             try:
-                if git_enabled:
-                    rb_tree = pre_run_git_tree if not has_verified_keep else (best_git_tree or pre_run_git_tree)
-                    rb_files = pre_run_git_files if not has_verified_keep else (best_git_files if best_git_tree else pre_run_git_files)
-                    if rb_tree:
-                        ok_rb = arena_core.restore_git_tree(git_root, temp_git_index, rb_tree, rb_files)
-                        rollback_action = f"git_rollback:{rb_tree[:8]}({'ok' if ok_rb else 'err'})"
-                elif backup_safety:
-                    rb_bak = pre_run_nongit_backup if not has_verified_keep else (best_nongit_backup or pre_run_nongit_backup)
-                    rb_inv = pre_run_nongit_inventory if not has_verified_keep else (
-                        best_nongit_inventory if best_nongit_inventory is not None else pre_run_nongit_inventory
-                    )
-                    if rb_bak or rb_inv is not None:
-                        ok_rb = arena_core.restore_workspace_files(
-                            rb_bak,
-                            work_dir=cwd,
-                            baseline_files=rb_inv,
-                            scopes=nongit_inventory_scopes,
-                            candidate_files=(current_candidate.get("files_touched") or []) if "current_candidate" in locals() and isinstance(current_candidate, dict) else [],
-                            exclude_dirs=[runs_dir],
-                        )
-                        rollback_action = f"nongit_rollback({'ok' if ok_rb else 'err'})"
-            except Exception as rb_exc:
-                rollback_action = f"rollback_err:{str(rb_exc)[:80]}"
-        state["status"] = term_status
-        state["error"] = err_msg
-        state["rollback_action"] = rollback_action
-        _persist_resume_checkpoint(status=term_status)
+                pre_run_git_tree, pre_run_git_files = await asyncio.wait_for(asyncio.shield(_git_snap_task), timeout=2.0)
+                _git_snap_task = None
+                if not best_git_tree:
+                    best_git_tree, best_git_files = pre_run_git_tree, set(pre_run_git_files)
+                state["pre_run_git_tree"] = pre_run_git_tree
+                state["pre_run_git_files"] = sorted(pre_run_git_files)
+            except BaseException:
+                pass
+        # Rollback-safe graceful paused_quota exit: NEVER roll back completed tracks or workspace progress.
+        paused_stage = str(getattr(q_exc, "stage_id", "") or _current_stage_id or "unknown")
+        clean_reason = arena_core.sanitize_quota_reason(getattr(q_exc, "reason", "") or str(q_exc))
+        resume_after_s = max(1, int(getattr(q_exc, "retry_after_s", 0) or quota_default_wait_seconds))
+        resume_at_iso = str(getattr(q_exc, "resume_at_iso", "") or "")
+        if not resume_at_iso:
+            resume_at_iso = datetime.datetime.fromtimestamp(
+                time.time() + resume_after_s, tz=datetime.timezone.utc
+            ).isoformat(timespec="seconds").replace("+00:00", "Z")
+        state["execution_mode"] = execution_mode
+        state["effective_workspace"] = comp_workspace if "comp_workspace" in locals() else workspace_mode
+        paused_token_line = ""
+        try:
+            state["telemetry"] = telemetry.summary()
+            paused_token_line = (state["telemetry"].get("token_usage") or {}).get("line", "")
+            if paused_token_line:
+                log(f"[TOKENS] {paused_token_line}")
+        except Exception:
+            pass
+        try:
+            paused_ckpt = _persist_resume_checkpoint(
+                status="paused_quota",
+                paused_stage=paused_stage,
+                quota_reason=clean_reason,
+                resume_after_s=resume_after_s,
+                resume_at_iso=resume_at_iso,
+                auto_resume_enabled=False,
+                force_write=True,
+            )
+        except Exception:
+            state["status"] = "paused_quota"
+            state["paused_stage"] = paused_stage
+            state["quota_reason"] = clean_reason
+            state["resume_after_s"] = int(resume_after_s)
+            state["resume_at_iso"] = resume_at_iso
+            paused_ckpt = {}
+        try:
+            handoff = arena_core.build_paused_quota_handoff(
+                run_id,
+                paused_ckpt,
+                workflow_script_path="skills/foxswarm/scripts/foxswarm_workflow.py",
+            )
+        except Exception:
+            handoff = {}
+        if not isinstance(handoff, dict):
+            handoff = {}
+        r_args_final = dict((paused_ckpt or {}).get("resume_args") or _build_resume_args())
+        r_args_final["resume_run_id"] = str(run_id)
+        handoff["status"] = "paused_quota"
+        if paused_token_line:
+            handoff["token_usage_line"] = paused_token_line
+        handoff["approved"] = False
+        handoff["run_id"] = str(run_id)
+        handoff["resume_run_id"] = str(run_id)
+        handoff.setdefault("paused_stage", paused_stage)
+        handoff.setdefault("quota_reason", clean_reason)
+        handoff.setdefault("resume_after_s", int(resume_after_s))
+        handoff.setdefault("resume_at_iso", resume_at_iso)
+        handoff.setdefault("quota_wait_attempts", int(quota_wait_attempts))
+        handoff.setdefault("completed_tracks", _get_completed_tracks_list())
+        handoff.setdefault("pending_tracks", _get_pending_tracks_list())
+        handoff.setdefault("completed_groups", list(_completed_groups_records))
+        handoff.setdefault("current_round", int(_current_round_num or 0))
+        handoff.setdefault("best_git_tree", best_git_tree)
+        handoff.setdefault("resume_args", r_args_final)
+        if not isinstance(handoff.get("schedule_tool_call"), dict) or not handoff["schedule_tool_call"].get("Prompt"):
+            handoff["schedule_tool_call"] = {
+                "DurationSeconds": int(resume_after_s),
+                "Prompt": (
+                    f"Resume FoxSwarm run {run_id} after quota reset by calling run_workflow with "
+                    f"ScriptPath=skills/foxswarm/scripts/foxswarm_workflow.py and resume_run_id={run_id}."
+                ),
+            }
+        handoff.setdefault("resume_cli_command", f"python skills/foxswarm/scripts/foxswarm_resume.py --run-id {run_id}")
+        try:
+            emit_live(
+                "quota_paused",
+                {
+                    "status": "paused_quota",
+                    "stage_id": paused_stage,
+                    "paused_stage": paused_stage,
+                    "quota_reason": clean_reason,
+                    "reason": clean_reason,
+                    "resume_after_s": int(resume_after_s),
+                    "retry_after_s": int(resume_after_s),
+                    "resume_at_iso": resume_at_iso,
+                    "quota_wait_attempts": int(quota_wait_attempts),
+                    "auto_resume": False,
+                    "auto_resume_enabled": False,
+                    "handoff_ready": True,
+                    "completed_tracks_count": len(handoff["completed_tracks"]),
+                    "pending_tracks_count": len(handoff["pending_tracks"]),
+                    "current_round": int(handoff["current_round"]),
+                    "schedule_tool_call": handoff["schedule_tool_call"],
+                    "detail_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
+                },
+            )
+        except Exception:
+            pass
         emit_live(
             "run_finished",
             {
-                "status": term_status,
-                "error": err_msg,
-                "rollback_action": rollback_action,
+                "status": "paused_quota",
                 "approved": False,
-                "summary_fr": "Swarm cancelled by user" if is_cancel else f"Swarm stopped ({exc_name})",
+                "run_id": str(run_id),
+                "resume_run_id": str(run_id),
+                "paused_stage": paused_stage,
+                "quota_reason": clean_reason,
+                "resume_at_iso": resume_at_iso,
+                "resume_after_s": int(resume_after_s),
+                "quota_wait_attempts": int(quota_wait_attempts),
+                "completed_tracks_count": len(handoff["completed_tracks"]),
+                "pending_tracks_count": len(handoff["pending_tracks"]),
+                "summary_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}",
             },
         )
-        arena_core.update_latest_run_pointer(
-            run_id,
-            term_status,
-            raw_task=raw_task,
-            extra={
-                "profile": profile_name,
-                "active_studios": active_studios,
-                "execution_mode": execution_mode,
-                "fast_start": fast_start_enabled,
-                "error": err_msg,
-                "rollback_action": rollback_action,
-                **({"goal_title": effective_goal_title} if effective_goal_title else {}),
-                **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
-            },
-            runs_dir=runs_dir,
+        _run_finished_emitted = True
+        try:
+            arena_core.update_latest_run_pointer(
+                run_id,
+                "paused_quota",
+                raw_task=raw_task,
+                extra={
+                    "profile": profile_name,
+                    "active_studios": active_studios,
+                    "execution_mode": execution_mode,
+                    "fast_start": fast_start_enabled,
+                    "paused_stage": paused_stage,
+                    "quota_reason": clean_reason,
+                    "resume_after_s": int(resume_after_s),
+                    "resume_at_iso": resume_at_iso,
+                    "quota_wait_attempts": int(quota_wait_attempts),
+                    "completed_tracks_count": len(handoff["completed_tracks"]),
+                    "pending_tracks_count": len(handoff["pending_tracks"]),
+                    **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+                    **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+                },
+                runs_dir=runs_dir,
+            )
+        except Exception:
+            pass
+        log(
+            f"[QUOTA-HANDOFF] Run {run_id} paused cleanly at '{paused_stage}' "
+            f"(0 rollback, {len(handoff['completed_tracks'])} completed track(s) preserved, "
+            f"{len(handoff['pending_tracks'])} pending, ETA {resume_at_iso})."
         )
-    except Exception:
-        pass
-    raise
+        _final_workflow_output = handoff
+    else:
+        if _git_snap_task is not None and not _git_snap_task.done():
+            _git_snap_task.cancel()
+        try:
+            exc_name = type(exc).__name__
+            low_exc = str(exc).lower()
+            is_user_cancel_sentinel = arena_core.is_run_cancelled_sentinel(run_id, runs_dir=runs_dir)
+            is_explicit_user_cancel = is_user_cancel_sentinel or any(
+                tok in low_exc for tok in ("cancelled by user", "workflow cancelled", "canceled by user")
+            )
+            if state.get("status") == "paused_quota" and not is_explicit_user_cancel:
+                # Interrupted externally while already parked in paused_quota wait: preserve paused_quota & emit run_finished.
+                paused_stage = str(state.get("paused_stage") or _current_stage_id or "unknown")
+                clean_reason = str(state.get("quota_reason") or "Quota or rate limit reached")
+                resume_at_iso = str(state.get("resume_at_iso") or "")
+                resume_after_s = max(0, int(state.get("resume_after_s") or 0))
+                emit_live(
+                    "run_finished",
+                    {
+                        "status": "paused_quota",
+                        "approved": False,
+                        "run_id": str(run_id),
+                        "resume_run_id": str(run_id),
+                        "paused_stage": paused_stage,
+                        "quota_reason": clean_reason,
+                        "resume_at_iso": resume_at_iso,
+                        "resume_after_s": resume_after_s,
+                        "quota_wait_attempts": int(quota_wait_attempts),
+                        "completed_tracks_count": len(_get_completed_tracks_list()),
+                        "pending_tracks_count": len(_get_pending_tracks_list()),
+                        "summary_fr": f"Paused cleanly on quota at {paused_stage}; resume scheduled for {resume_at_iso}" if resume_at_iso else f"Paused cleanly on quota at {paused_stage}",
+                    },
+                )
+                _run_finished_emitted = True
+            else:
+                is_cancel = (
+                    isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit))
+                    or exc_name in ("CancelledError", "KeyboardInterrupt", "GeneratorExit")
+                    or is_explicit_user_cancel
+                )
+                term_status = "cancelled" if is_cancel else "failed"
+                err_msg = f"{exc_name}: {str(exc)[:220]}"
+                rollback_action = "none"
+                if apply_to_workspace and workspace_touched_by_run and (not has_verified_keep or workspace_dirty_unverified):
+                    try:
+                        if git_enabled:
+                            rb_tree = pre_run_git_tree if not has_verified_keep else (best_git_tree or pre_run_git_tree)
+                            rb_files = pre_run_git_files if not has_verified_keep else (best_git_files if best_git_tree else pre_run_git_files)
+                            if rb_tree:
+                                ok_rb = arena_core.restore_git_tree(git_root, temp_git_index, rb_tree, rb_files)
+                                rollback_action = f"git_rollback:{rb_tree[:8]}({'ok' if ok_rb else 'err'})"
+                        elif backup_safety:
+                            rb_bak = pre_run_nongit_backup if not has_verified_keep else (best_nongit_backup or pre_run_nongit_backup)
+                            rb_inv = pre_run_nongit_inventory if not has_verified_keep else (
+                                best_nongit_inventory if best_nongit_inventory is not None else pre_run_nongit_inventory
+                            )
+                            if rb_bak or rb_inv is not None:
+                                ok_rb = arena_core.restore_workspace_files(
+                                    rb_bak,
+                                    work_dir=cwd,
+                                    baseline_files=rb_inv,
+                                    scopes=nongit_inventory_scopes,
+                                    candidate_files=(current_candidate.get("files_touched") or []) if "current_candidate" in locals() and isinstance(current_candidate, dict) else [],
+                                    exclude_dirs=[runs_dir],
+                                )
+                                rollback_action = f"nongit_rollback({'ok' if ok_rb else 'err'})"
+                    except Exception as rb_exc:
+                        rollback_action = f"rollback_err:{str(rb_exc)[:80]}"
+                state["status"] = term_status
+                state["error"] = err_msg
+                state["rollback_action"] = rollback_action
+                _persist_resume_checkpoint(status=term_status)
+                emit_live(
+                    "run_finished",
+                    {
+                        "status": term_status,
+                        "error": err_msg,
+                        "rollback_action": rollback_action,
+                        "approved": False,
+                        "summary_fr": "Swarm cancelled by user" if is_cancel else f"Swarm stopped ({exc_name})",
+                    },
+                )
+                _run_finished_emitted = True
+                arena_core.update_latest_run_pointer(
+                    run_id,
+                    term_status,
+                    raw_task=raw_task,
+                    extra={
+                        "profile": profile_name,
+                        "active_studios": active_studios,
+                        "execution_mode": execution_mode,
+                        "fast_start": fast_start_enabled,
+                        "error": err_msg,
+                        "rollback_action": rollback_action,
+                        **({"goal_title": effective_goal_title} if effective_goal_title else {}),
+                        **({"goal_subtitle": effective_goal_subtitle} if effective_goal_subtitle else {}),
+                    },
+                    runs_dir=runs_dir,
+                )
+        except Exception:
+            pass
+        raise
 finally:
+    if not _run_finished_emitted and state.get("status") == "paused_quota":
+        try:
+            _fin_paused_stage = str(state.get("paused_stage") or _current_stage_id or "unknown")
+            _fin_resume_at = str(state.get("resume_at_iso") or "")
+            emit_live(
+                "run_finished",
+                {
+                    "status": "paused_quota",
+                    "approved": False,
+                    "run_id": str(run_id),
+                    "resume_run_id": str(run_id),
+                    "paused_stage": _fin_paused_stage,
+                    "quota_reason": str(state.get("quota_reason") or "Quota or rate limit reached"),
+                    "resume_at_iso": _fin_resume_at,
+                    "resume_after_s": max(0, int(state.get("resume_after_s") or 0)),
+                    "quota_wait_attempts": int(quota_wait_attempts),
+                    "completed_tracks_count": len(_get_completed_tracks_list()),
+                    "pending_tracks_count": len(_get_pending_tracks_list()),
+                    "summary_fr": (
+                        f"Paused cleanly on quota at {_fin_paused_stage}; resume scheduled for {_fin_resume_at}"
+                        if _fin_resume_at
+                        else f"Paused cleanly on quota at {_fin_paused_stage}"
+                    ),
+                },
+            )
+            _run_finished_emitted = True
+        except Exception:
+            pass
     if _git_snap_task is not None and not _git_snap_task.done():
         try:
             await asyncio.wait_for(asyncio.shield(_git_snap_task), timeout=2.0)

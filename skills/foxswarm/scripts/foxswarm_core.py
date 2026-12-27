@@ -17,6 +17,7 @@ Provides:
 """
 
 import ast
+import asyncio
 import concurrent.futures
 import copy
 import ctypes
@@ -3841,9 +3842,14 @@ def format_preflight_markdown(preflight):
         m_lufs = list(mp.get("loudness_warnings") or [])
         m_legacy = list(mp.get("issues") or [])
         m_all = _dedupe_str_list(m_errs + m_lufs + m_legacy)
+        lufs_bypass_note = (
+            " [loudness informational only: -14 LUFS hard cap bypassed per user request]"
+            if mp.get("loudness_cap_bypassed") and m_lufs
+            else ""
+        )
         lines.append(
             f"- Media FFmpeg probe ({mp.get('status')}): "
-            f"{len(m_all)} issue(s) ({len(m_errs)} error(s), {len(m_lufs)} loudness warning(s))"
+            f"{len(m_all)} issue(s) ({len(m_errs)} error(s), {len(m_lufs)} loudness warning(s)){lufs_bypass_note}"
         )
         for item in m_all[:6]:
             lines.append(f"  - {truncate_clean_boundary(strip_long_dashes(str(item)), 200)}")
@@ -5513,6 +5519,234 @@ def _parse_ebur128_integrated_lufs(stderr_text):
         return None
 
 
+MEDIA_INTERMEDIATE_DIRS = frozenset({"work", "raw", "stems", "tmp", "temp", "scratch", "cache"})
+
+_NON_AUDIO_VISUAL_PHRASES_RE = re.compile(
+    r"\b(?:"
+    r"ambient\s+(?:occlusion|light(?:ing)?|colou?r|glow|env(?:ironment)?|shadow(?:s)?|bounce)"
+    r"|soft\s+(?:shadow(?:s)?|light(?:ing)?|glow|edge(?:s)?|gradient(?:s)?|focus|blur|box|key|fill)"
+    r"|low[- ]?(?:poly|latency|res(?:olution)?|fps|memory|power|contrast)"
+    r"|silent(?:ly|\s+(?:qa|mode|verification|capture|probe|check|test|run|headless|execution|background))"
+    r")\b",
+    re.IGNORECASE,
+)
+_VOLUME_REDUCTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:lower|reduce|decrease|turn\s+down|drop|cut|attenuate|dial\s+down|bring\s+down|dim|dip)\s+"
+    r"(?:the\s+)?(?:[a-z0-9_.-]+\s+){0,6}(?:volume|audio|sound|loudness|gain|level|mix|music|sfx|track|bgm)\b"
+    r"|\b(?:volume|audio|sound|loudness|gain|mix|music|sfx)\s+"
+    r"(?:[a-z0-9_.-]+\s+){0,4}(?:lower(?:ed)?|reduc(?:ed|tion)|decreas(?:ed)?|attenuat(?:ed|ion)|quieter|softer|turned\s+down|down\s+by|cut\s+by)\b"
+    r"|\b(?:baisse[rz]?|redui(?:re|s|sez|t)|diminue[rz]?|attenue[rz]?|adouci(?:r|s|sez))\s+"
+    r"(?:le\s+|la\s+|l'|les\s+)?(?:[a-z0-9_.-]+\s+){0,6}(?:volume|son|audio|musique|niveau|mix|bruitage)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATIVE_DB_RE = re.compile(r"(?<![a-z0-9])-\s*(\d+(?:\.\d+)?)\s*db(?:fs)?\b", re.IGNORECASE)
+_PEAK_CEILING_CTX_RE = re.compile(
+    r"\b(?:true\s*peak|peak|ceiling|limit(?:er)?|headroom|max(?:imum)?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_LUFS_RE = re.compile(r"(?<![a-z0-9])(-?\d+(?:\.\d+)?)\s*lufs\b", re.IGNORECASE)
+_QUIET_AMBIENT_AUDIO_RE = re.compile(
+    r"(?:"
+    r"\b(?:quiet|gentle|soft|subtle|low[- ]?volume|hushed|mellow|calm|whisper(?:ed|ing)?|discreet|discret|doux|douce|calme|feutre)\s+"
+    r"(?:[a-z0-9_.-]+\s+){0,3}(?:audio|sound(?:scape|track|s)?|music|ambien(?:t|ce)|ambiance|bgm|mix|track|campfire|rain|forest|nature|background|son|musique)\b"
+    r"|\b(?:audio|sound(?:scape|track)?|music|ambien(?:t|ce)|ambiance|bgm|mix|son|musique)\s+"
+    r"(?:[a-z0-9_.-]+\s+){0,3}(?:quiet(?:er)?|gentle|soft(?:er)?|subtle|low[- ]?volume|calm|hushed|discreet|discret|doux|douce|calme|faible)\b"
+    r"|\b(?:ambien(?:t|ce)\s+(?:audio|sound(?:scape)?|track|mix|music|bed|loop|noise|campfire|rain|wind|forest|nature|room|tone|hum)"
+    r"|(?:campfire|rain|forest|nature|waiting|background|room|night)\s+ambien(?:t|ce)"
+    r"|ambiance\s+sonore|fond\s+sonore|bruit\s+de\s+fond|asmr|lullaby|berceuse|white\s+noise|pink\s+noise|brown\s+noise|bruit\s+blanc)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SILENT_OUTPUT_RE = re.compile(
+    r"\b(?:"
+    r"silent\s+(?:video|output|export|clip|mp4|mov|webm|audio|track)"
+    r"|(?:video|output|export|clip|audio|sound|track)\s+(?:is\s+|must\s+be\s+)?(?:silent|muted?)"
+    r"|mute(?:d)?\s+(?:audio|sound|track|video|output)"
+    r"|(?:no|without|zero|strip(?:ped)?|remove)\s+(?:audio|sound|music|voice|narration|sfx)"
+    r"|sans\s+(?:son|audio|musique)|video\s+muette|sortie\s+(?:silencieuse|muette)|audio\s+muet"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_intermediate_media_path(raw_path, work_dir=None):
+    """Return True when raw_path resides inside a working/intermediate media directory."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return False
+    rel = ""
+    if work_dir:
+        abs_p = _resolve_workspace_file(text, work_dir)
+        if abs_p:
+            try:
+                cand_rel = os.path.relpath(os.path.realpath(abs_p), os.path.realpath(work_dir))
+                if cand_rel != ".." and not cand_rel.startswith(".." + os.sep):
+                    rel = cand_rel
+            except ValueError:
+                rel = ""
+    if not rel and not os.path.isabs(text):
+        rel = text
+    if not rel:
+        norm_full = text.replace("\\", "/")
+        m_ag_scratch = re.search(r"(?i)(?:^|/)\.gemini/antigravity/scratch/[^/]+/(.+)$", norm_full)
+        if m_ag_scratch:
+            rel = m_ag_scratch.group(1)
+        else:
+            tmp_root = os.path.realpath(tempfile.gettempdir()).replace("\\", "/").rstrip("/")
+            if os.path.normcase(norm_full).startswith(os.path.normcase(tmp_root + "/")):
+                tail = norm_full[len(tmp_root) + 1 :]
+                parts_after = [p for p in tail.split("/") if p]
+                rel = "/".join(parts_after[1:]) if len(parts_after) > 1 else ""
+            else:
+                rel = norm_full
+    parts = [p.lower() for p in rel.replace("\\", "/").split("/") if p and p != "."]
+    dir_parts = parts[:-1]
+    return any(seg in MEDIA_INTERMEDIATE_DIRS for seg in dir_parts)
+
+
+def _is_intermediate_loudness_hit(warning_text, work_dir=None):
+    """Return True when a loudness warning string points to an intermediate media file."""
+    text = str(warning_text or "").strip()
+    if not text:
+        return False
+    idx = text.find(": ")
+    if idx <= 0:
+        return False
+    return is_intermediate_media_path(text[:idx].strip(), work_dir=work_dir)
+
+
+def _fold_loudness_task(raw_task):
+    raw = unicodedata.normalize("NFKD", str(raw_task or ""))
+    return "".join(ch for ch in raw if not unicodedata.combining(ch)).lower()
+
+
+def evaluate_media_loudness_bypass(raw_task):
+    """Return (bypass_bool, reason) when user explicitly requested lower/quiet/ambient/silent audio."""
+    folded = _fold_loudness_task(raw_task).strip()
+    if not folded:
+        return False, ""
+    if _VOLUME_REDUCTION_RE.search(folded):
+        return True, "explicit_volume_reduction"
+    for m in _NEGATIVE_DB_RE.finditer(folded):
+        try:
+            db_mag = float(m.group(1))
+        except ValueError:
+            continue
+        if db_mag <= 0.0:
+            continue
+        ctx_start = max(0, m.start() - 28)
+        ctx_end = min(len(folded), m.end() + 18)
+        if _PEAK_CEILING_CTX_RE.search(folded[ctx_start:ctx_end]):
+            continue
+        return True, "explicit_negative_db_attenuation"
+    for m in _EXPLICIT_LUFS_RE.finditer(folded):
+        try:
+            lufs_val = float(m.group(1))
+        except ValueError:
+            continue
+        if abs(lufs_val - (-14.0)) > 3.0:
+            return True, "explicit_custom_lufs_target"
+    scrubbed = _NON_AUDIO_VISUAL_PHRASES_RE.sub(" ", folded)
+    if _QUIET_AMBIENT_AUDIO_RE.search(scrubbed):
+        return True, "explicit_quiet_or_ambient_audio"
+    if _SILENT_OUTPUT_RE.search(scrubbed):
+        return True, "explicit_silent_output"
+    return False, ""
+
+
+def should_bypass_media_loudness_cap(raw_task):
+    """Return True when media_loudness_cap_80 should downgrade to informational per user request."""
+    return evaluate_media_loudness_bypass(raw_task)[0]
+
+
+_PURE_MEDIA_3D_STUDIOS = frozenset({"video_motion", "3d_webgl", "ai_visuals_brand"})
+_RUNNABLE_APP_STUDIOS = frozenset({"apps_web_ui", "games"})
+_WEB_APP_FRAMEWORKS = frozenset({"next", "vite", "vue", "svelte", "astro", "nuxt", "@angular/core"})
+_REMOTION_CONFIG_FILES = (
+    "remotion.config.ts",
+    "remotion.config.mts",
+    "remotion.config.js",
+    "remotion.config.mjs",
+    "remotion.config.cjs",
+)
+
+
+def is_pure_media_or_3d_run(active_studios):
+    """Return True when active studios are pure media/3D/brand without apps_web_ui or games."""
+    studios = {str(s).strip().lower() for s in (active_studios or []) if str(s).strip()}
+    return bool(studios & _PURE_MEDIA_3D_STUDIOS) and not bool(studios & _RUNNABLE_APP_STUDIOS)
+
+
+def is_remotion_video_target(target):
+    """Return True when a runnable target is a Remotion video project rather than a web app."""
+    if not target:
+        return False
+    if isinstance(target, dict):
+        kind = str(target.get("kind") or "").strip().lower()
+        if kind and kind != "web":
+            return False
+        root = str(target.get("root") or "").strip()
+        cmd = str(target.get("command") or "").lower()
+    else:
+        root = str(target).strip()
+        cmd = ""
+    if not root and not cmd:
+        return False
+    pkg = {}
+    if root and os.path.isdir(root):
+        pkg_path = os.path.join(root, "package.json")
+        if os.path.isfile(pkg_path):
+            try:
+                with open(pkg_path, "r", encoding="utf-8", errors="ignore") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    pkg = data
+            except (OSError, ValueError):
+                pkg = {}
+    deps = {str(k).lower() for sec in ("dependencies", "devDependencies") for k in (pkg.get(sec) or {})}
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    has_remotion_dep = "remotion" in deps or any(d.startswith("@remotion/") for d in deps)
+    has_remotion_config = bool(
+        root and os.path.isdir(root) and any(os.path.isfile(os.path.join(root, fn)) for fn in _REMOTION_CONFIG_FILES)
+    )
+    has_remotion_script = any("remotion" in str(v or "").lower() for v in scripts.values())
+    has_remotion_dir = bool(root and "remotion" in os.path.basename(os.path.normpath(root)).lower())
+    has_remotion_cmd = "remotion" in cmd
+    if not (has_remotion_dep or has_remotion_config or has_remotion_script or has_remotion_dir or has_remotion_cmd):
+        return False
+    if deps & _WEB_APP_FRAMEWORKS:
+        dev_start = " ".join(str(scripts.get(k) or "") for k in ("dev", "start")).lower()
+        if "remotion" in dev_start and not any(
+            fw in dev_start for fw in ("next ", "vite", "nuxt", "astro", "ng ", "svelte")
+        ):
+            return True
+        return False
+    return True
+
+
+def filter_runnable_targets_for_launch_proof(targets, active_studios=None, explicit_require_launch_proof=None):
+    """Filter out pure media/3D runs and Remotion video projects from web-app launch proof checks."""
+    if explicit_require_launch_proof is False:
+        return []
+    if explicit_require_launch_proof is None and is_pure_media_or_3d_run(active_studios):
+        return []
+    return [t for t in (targets or []) if not is_remotion_video_target(t)]
+
+
+def format_heavy_media_render_hint(active_studios):
+    """Return a concise unbuffered-output hint for heavy-media render prompts, or ''."""
+    studios = {str(s).strip().lower() for s in (active_studios or []) if str(s).strip()}
+    if not (studios & {"video_motion", "3d_webgl"}):
+        return ""
+    return (
+        "Heavy-media progress logging: For long Blender/FFmpeg/Remotion/Python render scripts, "
+        "run Python unbuffered (`python -u` or `PYTHONUNBUFFERED=1`) and print per-frame or per-pass "
+        "milestones with `flush=True` so live progress continuously reaches `tasks/*.log`."
+    )
+
+
 def probe_video_audio_ffmpeg(
     work_dir,
     files_touched=None,
@@ -5523,22 +5757,29 @@ def probe_video_audio_ffmpeg(
     probe_cache=None,
     _cache_stats=None,
     _failed_fps=None,
+    raw_task="",
 ):
     """
     Opportunistic 0-token SILENT FFprobe/FFmpeg probe for video/audio deliverables.
     Checks resolution, fps, duration, audio stream, and EBU R128 loudness vs -14.0 LUFS (>3.0 LU flag).
+    Excludes intermediate working directories (work/, raw/, stems/, tmp/, temp/, scratch/, cache/)
+    and downgrades loudness warnings to informational when raw_task requests quiet/reduced/ambient/silent audio.
     Degrades cleanly to {"status": "skipped", "reason": ...} when absent.
     """
+    loudness_bypass, bypass_reason = evaluate_media_loudness_bypass(raw_task)
     empty = {
         "status": "skipped",
         "reason": "no_media_deliverable",
         "files": [],
         "loudness_warnings": [],
         "errors": [],
+        "skipped_intermediate": [],
+        "loudness_cap_bypassed": bool(loudness_bypass),
+        "loudness_cap_bypass_reason": bypass_reason,
     }
     media_cache = _probe_cache_bucket(probe_cache, "media")
     candidates = _dedupe_str_list(list(files_touched or []) + list(rendered_artifacts or []))
-    targets, seen_abs = [], set()
+    targets, seen_abs, skipped_intermediate = [], set(), []
     for raw_p in candidates:
         abs_p = _resolve_workspace_file(raw_p, work_dir)
         if not abs_p or not os.path.isfile(abs_p):
@@ -5551,10 +5792,14 @@ def probe_video_audio_ffmpeg(
         _, ext = os.path.splitext(abs_p)
         if ext.lower() not in MEDIA_PROBE_EXTS:
             continue
+        if is_intermediate_media_path(raw_p, work_dir=work_dir):
+            skipped_intermediate.append(raw_p)
+            continue
         targets.append((raw_p, abs_p, ext.lower(), fp))
         if len(targets) >= 6:
             break
 
+    empty["skipped_intermediate"] = skipped_intermediate[:16]
     if not targets:
         return empty
 
@@ -5686,13 +5931,16 @@ def probe_video_audio_ffmpeg(
             media_cache[fp] = dict(rec)
 
     probed_files = [cached_by_raw[t[0]] if t[0] in cached_by_raw else fresh_by_raw[t[0]] for t in targets if (t[0] in cached_by_raw or t[0] in fresh_by_raw)]
-    status = "issues_found" if (errors or loudness_warnings) else "ok"
+    status = "issues_found" if (errors or (loudness_warnings and not loudness_bypass)) else "ok"
     return {
         "status": status,
         "reason": "",
         "files": probed_files,
         "loudness_warnings": loudness_warnings[:8],
         "errors": errors[:8],
+        "skipped_intermediate": skipped_intermediate[:16],
+        "loudness_cap_bypassed": bool(loudness_bypass),
+        "loudness_cap_bypass_reason": bypass_reason,
     }
 
 
@@ -6757,6 +7005,7 @@ def run_local_preflight_probes(
         return probe_video_audio_ffmpeg(
             work_dir=work_dir, files_touched=files_touched, rendered_artifacts=rendered_artifacts,
             probe_cache=probe_cache, _cache_stats=by_probe["media"], _failed_fps=media_failed_fps,
+            raw_task=raw_task,
         )
 
     def _run_contracts():
@@ -6959,6 +7208,9 @@ def enforce_dual_caps(
     media_probe=None,
     contract_drift=None,
     launch_proof=None,
+    raw_task="",
+    active_studios=None,
+    work_dir=None,
 ):
     """
     Hard code-level enforcement on judge verdicts:
@@ -6983,7 +7235,22 @@ def enforce_dual_caps(
     web_severe_ov = list(wp.get("severe_overflow_hits") or [])
     mp = media_probe if isinstance(media_probe, dict) and media_probe.get("status") != "skipped" else {}
     media_err_hits = list(mp.get("errors") or [])
-    media_lufs_hits = list(mp.get("loudness_warnings") or [])
+    raw_media_lufs_hits = list(mp.get("loudness_warnings") or [])
+    media_lufs_bypass = bool(mp.get("loudness_cap_bypassed")) or should_bypass_media_loudness_cap(raw_task)
+    media_lufs_hits = (
+        []
+        if media_lufs_bypass
+        else [hit for hit in raw_media_lufs_hits if not _is_intermediate_loudness_hit(hit, work_dir=work_dir)]
+    )
+    launch_proof_exempt = False
+    if isinstance(launch_proof, dict) and launch_proof.get("required") and not launch_proof.get("ok"):
+        if active_studios and is_pure_media_or_3d_run(active_studios):
+            launch_proof_exempt = True
+        elif isinstance(launch_proof.get("apps"), list) and launch_proof["apps"]:
+            failed_apps = [a for a in launch_proof["apps"] if isinstance(a, dict) and not a.get("ok")]
+            launch_proof_exempt = bool(failed_apps) and all(is_remotion_video_target(a) for a in failed_apps)
+        elif is_remotion_video_target(launch_proof):
+            launch_proof_exempt = True
     cdrift = contract_drift if isinstance(contract_drift, dict) else {}
     drift_count = int(cdrift.get("drift_count") or 0)
     guards_mod = load_sibling_module("foxswarm_harness_guards")
@@ -7098,7 +7365,7 @@ def enforce_dual_caps(
                 "Auto-cap 80/100 applied: no rendered visual artifact (PNG, screenshot, or SVG) verified on disk."
             )
 
-        if isinstance(launch_proof, dict) and launch_proof.get("required") and not launch_proof.get("ok"):
+        if isinstance(launch_proof, dict) and launch_proof.get("required") and not launch_proof.get("ok") and not launch_proof_exempt:
             capped_score = min(capped_score, _apply_cap("launch_proof_cap_80", 80, "The app was never proven to start"))
             clean_blockers.append(f"Auto-cap 80/100 applied: {launch_proof.get('reason')}. Start it for real and write the launch proof file.")
 
@@ -8748,6 +9015,8 @@ _TRANSIENT_TRANSPORT_PATTERNS = (
 
 _LONG_QUOTA_EXHAUSTION_PATTERNS = (
     "quota",
+    "resource_exhausted",
+    "resourceexhausted",
     "exhausted your capacity",
     "exhausted capacity",
     "capacity exhausted",
@@ -8830,6 +9099,77 @@ def is_transient_transport_error(exc):
     if not msg:
         return False
     return any(pat in msg for pat in _TRANSIENT_TRANSPORT_PATTERNS)
+
+
+def create_wave_quota_state():
+    """Create a shared per-wave quota coordination state dict for parallel workers."""
+    return {
+        "hit": False,
+        "error": None,
+        "delay_s": -1,
+        "rate_limit_hits": 0,
+        "event": None,
+    }
+
+
+def trip_wave_quota_state(wave_state, q_err=None):
+    """Mark a shared wave quota state as tripped and wake any sibling backoff waiters."""
+    if not isinstance(wave_state, dict):
+        return False
+    wave_state["hit"] = True
+    if q_err is not None:
+        d_s = int(getattr(q_err, "retry_after_s", 0) or 0)
+        if wave_state.get("error") is None or d_s > int(wave_state.get("delay_s", -1)):
+            wave_state["error"] = q_err
+            wave_state["delay_s"] = d_s
+    ev = wave_state.get("event")
+    if ev is not None and hasattr(ev, "set"):
+        try:
+            ev.set()
+        except Exception:
+            pass
+    return True
+
+
+def record_wave_rate_limit_hit(wave_state, q_err=None, threshold=2):
+    """Increment wave-wide 429 hit count and trip the shared flag once threshold is reached."""
+    if not isinstance(wave_state, dict):
+        return False
+    if wave_state.get("hit"):
+        if q_err is not None:
+            trip_wave_quota_state(wave_state, q_err)
+        return True
+    hits = int(wave_state.get("rate_limit_hits") or 0) + 1
+    wave_state["rate_limit_hits"] = hits
+    if hits >= max(1, int(threshold)):
+        trip_wave_quota_state(wave_state, q_err)
+        return True
+    return False
+
+
+async def wait_backoff_or_wave_quota(backoff_s, wave_state=None):
+    """Sleep up to backoff_s, waking immediately if wave_state trips; return True when tripped."""
+    delay = max(0.0, float(backoff_s or 0.0))
+    if not isinstance(wave_state, dict):
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+        return False
+    if wave_state.get("hit"):
+        return True
+    ev = wave_state.get("event")
+    if ev is None:
+        ev = asyncio.Event()
+        wave_state["event"] = ev
+        if wave_state.get("hit"):
+            ev.set()
+            return True
+    if delay <= 0.0:
+        return bool(wave_state.get("hit"))
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=delay)
+    except asyncio.TimeoutError:
+        pass
+    return bool(wave_state.get("hit"))
 
 
 def compute_wave_stagger_delay(idx, total_in_wave=1, step_s=0.25, max_s=6.0):

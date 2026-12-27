@@ -8775,6 +8775,874 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 os.environ["LESSON_ATTRIBUTION_MODE"] = orig_la_mode
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+    def test_79_media_loudness_intermediate_dirs_and_quiet_bypass(self):
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t78_media_")
+        try:
+            # 1. Intermediate media path detection across all 7 working directories vs final deliverables
+            for inter_rel in (
+                "work/audio/mix.wav",
+                "audio/raw/take1.wav",
+                "stems/drums.wav",
+                "assets/tmp/clip.mp4",
+                "out/temp/pass1.mov",
+                "scratch/preview.mp3",
+                "cache/norm.m4a",
+                "work/remotion-app/public/audio/sfx.wav",
+            ):
+                self.assertTrue(
+                    arena_core.is_intermediate_media_path(inter_rel, work_dir=tmp_ws),
+                    f"Expected intermediate path to be excluded: {inter_rel}",
+                )
+            for final_rel in (
+                "outputs/final.mp4",
+                "deliverables/stinger-alpha.mov",
+                "final/raw_take_master.mp4",
+                "promo.mp4",
+            ):
+                self.assertFalse(
+                    arena_core.is_intermediate_media_path(final_rel, work_dir=tmp_ws),
+                    f"Final deliverable path must not be falsely excluded: {final_rel}",
+                )
+            # Absolute path under a temp or antigravity/scratch workspace root must still classify by relative path
+            scratch_ws = os.path.join(tmp_ws, ".gemini", "antigravity", "scratch", "demo-proj")
+            os.makedirs(os.path.join(scratch_ws, "outputs"), exist_ok=True)
+            final_under_scratch = os.path.join(scratch_ws, "outputs", "trailer.mp4")
+            self.assertFalse(arena_core.is_intermediate_media_path(final_under_scratch, work_dir=scratch_ws))
+            self.assertFalse(arena_core.is_intermediate_media_path(final_under_scratch, work_dir=None))
+
+            # 2. Explicit quiet/lower-volume/ambient/negative-dB/silent bypass vs standard -14 LUFS tasks
+            for bypass_task in (
+                "Lower the audio volume of our completed transition by -6.0 dB",
+                "Baisse le volume du son de 6 dB sur la sortie finale",
+                "Build a quiet campfire ambient soundscape loop at -18.1 LUFS",
+                "Start from seamless 12.000s campfire ambience audio in work/audio/loop.wav",
+                "Create soft background music for a calm waiting screen",
+                "Export a silent video output with no audio stream",
+                "Master EBU R128 broadcast clip at -23 LUFS",
+            ):
+                self.assertTrue(
+                    arena_core.should_bypass_media_loudness_cap(bypass_task),
+                    f"Expected loudness cap bypass for task: {bypass_task!r}",
+                )
+            for strict_task in (
+                "",
+                "Create a 60fps SaaS launch promo video with upbeat music and voiceover",
+                "Render a 3D scene with ambient lighting, ambient occlusion, soft shadows, and energetic soundtrack",
+                "Render a promo video silently (silent QA, 0 visible windows) normalized to -14 LUFS with -1 dB true peak ceiling",
+                "Produce a high-energy YouTube intro with punchy SFX",
+            ):
+                self.assertFalse(
+                    arena_core.should_bypass_media_loudness_cap(strict_task),
+                    f"Standard media task must keep strict -14 LUFS capping: {strict_task!r}",
+                )
+
+            # 3. Defense-in-depth in enforce_dual_caps: intermediate warnings never cap, corrupt media still caps at 75
+            base_verdict = {
+                "judge": "Judge",
+                "score": 97,
+                "concrete_proof_verified": True,
+                "world_benchmark_passed": True,
+                "anti_patterns_triggered": [],
+                "blocking_issues": [],
+            }
+            v_inter = arena_core.enforce_dual_caps(
+                [dict(base_verdict)],
+                media_probe={
+                    "status": "issues_found",
+                    "errors": [],
+                    "loudness_warnings": [
+                        "work/audio/mix.wav: integrated loudness -20.0 LUFS deviates by 6.0 LU from -14.0 LUFS target (> 3.0 LU)",
+                        "audio/raw/take1.wav: integrated loudness -26.0 LUFS deviates by 12.0 LU from -14.0 LUFS target (> 3.0 LU)",
+                    ],
+                },
+                work_dir=tmp_ws,
+            )[0]
+            self.assertEqual(v_inter["score"], 97)
+            self.assertNotIn("media_loudness_cap_80", v_inter["caps_applied"])
+
+            v_bypass = arena_core.enforce_dual_caps(
+                [dict(base_verdict)],
+                media_probe={
+                    "status": "ok",
+                    "errors": [],
+                    "loudness_warnings": [
+                        "outputs/campfire.mp4: integrated loudness -18.1 LUFS deviates by 4.1 LU from -14.0 LUFS target (> 3.0 LU)"
+                    ],
+                    "loudness_cap_bypassed": True,
+                },
+                raw_task="Build quiet campfire ambient video",
+                work_dir=tmp_ws,
+            )[0]
+            self.assertEqual(v_bypass["score"], 97)
+            self.assertNotIn("media_loudness_cap_80", v_bypass["caps_applied"])
+
+            v_corrupt = arena_core.enforce_dual_caps(
+                [dict(base_verdict)],
+                media_probe={
+                    "status": "issues_found",
+                    "errors": ["outputs/broken.mp4: ffprobe failed to read media stream"],
+                    "loudness_warnings": ["outputs/broken.mp4: silent or unmeasurable audio (-inf LUFS vs -14.0 LUFS target)"],
+                    "loudness_cap_bypassed": True,
+                },
+                raw_task="Lower audio volume by -6 dB",
+                work_dir=tmp_ws,
+            )[0]
+            self.assertEqual(v_corrupt["score"], 75)
+            self.assertIn("media_corrupt_cap_75", v_corrupt["caps_applied"])
+            self.assertNotIn("media_loudness_cap_80", v_corrupt["caps_applied"])
+
+            # 4. Real silent FFmpeg/FFprobe verification on intermediate vs final deliverables
+            ffmpeg_exe = shutil.which("ffmpeg")
+            ffprobe_exe = shutil.which("ffprobe")
+            if ffmpeg_exe and ffprobe_exe:
+                inter_work = os.path.join(tmp_ws, "work", "audio", "stem.wav")
+                inter_raw = os.path.join(tmp_ws, "audio", "raw", "take.wav")
+                final_out = os.path.join(tmp_ws, "outputs", "final_quiet.mp4")
+                os.makedirs(os.path.dirname(inter_work), exist_ok=True)
+                os.makedirs(os.path.dirname(inter_raw), exist_ok=True)
+                os.makedirs(os.path.dirname(final_out), exist_ok=True)
+                subprocess.run(
+                    [
+                        ffmpeg_exe, "-y",
+                        "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=1",
+                        "-f", "lavfi", "-i", "aevalsrc=0.04*sin(2*PI*1000*t):d=1:s=48000",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        "-shortest", final_out,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=20,
+                    creationflags=arena_core.NO_WINDOW_FLAGS,
+                )
+                for wav_p in (inter_work, inter_raw):
+                    subprocess.run(
+                        [
+                            ffmpeg_exe, "-y",
+                            "-f", "lavfi", "-i", "aevalsrc=0.04*sin(2*PI*1000*t):d=1:s=48000",
+                            wav_p,
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=20,
+                        creationflags=arena_core.NO_WINDOW_FLAGS,
+                    )
+
+                # Intermediate-only files skip probing completely
+                mp_only_inter = arena_core.probe_video_audio_ffmpeg(
+                    tmp_ws, files_touched=["work/audio/stem.wav", "audio/raw/take.wav"]
+                )
+                self.assertEqual(mp_only_inter["status"], "skipped")
+                self.assertEqual(mp_only_inter["loudness_warnings"], [])
+                self.assertEqual(len(mp_only_inter["skipped_intermediate"]), 2)
+
+                # Standard request caps final deliverable at 80 while skipping intermediate files
+                mp_strict = arena_core.probe_video_audio_ffmpeg(
+                    tmp_ws,
+                    files_touched=["work/audio/stem.wav", "outputs/final_quiet.mp4"],
+                    raw_task="Create a punchy 60fps product launch promo video with upbeat audio",
+                )
+                self.assertEqual(mp_strict["status"], "issues_found")
+                self.assertFalse(mp_strict["loudness_cap_bypassed"])
+                self.assertEqual([f["path"] for f in mp_strict["files"]], ["outputs/final_quiet.mp4"])
+                self.assertTrue(mp_strict["loudness_warnings"])
+                v_strict = arena_core.enforce_dual_caps([dict(base_verdict)], media_probe=mp_strict, work_dir=tmp_ws)[0]
+                self.assertEqual(v_strict["score"], 80)
+                self.assertIn("media_loudness_cap_80", v_strict["caps_applied"])
+
+                # Explicit volume-reduction request keeps informational warning but bypasses 80 cap
+                mp_lower = arena_core.probe_video_audio_ffmpeg(
+                    tmp_ws,
+                    files_touched=["work/audio/stem.wav", "audio/raw/take.wav", "outputs/final_quiet.mp4"],
+                    raw_task="Lower the audio volume of our completed stinger by -6.0 dB",
+                )
+                self.assertEqual(mp_lower["status"], "ok")
+                self.assertTrue(mp_lower["loudness_cap_bypassed"])
+                self.assertEqual([f["path"] for f in mp_lower["files"]], ["outputs/final_quiet.mp4"])
+                self.assertTrue(mp_lower["loudness_warnings"])
+                md_lower = arena_core.format_preflight_markdown({"media_probe": mp_lower})
+                self.assertIn("informational only", md_lower)
+                self.assertIn("outputs/final_quiet.mp4", md_lower)
+                self.assertFalse(arena_core.detect_long_dashes(md_lower)["found"])
+                v_lower = arena_core.enforce_dual_caps(
+                    [dict(base_verdict)],
+                    media_probe=mp_lower,
+                    raw_task="Lower the audio volume of our completed stinger by -6.0 dB",
+                    work_dir=tmp_ws,
+                )[0]
+                self.assertEqual(v_lower["score"], 97)
+                self.assertNotIn("media_loudness_cap_80", v_lower["caps_applied"])
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
+    def test_80_launch_proof_exempts_pure_media_3d_and_remotion(self):
+        tk = self._load_sibling_module("foxswarm_toolkit")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t79_launch_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t79_runs_")
+        try:
+            def _write(rel, content="export const x = 1;\n"):
+                full = os.path.join(tmp_ws, *rel.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                return full
+
+            # 1. Pure media/3D studio classification
+            for pure_studios in (
+                ["video_motion"],
+                ["video_motion", "3d_webgl"],
+                ["3d_webgl"],
+                ["ai_visuals_brand"],
+                ["video_motion", "ai_visuals_brand"],
+                ["video_motion", "code_strategy"],
+            ):
+                self.assertTrue(arena_core.is_pure_media_or_3d_run(pure_studios), pure_studios)
+            for app_studios in (
+                ["apps_web_ui"],
+                ["apps_web_ui", "3d_webgl"],
+                ["apps_web_ui", "video_motion"],
+                ["games"],
+                ["games", "3d_webgl"],
+                ["code_strategy"],
+                [],
+            ):
+                self.assertFalse(arena_core.is_pure_media_or_3d_run(app_studios), app_studios)
+
+            # 2. Target filtering: Remotion video project exempt; Vite, Next+@remotion/player, Expo, Electron, Godot enforced
+            _write(
+                "remotion-composer/package.json",
+                json.dumps({
+                    "dependencies": {"remotion": "^4.0.0", "@remotion/cli": "^4.0.0", "react": "^18.0.0", "react-dom": "^18.0.0"},
+                    "scripts": {"dev": "remotion studio", "build": "remotion render src/index.tsx"},
+                }),
+            )
+            _write("remotion-composer/src/Composition.tsx")
+            _write(
+                "web-app/package.json",
+                json.dumps({
+                    "dependencies": {"vite": "^5.0.0", "react": "^18.0.0", "react-dom": "^18.0.0"},
+                    "scripts": {"dev": "vite", "build": "vite build"},
+                }),
+            )
+            _write("web-app/src/App.tsx")
+            _write(
+                "saas-with-player/package.json",
+                json.dumps({
+                    "dependencies": {"next": "^15.0.0", "@remotion/player": "^4.0.0", "react": "^18.0.0", "react-dom": "^18.0.0"},
+                    "scripts": {"dev": "next dev", "build": "next build"},
+                }),
+            )
+            _write("saas-with-player/src/page.tsx")
+            _write("mobile-app/package.json", json.dumps({"dependencies": {"expo": "^52.0.0"}}))
+            _write("mobile-app/App.tsx")
+            _write("desktop-app/package.json", json.dumps({"dependencies": {"electron": "^32.0.0"}}))
+            _write("desktop-app/main.js")
+            _write("game-app/project.godot", "[application]\n")
+            _write("game-app/main.gd", "extends Node\n")
+
+            raw_all = tk.find_runnable_targets(
+                tmp_ws,
+                [
+                    "remotion-composer/src/Composition.tsx",
+                    "web-app/src/App.tsx",
+                    "saas-with-player/src/page.tsx",
+                    "mobile-app/App.tsx",
+                    "desktop-app/main.js",
+                    "game-app/main.gd",
+                ],
+            )
+            self.assertEqual(len(raw_all), 6)
+
+            # Pure video/3D run exempts all targets by default
+            self.assertEqual(
+                arena_core.filter_runnable_targets_for_launch_proof(raw_all, active_studios=["video_motion", "3d_webgl"]),
+                [],
+            )
+
+            # Hybrid apps_web_ui + video_motion drops ONLY remotion-composer and enforces all 5 real apps/games
+            filtered_hybrid = arena_core.filter_runnable_targets_for_launch_proof(
+                raw_all, active_studios=["apps_web_ui", "video_motion"]
+            )
+            kept_basenames = sorted(os.path.basename(t["root"]) for t in filtered_hybrid)
+            self.assertEqual(
+                kept_basenames,
+                ["desktop-app", "game-app", "mobile-app", "saas-with-player", "web-app"],
+            )
+
+            # 3. enforce_dual_caps defense-in-depth on Remotion & pure media/3D vs genuine web app
+            verdict = {
+                "judge": "Judge",
+                "score": 95,
+                "concrete_proof_verified": True,
+                "world_benchmark_passed": True,
+                "anti_patterns_triggered": [],
+                "blocking_issues": [],
+            }
+            remotion_missing = {
+                "required": True,
+                "ok": False,
+                "kind": "web",
+                "root": os.path.join(tmp_ws, "remotion-composer"),
+                "reason": "nobody proved that this web app starts",
+            }
+            v_rem = arena_core.enforce_dual_caps([dict(verdict)], launch_proof=remotion_missing)[0]
+            self.assertEqual(v_rem["score"], 95)
+            self.assertNotIn("launch_proof_cap_80", v_rem["caps_applied"])
+
+            web_missing = {
+                "required": True,
+                "ok": False,
+                "kind": "web",
+                "root": os.path.join(tmp_ws, "web-app"),
+                "reason": "nobody proved that this web app starts",
+            }
+            v_web = arena_core.enforce_dual_caps([dict(verdict)], launch_proof=web_missing, active_studios=["apps_web_ui"])[0]
+            self.assertEqual(v_web["score"], 80)
+            self.assertIn("launch_proof_cap_80", v_web["caps_applied"])
+
+            # 4. End-to-end workflow harness: pure video_motion+3d_webgl Remotion run passes 95/100 without launch_proof.json,
+            # while genuine apps_web_ui Vite web app without launch_proof.json is strictly capped to 80/100
+            remotion_png = _write("remotion-composer/keyframe_01.png", "\x89PNG\r\n\x1a\n" + ("0" * 64))
+            web_png = _write("web-app/screen_01.png", "\x89PNG\r\n\x1a\n" + ("0" * 64))
+
+            def _reply_remotion(_key, _role, rep):
+                if _key.startswith(("stage_2_compete", "stage_2_synth")):
+                    rep["files_touched"] = ["remotion-composer/src/Composition.tsx"]
+                    rep["rendered_artifacts"] = [remotion_png]
+
+            r_rem = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Prepare Remotion video pre-render keyframes",
+                    "studios": "video_motion,3d_webgl",
+                    "work_dir": tmp_ws,
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {
+                            "name": "RemotionRender",
+                            "strategy": "Render Remotion keyframes",
+                            "owned_scope": "remotion-composer/src/Composition.tsx",
+                            "deliverable_contract": "Ship keyframe preview.",
+                        }
+                    ],
+                },
+                stub_overrides={"judge_scores": [95], "on_reply": _reply_remotion},
+            )
+            self.assertEqual(r_rem["result"]["best_min_score"], 95)
+            self.assertTrue(r_rem["result"]["blind_audit"]["approved"])
+            self.assertNotIn("launch_proof_cap_80", r_rem["result"]["best_verdicts"][0]["caps_applied"])
+
+            def _reply_web(_key, _role, rep):
+                if _key.startswith(("stage_2_compete", "stage_2_synth")):
+                    rep["files_touched"] = ["web-app/src/App.tsx"]
+                    rep["rendered_artifacts"] = [web_png]
+
+            r_web = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Update Vite web dashboard hero layout",
+                    "studios": "apps_web_ui",
+                    "work_dir": tmp_ws,
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {
+                            "name": "WebHero",
+                            "strategy": "Update App.tsx",
+                            "owned_scope": "web-app/src/App.tsx",
+                            "deliverable_contract": "Ship web hero update.",
+                        }
+                    ],
+                },
+                stub_overrides={"judge_scores": [95], "on_reply": _reply_web},
+            )
+            self.assertEqual(r_web["result"]["best_min_score"], 80)
+            self.assertFalse(r_web["result"]["blind_audit"]["approved"])
+            self.assertIn("launch_proof_cap_80", r_web["result"]["best_verdicts"][0]["caps_applied"])
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_81_heavy_media_active_hard_timeout_extension_and_hint(self):
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+        poller_defs = [
+            n for n in wf_ast.body[0].body
+            if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef))
+            and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")
+        ]
+        poller_src = ast.unparse(ast.Module(body=poller_defs, type_ignores=[]))
+
+        # 1. Signature defaults preserve existing grace contract + add +900s / 4500s / 120s heavy-media defaults
+        logs_captured = []
+        ns_hm = {
+            "asyncio": asyncio,
+            "time": time,
+            "arena_core": arena_core,
+            "active_studios": ["video_motion", "3d_webgl"],
+            "agent_stall_timeout_override": None,
+            "agent_hard_timeout_override": None,
+            "agent_watchdog_poll_override": None,
+            "log": logs_captured.append,
+        }
+        mod_hm = self._load_temp_module("_foxswarm_t80_hm_watchdog", poller_src, initial_globals=ns_hm)
+        sig_aw = inspect.signature(mod_hm.await_with_stall_watchdog)
+        self.assertEqual(sig_aw.parameters["hard_grace_extension_s"].default, 300.0)
+        self.assertEqual(sig_aw.parameters["hard_grace_idle_s"].default, 60.0)
+        self.assertEqual(sig_aw.parameters["heavy_media_hard_step_s"].default, 900.0)
+        self.assertEqual(sig_aw.parameters["heavy_media_hard_ceiling_s"].default, 4500.0)
+        self.assertEqual(sig_aw.parameters["heavy_media_active_idle_s"].default, 120.0)
+
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t80_brain_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t80_runs_")
+        try:
+            cid = "a8011111-2222-3333-4444-555566667777"
+            sysgen = os.path.join(tmp_brain, cid, ".system_generated")
+            logs_dir = os.path.join(sysgen, "logs")
+            tasks_dir = os.path.join(sysgen, "tasks")
+            os.makedirs(logs_dir, exist_ok=True)
+            os.makedirs(tasks_dir, exist_ok=True)
+            tr_p = os.path.join(logs_dir, "transcript.jsonl")
+            with open(tr_p, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t80 agent=a_blender]"}) + "\n")
+
+            async def _exercise_heavy_media_watchdog():
+                pol = mod_hm.SharedTranscriptPoller(run_id="run_t80", brain_dir=tmp_brain)
+                mod_hm.transcript_poller = pol
+                aw = mod_hm.await_with_stall_watchdog
+                try:
+                    # 2a. Active Blender render extends across 2 steps (0.18 -> 0.33 -> 0.48) and succeeds
+                    logs_captured.clear()
+                    task_log_ok = os.path.join(tasks_dir, "task-blender-ok.log")
+
+                    async def _active_render_two_steps():
+                        with open(task_log_ok, "w", encoding="utf-8") as fh:
+                            for frame in range(15):
+                                await asyncio.sleep(0.03)
+                                fh.write(f"frame={frame} rendered\n")
+                                fh.flush()
+                        return "RENDER_4K_DONE"
+
+                    res_ok = await aw(
+                        _active_render_two_steps(),
+                        "stage_2_compete",
+                        "Focused · Blender 4K",
+                        "a_blender",
+                        is_focused=True,
+                        stall_timeout_s=0.14,
+                        initial_think_timeout_s=0.14,
+                        hard_timeout_s=0.16,
+                        hard_override_explicit=False,
+                        heavy_media_hard_step_s=0.14,
+                        heavy_media_hard_ceiling_s=0.60,
+                        heavy_media_active_idle_s=120.0,
+                        poll_interval_s=0.02,
+                        poller=pol,
+                    )
+                    self.assertEqual(res_ok, "RENDER_4K_DONE")
+                    hm_ext_logs = [m for m in logs_captured if "Heavy-media agent" in m and "extending hard limit" in m]
+                    self.assertGreaterEqual(len(hm_ext_logs), 2, f"Expected >=2 step extensions, got: {logs_captured}")
+
+                    # 2b. Absolute ceiling strictly stops runaway logger (no extra +300s grace leak past ceiling)
+                    logs_captured.clear()
+                    task_log_ceil = os.path.join(tasks_dir, "task-blender-ceil.log")
+
+                    async def _runaway_render():
+                        idx = 0
+                        with open(task_log_ceil, "w", encoding="utf-8") as fh:
+                            while True:
+                                await asyncio.sleep(0.025)
+                                idx += 1
+                                fh.write(f"frame={idx}\n")
+                                fh.flush()
+
+                    with self.assertRaises(arena_core.AgentStallError) as ceil_ctx:
+                        await aw(
+                            _runaway_render(),
+                            "stage_2_compete",
+                            "Focused · Runaway Blender",
+                            "a_blender",
+                            is_focused=True,
+                            stall_timeout_s=0.12,
+                            initial_think_timeout_s=0.12,
+                            hard_timeout_s=0.14,
+                            hard_override_explicit=False,
+                            heavy_media_hard_step_s=0.14,
+                            heavy_media_hard_ceiling_s=0.28,
+                            heavy_media_active_idle_s=120.0,
+                            hard_grace_extension_s=5.0,
+                            poll_interval_s=0.02,
+                            poller=pol,
+                        )
+                    self.assertEqual(ceil_ctx.exception.kind, "hard_timeout")
+                    self.assertLess(ceil_ctx.exception.elapsed_s, 1.0)
+                    self.assertTrue(any("Heavy-media agent" in m for m in logs_captured))
+
+                    # 2c. Explicit hard_override skips heavy-media extension cleanly
+                    logs_captured.clear()
+                    with self.assertRaises(arena_core.AgentStallError) as ov_ctx:
+                        await aw(
+                            _runaway_render(),
+                            "stage_2_compete",
+                            "Focused · Overridden Blender",
+                            "a_blender",
+                            is_focused=True,
+                            stall_timeout_s=0.14,
+                            initial_think_timeout_s=0.14,
+                            hard_timeout_s=0.16,
+                            hard_grace_extension_s=0.0,
+                            heavy_media_hard_step_s=0.30,
+                            heavy_media_hard_ceiling_s=1.0,
+                            heavy_media_active_idle_s=120.0,
+                            poll_interval_s=0.02,
+                            poller=pol,
+                        )
+                    self.assertEqual(ov_ctx.exception.kind, "hard_timeout")
+                    self.assertFalse(any("Heavy-media agent" in m for m in logs_captured))
+
+                    # 2d. Idle >= heavy_media_active_idle_s does NOT extend
+                    logs_captured.clear()
+                    task_log_idle = os.path.join(tasks_dir, "task-blender-idle.log")
+
+                    async def _quiet_after_start():
+                        with open(task_log_idle, "w", encoding="utf-8") as fh:
+                            await asyncio.sleep(0.03)
+                            fh.write("initial frame=1\n")
+                            fh.flush()
+                        await asyncio.sleep(2.0)
+
+                    with self.assertRaises(arena_core.AgentStallError) as idle_ctx:
+                        await aw(
+                            _quiet_after_start(),
+                            "stage_2_compete",
+                            "Focused · Idle Blender",
+                            "a_blender",
+                            is_focused=True,
+                            stall_timeout_s=0.22,
+                            initial_think_timeout_s=0.22,
+                            hard_timeout_s=0.22,
+                            hard_override_explicit=False,
+                            heavy_media_hard_step_s=0.30,
+                            heavy_media_hard_ceiling_s=1.0,
+                            heavy_media_active_idle_s=0.07,
+                            hard_grace_idle_s=0.05,
+                            poll_interval_s=0.02,
+                            poller=pol,
+                        )
+                    self.assertEqual(idle_ctx.exception.kind, "hard_timeout")
+                    self.assertFalse(any("Heavy-media agent" in m for m in logs_captured))
+                finally:
+                    await pol.aclose()
+
+            asyncio.run(_exercise_heavy_media_watchdog())
+
+            # 3. Unbuffered-output render hint helper & workflow prompt injection
+            hint_3d = arena_core.format_heavy_media_render_hint(["3d_webgl"])
+            hint_vm = arena_core.format_heavy_media_render_hint(["video_motion"])
+            self.assertIn("python -u", hint_3d)
+            self.assertIn("flush=True", hint_3d)
+            self.assertIn("tasks/*.log", hint_3d)
+            self.assertEqual(hint_3d, hint_vm)
+            self.assertFalse(arena_core.detect_long_dashes(hint_3d)["found"])
+            self.assertEqual(arena_core.format_heavy_media_render_hint(["code_strategy"]), "")
+            self.assertEqual(arena_core.format_heavy_media_render_hint(["apps_web_ui"]), "")
+
+            seen_prompts_3d = []
+            seen_prompts_code = []
+
+            async def _cap_3d(a_obj):
+                seen_prompts_3d.append((a_obj.role, a_obj.prompt))
+
+            async def _cap_code(a_obj):
+                seen_prompts_code.append((a_obj.role, a_obj.prompt))
+
+            self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Render 3D Blender scene frames",
+                    "studios": "3d_webgl",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "BlenderRender", "strategy": "Render frames", "owned_scope": "render.py", "deliverable_contract": "Ship render."}
+                    ],
+                },
+                stub_overrides={"judge_scores": [96], "on_await": _cap_3d},
+            )
+            s2_3d_prompts = [p for r, p in seen_prompts_3d if "BlenderRender" in (r or "")]
+            self.assertTrue(s2_3d_prompts and "python -u" in s2_3d_prompts[0] and "flush=True" in s2_3d_prompts[0])
+
+            self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Refactor Python utility module",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {"name": "Refactor", "strategy": "Clean util.py", "owned_scope": "util.py", "deliverable_contract": "Ship util.py."}
+                    ],
+                },
+                stub_overrides={"judge_scores": [96], "on_await": _cap_code},
+            )
+            s2_code_prompts = [p for r, p in seen_prompts_code if "Refactor" in (r or "")]
+            self.assertTrue(s2_code_prompts and "python -u" not in s2_code_prompts[0])
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
+    def test_82_wave_429_short_circuit_and_paused_quota_run_finished(self):
+        # 1. ResourceExhausted classified as long quota (0 transient retries), while bare HTTP 429 stays transient for isolated calls
+        self.assertTrue(arena_core.is_transient_transport_error(RuntimeError("HTTP 429 Too Many Requests")))
+        self.assertFalse(
+            arena_core.is_transient_transport_error(
+                RuntimeError("generating and executing: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted")
+            )
+        )
+        self.assertFalse(arena_core.is_transient_transport_error(RuntimeError("RESOURCE_EXHAUSTED (code 429)")))
+
+        # 2. Wave quota state helpers: threshold trip + immediate wakeup of waiting sibling
+        async def _verify_wave_helpers():
+            ws = arena_core.create_wave_quota_state()
+            self.assertFalse(arena_core.record_wave_rate_limit_hit(ws, threshold=2))
+            self.assertFalse(ws["hit"])
+            waiter_task = asyncio.create_task(arena_core.wait_backoff_or_wave_quota(30.0, ws))
+            await asyncio.sleep(0.02)
+            t0 = time.monotonic()
+            self.assertTrue(arena_core.record_wave_rate_limit_hit(ws, RuntimeError("HTTP 429"), threshold=2))
+            tripped = await asyncio.wait_for(waiter_task, timeout=1.0)
+            self.assertTrue(tripped)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+        asyncio.run(_verify_wave_helpers())
+
+        # 3. End-to-end 3-worker parallel wave hitting bare HTTP 429 Too Many Requests:
+        #    MUST short-circuit via shared wave quota flag (<=3 calls, NEVER 9) and emit run_finished(status='paused_quota')
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t81_quota_")
+        try:
+            three_tracks = [
+                {"name": "WorkerA", "strategy": "Build A", "owned_scope": "a.py", "deliverable_contract": "Ship a.py."},
+                {"name": "WorkerB", "strategy": "Build B", "owned_scope": "b.py", "deliverable_contract": "Ship b.py."},
+                {"name": "WorkerC", "strategy": "Build C", "owned_scope": "c.py", "deliverable_contract": "Ship c.py."},
+            ]
+            bare_429_calls = {"n": 0}
+
+            async def _all_bare_429(agent_obj):
+                if any(tok in (agent_obj.role or "") for tok in ("WorkerA", "WorkerB", "WorkerC")):
+                    bare_429_calls["n"] += 1
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("HTTP 429 Too Many Requests")
+
+            t_start = time.monotonic()
+            r_bare = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Build 3 parallel modules cleanly",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "quota_auto_resume": False,
+                    "quota_default_wait_seconds": 120,
+                    "runs_dir": tmp_runs,
+                    "tracks": three_tracks,
+                },
+                stub_overrides={"on_await": _all_bare_429},
+            )
+            elapsed_bare = time.monotonic() - t_start
+            self.assertLessEqual(
+                bare_429_calls["n"],
+                3,
+                f"Expected wave-wide 429 short-circuit (<=3 calls, not 9), got {bare_429_calls['n']}",
+            )
+            self.assertLess(elapsed_bare, 4.0, f"Expected immediate wakeup on wave quota trip, took {elapsed_bare:.2f}s")
+            self.assertEqual(r_bare["result"]["status"], "paused_quota")
+            self.assertEqual(r_bare["state"]["status"], "paused_quota")
+            fin_bare = [e["data"] for e in r_bare["events"] if e.get("type") == "run_finished"]
+            self.assertEqual(len(fin_bare), 1, f"Expected exactly 1 run_finished on paused_quota exit: {fin_bare}")
+            self.assertEqual(fin_bare[0]["status"], "paused_quota")
+            self.assertIs(fin_bare[0]["approved"], False)
+            self.assertEqual(fin_bare[0]["paused_stage"], "stage_2_compete")
+            self.assertEqual(fin_bare[0]["pending_tracks_count"], 3)
+
+            # 4. End-to-end 3-worker wave hitting ResourceExhausted (HTTP 429): 0 retries burned + clean run_finished
+            re_429_calls = {"n": 0}
+
+            async def _all_resource_exhausted(agent_obj):
+                if any(tok in (agent_obj.role or "") for tok in ("WorkerA", "WorkerB", "WorkerC")):
+                    re_429_calls["n"] += 1
+                    raise RuntimeError("generating and executing: transport error (ResourceExhausted, HTTP 429)")
+
+            r_re = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Build 3 parallel modules cleanly",
+                    "studios": "code_strategy",
+                    "apply_to_workspace": False,
+                    "git_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "quota_auto_resume": False,
+                    "quota_default_wait_seconds": 120,
+                    "runs_dir": tmp_runs,
+                    "tracks": three_tracks,
+                },
+                stub_overrides={"on_await": _all_resource_exhausted},
+            )
+            self.assertLessEqual(re_429_calls["n"], 3)
+            self.assertEqual(r_re["result"]["status"], "paused_quota")
+            fin_re = [e["data"] for e in r_re["events"] if e.get("type") == "run_finished"]
+            self.assertEqual(len(fin_re), 1)
+            self.assertEqual(fin_re[0]["status"], "paused_quota")
+
+            # 5. Isolated single-worker bare HTTP 429 blip recovers cleanly on its 1 bounded retry (no false pause)
+            wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+            wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+            sra_defs = [
+                n for n in wf_ast.body[0].body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.name in ("_parse_partial_score", "_extract_judge_partial", "_estimate_payload_bytes", "safe_run_agent")
+            ]
+            sra_src = ast.unparse(ast.Module(body=sra_defs, type_ignores=[]))
+
+            async def _verify_single_blip_recovery():
+                attempts = {"n": 0}
+
+                class _FakeA:
+                    conversation_id = "conv-blip"
+
+                async def _fake_aw(_a, *_args, **_kw):
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        raise RuntimeError("HTTP 429 Too Many Requests")
+                    return {"summary": "recovered_after_single_blip"}
+
+                orig_wait = arena_core.wait_backoff_or_wave_quota
+
+                async def _instant_wait(_backoff, ws=None):
+                    return bool(ws.get("hit")) if isinstance(ws, dict) else False
+
+                arena_core.wait_backoff_or_wave_quota = _instant_wait
+                try:
+                    seq = {"k": 0}
+                    ns = {
+                        "asyncio": asyncio,
+                        "time": time,
+                        "arena_core": arena_core,
+                        "active_studios": ["code_strategy"],
+                        "agent_stall_timeout_override": None,
+                        "agent_hard_timeout_override": None,
+                        "agent_watchdog_poll_override": None,
+                        "recover_on_stall": True,
+                        "model_tier": "inherit",
+                        "run_id": "run_t81_blip",
+                        "next_agent_key": lambda p: f"{p}_{seq.__setitem__('k', seq['k'] + 1) or seq['k']}",
+                        "emit_live": lambda *_a, **_kw: None,
+                        "log": lambda *_a, **_kw: None,
+                        "telemetry": arena_core.TelemetryTracker(),
+                        "agent": lambda *_a, **_kw: _FakeA(),
+                        "await_with_stall_watchdog": _fake_aw,
+                        "_tokens_used_fn": None,
+                        "_is_quota_exc": lambda _e: False,
+                        "_build_quota_error_from_exc": lambda exc, stg, rl, attempt=0: (
+                            arena_core.QuotaExhaustedError(str(exc), stage_id=stg, role=rl, retry_after_s=60),
+                            {"delay_s": 60, "resume_at_iso": "2026-12-27T20:00:00Z", "source": "default"},
+                            str(exc),
+                        ),
+                        "quota_wait_cycles_session": 0,
+                    }
+                    mod_sra = self._load_temp_module("_foxswarm_t81_sra_blip", sra_src, initial_globals=ns)
+                    ws_single = arena_core.create_wave_quota_state()
+                    res_ok = await mod_sra.safe_run_agent(
+                        "stage_2_compete", "Work", {}, "SoloWorker", wave_quota_state=ws_single
+                    )
+                    self.assertTrue(res_ok["ok"])
+                    self.assertEqual(attempts["n"], 2)
+                    self.assertFalse(ws_single["hit"])
+                finally:
+                    arena_core.wait_backoff_or_wave_quota = orig_wait
+
+            asyncio.run(_verify_single_blip_recovery())
+
+            # 6. Non-user external interruption during inline paused_quota wait still emits run_finished(status='paused_quota')
+            fq_mod = self._load_sibling_module("foxswarm_quota")
+            orig_wait_async = fq_mod.wait_for_quota_reset_async
+
+            async def _interrupt_during_wait(*_a, **_kw):
+                raise asyncio.CancelledError("host wall timeout")
+
+            async def _always_quota(agent_obj):
+                if "SoloTrack" in (agent_obj.role or ""):
+                    raise RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded")
+
+            fq_mod.wait_for_quota_reset_async = _interrupt_during_wait
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    self._run_workflow_harness(
+                        {
+                            **self._sharpened_fast_fields(),
+                            "task": "Verify paused_quota run_finished on external interruption",
+                            "studios": "code_strategy",
+                            "apply_to_workspace": False,
+                            "git_safety": False,
+                            "save_memory": False,
+                            "use_trajectory": False,
+                            "judges_count": 1,
+                            "max_rounds": 1,
+                            "quota_auto_resume": True,
+                            "quota_max_wait_cycles": 3,
+                            "quota_max_wait_minutes": 10,
+                            "quota_default_wait_seconds": 30,
+                            "runs_dir": tmp_runs,
+                            "tracks": [
+                                {"name": "SoloTrack", "strategy": "Run task", "owned_scope": "s.py", "deliverable_contract": "Ship s.py."}
+                            ],
+                        },
+                        stub_overrides={"on_await": _always_quota},
+                    )
+                latest_p = os.path.join(tmp_runs, "latest_run.json")
+                with open(latest_p, encoding="utf-8") as fh:
+                    latest_data = json.load(fh)
+                self.assertEqual(latest_data["status"], "paused_quota")
+                ev_p = os.path.join(tmp_runs, latest_data["run_id"], "live_events.jsonl")
+                with open(ev_p, encoding="utf-8") as fh:
+                    ev_list = [json.loads(ln) for ln in fh if ln.strip()]
+                fin_intr = [e["data"] for e in ev_list if e.get("type") == "run_finished"]
+                self.assertEqual(len(fin_intr), 1, f"Expected run_finished on interrupted paused_quota run: {ev_list}")
+                self.assertEqual(fin_intr[0]["status"], "paused_quota")
+                self.assertIs(fin_intr[0]["approved"], False)
+            finally:
+                fq_mod.wait_for_quota_reset_async = orig_wait_async
+        finally:
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
