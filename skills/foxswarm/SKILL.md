@@ -3,13 +3,13 @@ name: foxswarm
 description: >
   Adaptive multi-agent swarm and independent Jury orchestrator for Antigravity.
   Reframes raw prompts into expert briefs, scales from 1 focused specialist + 2
-  judges up to 50+ parallel builders + Jury, verifies real outputs with 0-token
+  judges up to 50+ parallel builders + Jury, verifies real outputs with local
   probes, and streams live progress to FoxSwarm. Activate on /foxswarm; once active
   in a conversation, keep active for every follow-up code, UI, design, visual, or
   media edit (never auto-launch on a brand-new conversation).
 license: MIT
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   author: FoxSwarm
 ---
 
@@ -33,21 +33,21 @@ Turns any raw prompt into **studio-grade output** with live visual tracking in t
 1. **Guaranteed Reframe + Sharpen, Focused Mode, Direct Disjoint Builders & RAM-Only Scaling:**
    - **Guaranteed Sharpening (Even on Fast-Start):** Raw/vague prompts automatically run Stage 1 Reframe + Sharpen even when `tracks` are passed; thoroughly sharpened briefs (`>= 1` track with explicit `owned_scope`, `deliverable_contract`, `must_haves`, and `verification_checks`) bypass Stage 1, write `brief.md`, skip grounding (`skip_grounding: "auto"`), and launch at `t=0.1s`.
    - **Deeper, Not Bigger (Your Job on Fast-Start):** Passing sharpened `tracks` skips the Director, so settle its four questions yourself inside `Args`, from what you already know and with zero extra research: (1) what a top professional would do here unasked (`strategy`), (2) the rawest source to start from instead of a digest of it (`sharpened_task`), (3) the exact methods and tools (`strategy`), (4) what proves the result is right besides you or the user, such as a test, render, or measurement (`verification_checks`). Never widen the requested scope.
-   - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs 0-token preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
+   - **Focused Mode (1 Specialist + 2 Independent Judges):** Setting `execution_mode="focused"` (or `execution_mode="auto"` with exactly 1 preplanned track) runs 1 Specialist directly on disk, saves `tracks/track_1.md` + `champion_r1.md`, skips Group Synthesis and redundant Lead Integrator merge, then runs local preflight probes, `final_render_ready`, `>= 2` Independent Judges, and the Surgical Improver loop.
    - **Direct Disjoint Builders & Uncapped RAM Scaling:** Keep `execution_mode="auto"` on multi-file projects (never force `"compete"`). Default `max_wall_minutes: None` scales 2 to 50+ (200+) workers (`0.0s` stagger `<= 8`, RAM batching only `< 2.0 GB`, 8-10 group synthesis `> 10` disjoint / `> 6` otherwise). Pin exact DOM IDs, CSS state classes, and JSON keys in `shared_contracts` with optional `why` rationales (`{"contract": "...", "why": "..."}` or `"Contract | why: rationale"`) so workers never refactor away intentional boundaries; disjoint builders edit ONLY owned files with 1 fast syntax check (zero `do_not_touch` reads, zero scratch clones) while Lead Integrator runs full build/tests/silent QA ONCE.
 
 2. **Optimal Hybrid Contractor Memos, Optional `brief.md` & Lossless Disk Tracks:**
    - Every sub-agent receives a plain-text Contractor Memo with Must-Haves, Verification Checks, Look-Dev, and Scoped Contracts inlined on Turn 1 (`runs/<run_id>/brief.md` stays optional deep reference; lossless handoffs live in `runs/<run_id>/tracks/track_X.md`, `group_p<pass>_g<idx>.md`, `champion_r<n>.md`).
    - Mid-run user messages (`Live User Follow-Up Steering`) and scoped visual Jury notes (`jury_notes.jsonl`) are injected automatically into synthesis, Jury, and improvement rounds.
 
-3. **Anti-Hang Watchdog, 0-Token Probes, Independent Jury & Automatic Rollback:**
+3. **Anti-Hang Watchdog, Local Preflight Probes, Independent Jury & Automatic Rollback:**
    - Active stall watchdog monitors real transcript progress and sibling task logs (`../tasks/*.log`) and enforces per-agent/per-command timeouts; if a worker freezes silently, it cancels cleanly, retries once, or lets Lead Integrator take over the missing module without blocking peers.
-   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax/typecheck (Python/JSON/JS/TS/TOML/YAML), contract drift, diff digests, secrets, personal-path and dash hygiene, visual artifacts, optional headless Playwright web health, and optional FFmpeg `-14 LUFS` loudness at 0 token cost.
+   - Local silent preflight probes run with bounded process-tree timeouts to verify syntax/typecheck (Python/JSON/JS/TS/TOML/YAML), contract drift, diff digests, secrets, personal-path and dash hygiene, visual artifacts, optional headless Playwright web health, and optional FFmpeg `-14 LUFS` loudness with no model calls.
    - Judges return 3 real sub-scores (`Engineering`, `Design`, `Polish`) with fair severity calibration (`-1 pt` minor polish, max `-3`; hard caps reserved for real blockers). **Launch proof:** a changed app, site, game or extension must be seen starting after the last edit (`runs/<run_id>/launch_proof.json`) or the score is capped at 80: never pass `require_launch_proof: False` or `require_visual_proof: False` on such work, and quote `launch_proof_line` in your reply so the user knows what was really opened and what was not.
    - Git tree checkpoints (and local file backups outside Git repos) guarantee automatic rollback on regressions and clean cancellation (`status: "cancelled"`).
 
 4. **Quota-Wait Auto-Resume, Exact Checkpointing & Zero-Config Auto-Discovery:**
-   - On quota/rate limits (`RESOURCE_EXHAUSTED`, HTTP `429`), `quota_auto_resume=True` pauses cleanly without workspace rollback, writes atomic `arena_state.json` + `resume_checkpoint.json` (with SHA-256 track digests), and waits in 0-token cancellable `5s` slices (up to `quota_max_wait_minutes=330`, `quota_max_wait_cycles=3`). Resuming via `resume_run_id` skips verified `tracks/track_X.md` outputs; when waiting is disabled or capped, `status: "paused_quota"` returns `schedule_tool_call` for native `schedule` handoff, and `scripts/foxswarm_resume.py` offers `--list-paused`, `--status`, `--export-args`, and `--wait`.
+   - On quota/rate limits (`RESOURCE_EXHAUSTED`, HTTP `429`), `quota_auto_resume=True` pauses cleanly without workspace rollback, writes atomic `arena_state.json` + `resume_checkpoint.json` (with SHA-256 track digests), and waits in local cancellable `5s` slices (up to `quota_max_wait_minutes=330`, `quota_max_wait_cycles=3`). Resuming via `resume_run_id` skips verified `tracks/track_X.md` outputs; when waiting is disabled or capped, `status: "paused_quota"` returns `schedule_tool_call` for native `schedule` handoff, and `scripts/foxswarm_resume.py` offers `--list-paused`, `--status`, `--export-args`, and `--wait`.
    - Dynamically discovers installed skills (global, plugins, project-local) and MCP servers with zero hardcoded paths or mandatory external dependencies. **A Toolkit per Agent (No Ceiling):** The engine compares EVERY installed skill and MCP server with each track and tells each sub-agent which ones to read in full and apply before building (full list in `runs/<run_id>/toolkit.md`). Name the best ones yourself in each track's `skills` and `tools` (several per track, different tracks get different ones): your picks are always kept and the engine completes them. Never tell sub-agents to skip skills.
 
 ## Standard Launch (`run_workflow`)

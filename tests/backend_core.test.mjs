@@ -5286,7 +5286,7 @@ describe('FoxSwarm P0 - security, mascot allowlist, MCP payload/cap, SEP-1865 br
       hasSidecar: false,
     });
     ok(httpsBundle.mode !== 'http' && httpsBundle.appCount >= 1, `HTTPS MCP App bundle must use MCP transport, got: ${JSON.stringify(httpsBundle)}`);
-    eq(httpsBundle.app?.info?.version, '1.3.0', 'SEP-1865 App client version must be aligned to 1.3.0');
+    eq(httpsBundle.app?.info?.version, '1.4.0', 'SEP-1865 App client version must be aligned to 1.4.0');
 
     // HTTP non-sidecar iframe (even without ARENA_MASCOTS) -> MUST use MCP App transport
     const httpIframe = await probeBridgeEnv({
@@ -8311,7 +8311,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     ok(child.exitCode !== null || child.killed);
   });
 
-  it('(e) enforces unified 1.3.0 version parity across manifests, SKILL.md, MCP, bridge, bundle & public docs', () => {
+  it('(e) enforces unified 1.4.0 version parity across manifests, SKILL.md, MCP, bridge, bundle & public docs', () => {
     const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
     const plugin = JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8'));
     const skillMd = readFileSync(join(pluginRoot, 'skills', 'foxswarm', 'SKILL.md'), 'utf8');
@@ -8319,15 +8319,15 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     const bridgeSrc = readFileSync(join(pluginRoot, 'ui', 'bridge_entry.mjs'), 'utf8');
     const bun = readFileSync(bundleHtmlPath, 'utf8');
     const skillVer = (skillMd.match(/^\s*version:\s*["']?([^"'\r\n]+)["']?/m) || [])[1] || '';
-    deq([plugin.version, pkg.version, skillVer], ['1.3.0', '1.3.0', '1.3.0']);
+    deq([plugin.version, pkg.version, skillVer], ['1.4.0', '1.4.0', '1.4.0']);
     ok(skillMd.trimEnd().split(/\r?\n/).length < 95);
-    ok(mcpSrc.includes('1.3.0') && bridgeSrc.includes('1.3.0') && bun.includes('1.3.0'));
+    ok(mcpSrc.includes('1.4.0') && bridgeSrc.includes('1.4.0') && bun.includes('1.4.0'));
     ok(bun.includes('focusActionLabelText') && bun.includes('patchJuryQualityCardInPlace'));
     if (sidecarName === 'foxswarm') {
       const readme = readFileSync(join(pluginRoot, 'README.md'), 'utf8');
       const arch = readFileSync(join(pluginRoot, 'docs', 'ARCHITECTURE.md'), 'utf8');
       const chg = readFileSync(join(pluginRoot, 'CHANGELOG.md'), 'utf8');
-      ok(readme.includes('v1.3.0') && arch.includes('v1.3.0') && chg.includes('## [1.3.0]'));
+      ok(readme.includes('v1.4.0') && arch.includes('v1.4.0') && chg.includes('## [1.4.0]'));
       for (const txt of [readme, arch, chg]) {
         eq(/[\u2013\u2014]/.test(txt), false);
         eq(personalPathRe.test(txt), false);
@@ -8340,7 +8340,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
     const pkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
     const readmeRaw = readFileSync(join(pluginRoot, 'README.md'));
     const readme = readmeRaw.toString('utf8');
-    eq(plugin.version, '1.3.0');
+    eq(plugin.version, '1.4.0');
     eq(pkg.version, plugin.version);
     ok(readme.includes(`v${plugin.version}`), `README.md must reference v${plugin.version} matching plugin.json`);
 
@@ -8353,6 +8353,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
       ['CONTRIBUTING.md'],
       ['SECURITY.md'],
       ['docs', 'ARCHITECTURE.md'],
+      ['docs', 'BENCHMARKS.md'],
       ['docs', 'WORKFLOW_STAGES.md'],
       ['docs', 'TROUBLESHOOTING.md'],
     ];
@@ -8393,7 +8394,7 @@ describe('FoxSwarm v1.2.0: Option C Needs-you, smooth Jury bars, incremental del
 
     const linkFiles = [
       join(pluginRoot, 'README.md'),
-      ...['ARCHITECTURE.md', 'WORKFLOW_STAGES.md', 'TROUBLESHOOTING.md'].map((n) => join(pluginRoot, 'docs', n)).filter((p) => existsSync(p)),
+      ...['ARCHITECTURE.md', 'BENCHMARKS.md', 'WORKFLOW_STAGES.md', 'TROUBLESHOOTING.md'].map((n) => join(pluginRoot, 'docs', n)).filter((p) => existsSync(p)),
     ];
     for (const mdPath of linkFiles) {
       const stripped = readFileSync(mdPath, 'utf8').replace(/```[\s\S]*?```/g, '').replace(/`[^`\r\n]+`/g, '');

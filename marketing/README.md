@@ -1,31 +1,35 @@
-# FoxSwarm Launch Marketing Kit
+# FoxSwarm v1.4.0 Launch Marketing Kit
 
-English launch assets for the **FoxSwarm** Antigravity plugin, generated from real `@2x` captures of the native FoxSwarm side panel, official brand marks (`assets/`), and pixel mascots (`assets/mascots/`).
+English launch assets for the **FoxSwarm** Antigravity plugin (`v1.4.0`), derived from fresh 4K (`3840x2160`, `@2x`) captures of the native FoxSwarm Monitor (`PR #45` to `PR #47`), official brand marks (`assets/`), and pixel mascots (`assets/mascots/`).
 
 All messaging centers on FoxSwarm's core orchestration pipeline: **Reframe & Sharpen -> Parallel Swarm -> Synthesis -> Independent Jury**.
 
 ## Deliverables
 
-### 1. Twitter / X Launch Assets (`marketing/twitter/`)
+### 1. GitHub Showcase Assets (`marketing/github/`)
 
 | File | Specs | Purpose |
 | --- | --- | --- |
-| `foxswarm-launch-1080p60.mp4` | `1920x1080`, `60 fps` CFR, `39.0 s`, H.264 `yuv420p` BT.709, `+faststart`, `-14.0 LUFS` mastered audio ([GitHub Release v1.0.0](https://github.com/YanisYK/foxswarm/releases/download/v1.0.0/foxswarm-launch-1080p60.mp4)) | 39-second launch film walking through `/foxswarm` from prompt framing and Google Antigravity integration to parallel execution and the `81 -> 96/100` Independent Jury verdict |
+| `foxswarm-hero-loop.gif` | `640x360`, `15 fps`, `150 frames` (`10.0 s`), `4.54 MiB` (`< 5.0 MB`) | Auto-playing above-the-fold hero loop for `README.md` |
+| `social-preview-1280x640.png` | `1280x640` lossless PNG | Repository Social Preview (`Settings -> General -> Social preview`) highlighting `v1.4.0`, per-agent matched skills, live launch proof, and `96/100` Independent Jury telemetry |
+| `monitor-overview-skills.png` | `1600px` wide lossless PNG (`< 350 KB`) | Native `@2x` Overview panel showcasing Dynamic Island (`Live Launch +2`) and per-agent matched skills (`PR #47`) |
+| `monitor-tokens-phase.png` | `1600px` wide lossless PNG (`< 350 KB`) | Native `@2x` Output Quality & per-phase token spend breakdown (`Prep`, `Builders`, `Integrator`, `Jury`, `Improver` from `PR #46`) |
+| `monitor-jury-approved.png` | `1600px` wide optimized PNG (`< 350 KB`) | Side-by-side Round 1 (`Capped from 97 to 80` on missing `launch_proof.json`) to Round 2 (`Approved 96/100 (+16)` with verified live launch render) |
+| `monitor-graph-network.png` | `1600px` wide lossless PNG (`< 350 KB`) | Radial `Network` topology graph with live handoff counts, revision loop, and active `R2 · Tech Judge` verdict card |
+
+### 2. Launch Film & Twitter / X Assets (`marketing/twitter/`)
+
+The obsolete `18 MB` v1.0 launch MP4 (`marketing/twitter/foxswarm-launch-1080p60.mp4`) has been removed from git history bloat. The `v1.4.0` 42-second V6 launch film (`1080p 60 fps`, `-13.9 LUFS`) is hosted on [GitHub Release v1.4.0](https://github.com/YanisYK/foxswarm/releases/tag/v1.4.0) and embedded inline in `README.md#launch-film`.
+
+| File | Specs | Purpose |
+| --- | --- | --- |
 | `01-raw-prompt-vs-foxswarm.png` | `1920x1080` PNG | Thread Visual 1: Before/After proof (`81/100` Round 1 draft with 3 blockers vs `96/100` FoxSwarm Round 2 output with 0 blockers) |
 | `02-live-graph-and-mascots.png` | `1920x1080` PNG | Thread Visual 2: Live orchestration visibility across `Steps` lanes, radial `Network` topology, and 6 parallel specialist tracks |
-| `03-independent-jury-verdict.png` | `1920x1080` PNG | Thread Visual 3: Independent Jury verdict (`81 -> 96/100`, Engineering/Design/Polish pillars, phase timings, and 0-token preflight checks) |
-
-### 2. GitHub Assets (`marketing/github/`)
-
-| File | Specs | Purpose |
-| --- | --- | --- |
-| `readme-hero-banner.png` | `1920x720` PNG | Top banner for `README.md` showcasing `/foxswarm`, parallel agent scale, 0-token preflight, and verified `96/100` output |
-| `social-preview-1280x640.png` | `1280x640` PNG | Repository Social Preview (`Settings -> General -> Social preview`) highlighting `Reframe & Sharpen · Parallel Swarm · Independent Jury`, active parallel sub-agents, and `96/100` Jury proof |
-| `four-tabs-overview.png` | `1920x1080` PNG | 4-column showcase of the native Antigravity side panel tabs (`Overview`, `Members`, `Graph`, and `Jury`) |
+| `03-independent-jury-verdict.png` | `1920x1080` PNG | Thread Visual 3: Independent Jury verdict (`81 -> 96/100`, Engineering/Design/Polish pillars, phase timings, and automatic preflight checks) |
 
 ## Ready-to-Post Twitter / X Launch Thread
 
-**Post 1 (Attach `foxswarm-launch-1080p60.mp4`):**
+**Post 1 (Attach v1.4.0 V6 Launch Film from GitHub Release v1.4.0):**
 > One prompt scores 81/100. FoxSwarm ships 96.
 >
 > Introducing FoxSwarm, an open-source Antigravity plugin that turns a single `/foxswarm` command into a full orchestration pipeline: Reframe & Sharpen, Parallel Swarm, Synthesis, and an Independent Jury that catches blockers before you ship.
@@ -49,7 +53,7 @@ All messaging centers on FoxSwarm's core orchestration pipeline: **Reframe & Sha
 > - Live active-agent status strip tracking current wave progress
 
 **Post 4 (Attach `03-independent-jury-verdict.png`):**
-> Every run passes deterministic 0-token local probes (syntax, secrets, Playwright checks, and safe Git checkpoints) before three independent judges score Engineering, Design, and Polish.
+> Every run passes deterministic local verification checks (syntax, secret scanning, live app launch proof, and safe Git checkpoints) before three independent judges score Engineering, Design, and Polish.
 >
 > Open source under MIT: https://github.com/YanisYK/foxswarm
 

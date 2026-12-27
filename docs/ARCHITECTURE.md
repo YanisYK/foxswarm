@@ -69,7 +69,7 @@ flowchart TD
 
 | Path | Runtime / Stack | Role |
 | --- | --- | --- |
-| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.3.0), icon (`assets/logo.svg`), and suggested prompts. |
+| `plugin.json` | Antigravity manifest | Registers plugin identity (`foxswarm`, v1.4.0), icon (`assets/logo.svg`), and suggested prompts. |
 | `mcp_config.json` | Antigravity MCP config | Registers the stdio MCP App server (`node ${PLUGIN_ROOT}/mcp/foxswarm_app_server.mjs`). |
 | `package.json` | Node.js `>=22.5.0` ESM (`"type": "module"`) | Declares `engines.node >=22.5.0` and only two runtime dependencies: `@modelcontextprotocol/sdk` and `@modelcontextprotocol/ext-apps`. |
 | `skills/foxswarm/SKILL.md` | Agent skill prompt | Defines `/foxswarm` activation, Systematic Jury Rule with adaptive sizing (Focused 1-Specialist + 2-Judge vs 2 to 50+ builders), Turn-1 launch plan, and Focused/Multi-Track Fast-Start defaults. |

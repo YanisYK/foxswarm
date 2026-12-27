@@ -312,7 +312,7 @@ function createBridge() {
     initPromise = (async () => {
       let app = null;
       try {
-        app = new App({ name: 'FoxSwarm', version: '1.3.0' }, {});
+        app = new App({ name: 'FoxSwarm', version: '1.4.0' }, {});
 
         app.onhostcontextchanged = (ctx) => {
           applyMcpHostContext(ctx);
