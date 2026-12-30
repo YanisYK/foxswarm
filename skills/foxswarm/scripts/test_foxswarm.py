@@ -9096,6 +9096,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 ["apps_web_ui"],
                 ["apps_web_ui", "3d_webgl"],
                 ["apps_web_ui", "video_motion"],
+                ["mobile_native"],
+                ["mobile_native", "ai_visuals_brand"],
+                ["mobile_native", "video_motion"],
                 ["games"],
                 ["games", "3d_webgl"],
                 ["code_strategy"],
@@ -9161,6 +9164,15 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             kept_basenames = sorted(os.path.basename(t["root"]) for t in filtered_hybrid)
             self.assertEqual(
                 kept_basenames,
+                ["desktop-app", "game-app", "mobile-app", "saas-with-player", "web-app"],
+            )
+
+            # Hybrid mobile_native + ai_visuals_brand also preserves Expo/app launch proof enforcement
+            filtered_mobile_brand = arena_core.filter_runnable_targets_for_launch_proof(
+                raw_all, active_studios=["mobile_native", "ai_visuals_brand"]
+            )
+            self.assertEqual(
+                sorted(os.path.basename(t["root"]) for t in filtered_mobile_brand),
                 ["desktop-app", "game-app", "mobile-app", "saas-with-player", "web-app"],
             )
 

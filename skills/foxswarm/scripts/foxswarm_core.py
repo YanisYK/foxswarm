@@ -5772,7 +5772,7 @@ def should_bypass_media_loudness_cap(raw_task):
 
 
 _PURE_MEDIA_3D_STUDIOS = frozenset({"video_motion", "3d_webgl", "ai_visuals_brand"})
-_RUNNABLE_APP_STUDIOS = frozenset({"apps_web_ui", "games"})
+_RUNNABLE_APP_STUDIOS = frozenset({"apps_web_ui", "mobile_native", "games"})
 _WEB_APP_FRAMEWORKS = frozenset({"next", "vite", "vue", "svelte", "astro", "nuxt", "@angular/core"})
 _REMOTION_CONFIG_FILES = (
     "remotion.config.ts",
@@ -5784,7 +5784,7 @@ _REMOTION_CONFIG_FILES = (
 
 
 def is_pure_media_or_3d_run(active_studios):
-    """Return True when active studios are pure media/3D/brand without apps_web_ui or games."""
+    """Return True when active studios are pure media/3D/brand without apps_web_ui, mobile_native, or games."""
     studios = {str(s).strip().lower() for s in (active_studios or []) if str(s).strip()}
     return bool(studios & _PURE_MEDIA_3D_STUDIOS) and not bool(studios & _RUNNABLE_APP_STUDIOS)
 
