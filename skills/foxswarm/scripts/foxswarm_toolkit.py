@@ -6,10 +6,12 @@
 2. Require evidence that a runnable app, site or game really starts before approval.
 """
 
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import unicodedata
 
 HEAD_BYTES = 6000
@@ -592,17 +594,281 @@ def find_runnable_target(work_dir, files_touched=None):
     return next(iter(find_runnable_targets(work_dir, files_touched)), None)
 
 
+_SCREENSHOT_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_ARCHIVE_MANIFEST_NAME = "launch_proof_archive.json"
+_BACKSTAGE_DIR_NAMES = frozenset({"before_after", "round_visuals"})
+
+
 def launch_proof_rule(proof_path, kind=""):
     """Instruction for the agent that owns final verification (only the known kind when there is one)."""
     steps = _LAUNCH_STEPS.get(kind) or "; ".join(f"{name}: {how}" for name, how in _LAUNCH_STEPS.items())
+    proof_dir = os.path.dirname(str(proof_path or ""))
+    shot_target = os.path.join(proof_dir, "launch_proof.png") if proof_dir else "runs/<run_id>/launch_proof.png"
     return (
         "LAUNCH PROOF: if the changed files belong to a runnable app, site, game or extension, really start it AFTER your last edit "
-        f"({steps}), silently and with a bounded timeout. Then write {proof_path} as JSON: "
-        '{"kind", "command", "exit_code", "opened", "screenshot", "errors": [], "limits"}. '
-        'When you changed several apps, start each one and write {"proofs": [one object per app, each with its own "root" folder]}. '
+        f"({steps}), silently and with a bounded timeout. "
+        f"Save the launch proof screenshot directly inside the run directory ({shot_target}, outside the Git project tree so pre-finish cleanup or rollback never deletes it). "
+        f"Then write {proof_path} as JSON: "
+        '{"kind", "command", "exit_code", "opened", "screenshot", "errors": [], "limits"} '
+        "(pointing `screenshot` to that run-directory file, e.g. `launch_proof.png` or its full path in the run directory). "
+        'When you changed several apps, start each one, save a screenshot per app inside the run directory, and write {"proofs": [one object per app, each with its own "root" folder]}. '
         "`opened` is true only if you saw it run; `limits` states in one plain sentence what could not be tested (for example no real phone). "
         "Without it the Jury score is capped at 80/100."
     )
+
+
+def _is_within_dir(path, base_dir):
+    """True when realpath(path) lies inside or equals realpath(base_dir)."""
+    if not path or not base_dir:
+        return False
+    try:
+        real_base = os.path.realpath(base_dir)
+        real_path = os.path.realpath(path)
+        return os.path.commonpath([real_base, real_path]) == real_base
+    except (OSError, ValueError):
+        return False
+
+
+def _is_valid_screenshot_file(path):
+    """True when path is an existing non-empty image file."""
+    if not path or os.path.splitext(path)[1].lower() not in _SCREENSHOT_EXTS:
+        return False
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _safe_join_existing_file(base_dir, rel_path, require_image=False):
+    """Safely resolve a relative path under base_dir (blocking '..' segments/escape) if it exists as a file."""
+    if not base_dir or not rel_path or os.path.isabs(rel_path):
+        return ""
+    norm_rel = str(rel_path).replace("\\", "/")
+    if ".." in norm_rel.split("/"):
+        return ""
+    cand = os.path.join(base_dir, norm_rel.replace("/", os.sep))
+    if not _is_within_dir(cand, base_dir):
+        return ""
+    real_cand = os.path.realpath(cand)
+    if require_image:
+        return real_cand if _is_valid_screenshot_file(real_cand) else ""
+    try:
+        return real_cand if (os.path.isfile(real_cand) and os.path.getsize(real_cand) > 0) else ""
+    except OSError:
+        return ""
+
+
+def _resolve_relative_in_run_dir(run_dir, rel_shot):
+    """Safely resolve rel_shot inside run_dir, also handling a 'runs/<run_id>/...' prefix."""
+    if not run_dir or not rel_shot or os.path.isabs(rel_shot):
+        return ""
+    raw_norm = str(rel_shot).replace("\\", "/")
+    if ".." in raw_norm.split("/"):
+        return ""
+    hit = _safe_join_existing_file(run_dir, raw_norm, require_image=True)
+    if hit:
+        return hit
+    norm = re.sub(r"^(?:\./)+", "", raw_norm)
+    run_name = os.path.basename(os.path.normpath(run_dir))
+    runs_parent = os.path.basename(os.path.dirname(os.path.normpath(run_dir)))
+    for prefix in (f"{runs_parent}/{run_name}/", f"{run_name}/"):
+        if run_name and norm.lower().startswith(prefix.lower()):
+            trimmed = norm[len(prefix):]
+            if trimmed:
+                hit = _safe_join_existing_file(run_dir, trimmed, require_image=True)
+                if hit:
+                    return hit
+    return ""
+
+
+def _archive_key(target):
+    root = (target or {}).get("root") or ""
+    return os.path.normcase(os.path.realpath(root)) if root else ""
+
+
+def _archive_filename(target, src_path, single=True):
+    ext = os.path.splitext(src_path or "")[1].lower()
+    if ext not in _SCREENSHOT_EXTS:
+        ext = ".png"
+    if single:
+        return f"launch_proof_screenshot{ext}"
+    root = (target or {}).get("root") or "app"
+    slug = re.sub(r"[^a-z0-9_-]+", "_", os.path.basename(os.path.normpath(root)).lower()).strip("_") or "app"
+    digest = hashlib.sha256(_archive_key(target).encode("utf-8", errors="ignore")).hexdigest()[:6]
+    return f"launch_proof_screenshot_{slug[:24]}_{digest}{ext}"
+
+
+def _read_archive_manifest(run_dir):
+    if not run_dir:
+        return {}
+    path = os.path.join(run_dir, _ARCHIVE_MANIFEST_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_archive_manifest(run_dir, manifest):
+    if not run_dir or not os.path.isdir(run_dir):
+        return
+    path = os.path.join(run_dir, _ARCHIVE_MANIFEST_NAME)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _mirror_launch_screenshot(run_dir, src_path, target, raw_shot, proof_time, single=True):
+    """Copy a verified launch screenshot into run_dir without touching launch_proof.json."""
+    if not run_dir or not os.path.isdir(run_dir) or not _is_valid_screenshot_file(src_path):
+        return src_path
+    dest_name = _archive_filename(target, src_path, single=single)
+    dest_path = os.path.join(run_dir, dest_name)
+    try:
+        if os.path.normcase(os.path.realpath(src_path)) != os.path.normcase(os.path.realpath(dest_path)):
+            tmp_path = f"{dest_path}.tmp.{os.getpid()}"
+            shutil.copy2(src_path, tmp_path)
+            os.replace(tmp_path, dest_path)
+        manifest = _read_archive_manifest(run_dir)
+        manifest[_archive_key(target)] = {
+            "shot": str(raw_shot or ""),
+            "archived_name": dest_name,
+            "proof_mtime": float(proof_time),
+        }
+        _write_archive_manifest(run_dir, manifest)
+        return os.path.realpath(dest_path)
+    except OSError:
+        return src_path
+
+
+def _is_backstage_run_file(path, run_dir):
+    rel = _rel_path(os.path.realpath(path), os.path.realpath(run_dir))
+    if not rel:
+        return False
+    return bool({p.lower() for p in rel.split("/")[:-1]} & _BACKSTAGE_DIR_NAMES)
+
+
+def _find_surviving_rendered_screenshot(run_dir, raw_shot, rendered_artifacts, newest_code_mtime=0.0, single=True):
+    """Locate a fresh surviving screenshot inside run_dir from rendered_artifacts after project cleanup."""
+    if not run_dir or not os.path.isdir(run_dir) or not rendered_artifacts:
+        return ""
+    shot_base = os.path.basename(str(raw_shot or "").replace("\\", "/")).lower()
+    shot_stem = os.path.splitext(shot_base)[0]
+    fresh_candidates = []
+    seen = set()
+    for raw_art in rendered_artifacts:
+        text = str(raw_art or "").strip()
+        if not text:
+            continue
+        if os.path.isabs(text):
+            if not _is_within_dir(text, run_dir):
+                continue
+            resolved = os.path.realpath(text)
+            if not _is_valid_screenshot_file(resolved):
+                continue
+        else:
+            resolved = _resolve_relative_in_run_dir(run_dir, text)
+            if not resolved:
+                continue
+        key = os.path.normcase(resolved)
+        if key in seen or _is_backstage_run_file(resolved, run_dir):
+            continue
+        seen.add(key)
+        try:
+            mtime = os.path.getmtime(resolved)
+        except OSError:
+            continue
+        if newest_code_mtime > 0.0 and (mtime + 2.0) < newest_code_mtime:
+            continue
+        fresh_candidates.append((mtime, resolved))
+    if not fresh_candidates:
+        return ""
+    if shot_base:
+        exact = [item for item in fresh_candidates if os.path.basename(item[1]).lower() == shot_base]
+        if exact:
+            exact.sort(key=lambda item: (-item[0], item[1]))
+            return exact[0][1]
+    if not single:
+        return ""
+    matched = []
+    for mtime, cand in fresh_candidates:
+        name_low = os.path.basename(cand).lower()
+        stem_low = os.path.splitext(name_low)[0]
+        if len(shot_stem) >= 3 and len(stem_low) >= 3 and (shot_stem in stem_low or stem_low in shot_stem):
+            rank = 3
+        elif "launch" in name_low or "proof" in name_low:
+            rank = 2
+        else:
+            continue
+        matched.append((rank, mtime, cand))
+    if not matched:
+        return ""
+    matched.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return matched[0][2]
+
+
+def _resolve_launch_screenshot(
+    proof_path,
+    target,
+    raw_shot,
+    proof_time,
+    single=True,
+    rendered_artifacts=None,
+    newest_code_mtime=0.0,
+    archive=True,
+):
+    """Resolve and optionally archive a launch screenshot across run_dir, target root, archive, and rendered_artifacts."""
+    run_dir = os.path.dirname(os.path.abspath(proof_path)) if proof_path else ""
+    direct = ""
+    if os.path.isabs(raw_shot):
+        real_abs = os.path.realpath(raw_shot)
+        if _is_valid_screenshot_file(real_abs):
+            direct = real_abs
+    else:
+        direct = _resolve_relative_in_run_dir(run_dir, raw_shot)
+        if not direct:
+            direct = _safe_join_existing_file(target["root"], raw_shot, require_image=True)
+        if not direct and target.get("base") and target["base"] != target["root"]:
+            direct = _safe_join_existing_file(target["base"], raw_shot, require_image=True)
+    if direct:
+        if archive and run_dir and not _is_within_dir(direct, run_dir):
+            return _mirror_launch_screenshot(run_dir, direct, target, raw_shot, proof_time, single=single)
+        return direct
+    if run_dir:
+        entry = _read_archive_manifest(run_dir).get(_archive_key(target))
+        try:
+            entry_mtime = float(entry.get("proof_mtime", -1.0)) if isinstance(entry, dict) else -1.0
+        except (TypeError, ValueError):
+            entry_mtime = -1.0
+        if (
+            isinstance(entry, dict)
+            and entry.get("shot") == raw_shot
+            and abs(entry_mtime - float(proof_time)) <= 1.0
+        ):
+            archived = _safe_join_existing_file(run_dir, str(entry.get("archived_name") or ""), require_image=True)
+            if archived:
+                return archived
+        surviving = _find_surviving_rendered_screenshot(
+            run_dir,
+            raw_shot,
+            rendered_artifacts,
+            newest_code_mtime=newest_code_mtime,
+            single=single,
+        )
+        if surviving:
+            if archive:
+                return _mirror_launch_screenshot(run_dir, surviving, target, raw_shot, proof_time, single=single)
+            return surviving
+    return ""
 
 
 def _select_proof(data, target, single):
@@ -617,9 +883,21 @@ def _select_proof(data, target, single):
     return entries[0] if single and len(entries) == 1 and not str(entries[0].get("root") or "").strip() else None
 
 
-def check_launch_proofs(proof_path, targets):
+def archive_launch_proof_screenshots(proof_path, targets, rendered_artifacts=None):
+    """Mirror any valid launch proof screenshots into run_dir before cleanup or rollback can delete them."""
+    if not proof_path or not targets or not os.path.isfile(proof_path):
+        return []
+    result = check_launch_proofs(proof_path, targets, rendered_artifacts=rendered_artifacts)
+    apps = result.get("apps") if isinstance(result, dict) and isinstance(result.get("apps"), list) else [result]
+    return [r["screenshot"] for r in apps if isinstance(r, dict) and r.get("ok") and r.get("screenshot")]
+
+
+def check_launch_proofs(proof_path, targets, rendered_artifacts=None):
     """Every changed app needs its own valid proof; the first failure decides."""
-    results = [check_launch_proof(proof_path, t, single=len(targets) == 1) for t in targets or []]
+    results = [
+        check_launch_proof(proof_path, t, single=len(targets) == 1, rendered_artifacts=rendered_artifacts)
+        for t in targets or []
+    ]
     if len(results) < 2:
         return results[0] if results else check_launch_proof(proof_path, None)
     failed = [r for r in results if not r["ok"]]
@@ -630,7 +908,7 @@ def check_launch_proofs(proof_path, targets):
     return out
 
 
-def check_launch_proof(proof_path, target, single=True):
+def check_launch_proof(proof_path, target, single=True, rendered_artifacts=None):
     """Validate the launch proof file against the runnable target (no token cost)."""
     if not target:
         return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
@@ -660,13 +938,25 @@ def check_launch_proof(proof_path, target, single=True):
         except OSError:
             continue
     shot = str(proof.get("screenshot") or "").strip()
+    resolved_shot = ""
     if not out["command"]:
         out["reason"] = "the launch proof names no command"
     elif proof.get("exit_code") != 0 or isinstance(proof.get("exit_code"), bool):
         out["reason"] = f"the app did not start cleanly (exit code {proof.get('exit_code')})"
     elif errors:
         out["reason"] = f"the app reported an error at startup: {errors[0][:160]}"
-    elif shot and not os.path.isfile(shot if os.path.isabs(shot) else os.path.join(target["root"], shot)):
+    elif shot and not (
+        resolved_shot := _resolve_launch_screenshot(
+            proof_path,
+            target,
+            shot,
+            proof_time,
+            single=single,
+            rendered_artifacts=rendered_artifacts,
+            newest_code_mtime=newest,
+            archive=(newest <= proof_time and out["opened"]),
+        )
+    ):
         out["reason"] = "the launch screenshot does not exist on disk"
     elif newest > proof_time:
         out["reason"] = "the code changed after the launch proof, so it must be started again"
@@ -676,6 +966,8 @@ def check_launch_proof(proof_path, target, single=True):
             out["reason"] += ", so it must be tested on a phone"
     else:
         out["ok"] = True
+        if resolved_shot:
+            out["screenshot"] = resolved_shot
         if target["kind"] == "expo" and not out["limits"]:
             out["limits"] = "a real phone."
     return out

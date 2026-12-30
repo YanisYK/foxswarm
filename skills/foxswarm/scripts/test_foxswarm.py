@@ -9751,6 +9751,355 @@ class TestMaxQualityArenaV55(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_runs, ignore_errors=True)
 
+    def test_83_games_heavy_media_timeouts_watchdog_and_launch_proof_preservation(self):
+        # 1. HEAVY_MEDIA_STUDIOS includes games alongside video_motion and 3d_webgl, leaving non-heavy studios untouched
+        for heavy_s in (["games"], ["games", "apps_web_ui"], ["video_motion"], ["3d_webgl"]):
+            self.assertTrue(arena_core.is_heavy_media_studios(heavy_s), heavy_s)
+        for std_s in (["code_strategy"], ["apps_web_ui"], ["mobile_native"], ["ai_visuals_brand"], ["documents_research"], ["general"], []):
+            self.assertFalse(arena_core.is_heavy_media_studios(std_s), std_s)
+        # Games remain runnable apps requiring launch_proof (NOT pure media/3D exempt)
+        self.assertFalse(arena_core.is_pure_media_or_3d_run(["games"]))
+
+        # 2. resolve_agent_timeouts gives games full heavy-media ceilings across compete, focused, synth, improve, judge, pre_jury
+        expected_games = [
+            ("stage_2_compete", False, (600.0, 720.0, 2400.0)),
+            ("stage_2_compete", True, (660.0, 780.0, 2700.0)),
+            ("stage_2_synth", False, (660.0, 780.0, 2700.0)),
+            ("stage_3_r1_improve", False, (600.0, 720.0, 2400.0)),
+            ("stage_3_r1_judge", False, (330.0, 420.0, 900.0)),
+            ("stage_3_pre_jury_fix", False, (300.0, 360.0, 900.0)),
+        ]
+        for phase, focused, exp_tuple in expected_games:
+            got = arena_core.resolve_agent_timeouts(phase, ["games"], is_focused=focused)
+            self.assertEqual(
+                (got["stall_timeout_s"], got["initial_think_timeout_s"], got["hard_timeout_s"]),
+                exp_tuple,
+                f"games timeout mismatch on {phase} (focused={focused}): {got}",
+            )
+        # Non-heavy studios and explicit test overrides stay untouched
+        for std_studio in (["code_strategy"], ["apps_web_ui"], ["mobile_native"]):
+            got_std = arena_core.resolve_agent_timeouts("stage_3_r1_improve", std_studio)
+            self.assertEqual(
+                (got_std["stall_timeout_s"], got_std["initial_think_timeout_s"], got_std["hard_timeout_s"]),
+                (270.0, 360.0, 1200.0),
+                std_studio,
+            )
+        got_ov = arena_core.resolve_agent_timeouts("stage_2_compete", ["games"], stall_override=0.5, hard_override=2.0)
+        self.assertEqual((got_ov["stall_timeout_s"], got_ov["initial_think_timeout_s"], got_ov["hard_timeout_s"]), (0.5, 0.5, 2.0))
+
+        # 3. format_heavy_media_render_hint includes games and excludes non-heavy studios (zero long dashes)
+        hint_games = arena_core.format_heavy_media_render_hint(["games"])
+        self.assertIn("python -u", hint_games)
+        self.assertIn("flush=True", hint_games)
+        self.assertIn("tasks/*.log", hint_games)
+        self.assertEqual(hint_games, arena_core.format_heavy_media_render_hint(["3d_webgl"]))
+        self.assertEqual(hint_games, arena_core.format_heavy_media_render_hint(["video_motion"]))
+        self.assertFalse(arena_core.detect_long_dashes(hint_games)["found"])
+        for std_studio in (["code_strategy"], ["apps_web_ui"], ["mobile_native"]):
+            self.assertEqual(arena_core.format_heavy_media_render_hint(std_studio), "", std_studio)
+
+        # 4. safe_run_agent stall recovery keeps 1.0x for unoverridden games and shrinks 0.75x for overridden or non-heavy
+        wf_path = os.path.join(SCRIPTS_DIR, "foxswarm_workflow.py")
+        wf_ast = ast.parse(self._get_wrapped_workflow_source(wf_path))
+        sra_defs = [
+            n for n in wf_ast.body[0].body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name in ("_parse_partial_score", "_extract_judge_partial", "_estimate_payload_bytes", "safe_run_agent")
+        ]
+        sra_src = ast.unparse(ast.Module(body=sra_defs, type_ignores=[]))
+
+        async def _run_games_recovery(studios_val, stall_ov=None, hard_ov=None):
+            rec = []
+            seq = {"k": 0}
+
+            class _FakeA:
+                conversation_id = "conv-games-t83"
+
+                def __init__(self, prompt):
+                    self.prompt = prompt
+
+            async def _fake_aw(_a, _p, _r, _t, **kw):
+                rec.append((kw["stall_timeout_s"], kw["initial_think_timeout_s"], kw["hard_timeout_s"]))
+                if len(rec) == 1:
+                    raise arena_core.AgentStallError("stalled", kind="stall", elapsed_s=kw["stall_timeout_s"], idle_s=kw["stall_timeout_s"])
+                return {"summary": "ok"}
+
+            ns = {
+                "asyncio": asyncio,
+                "time": time,
+                "arena_core": arena_core,
+                "active_studios": list(studios_val),
+                "agent_stall_timeout_override": stall_ov,
+                "agent_hard_timeout_override": hard_ov,
+                "agent_watchdog_poll_override": None,
+                "recover_on_stall": True,
+                "model_tier": "inherit",
+                "run_id": "run_t83_rec",
+                "next_agent_key": lambda p: f"{p}_{seq.__setitem__('k', seq['k'] + 1) or seq['k']}",
+                "emit_live": lambda *_a, **_kw: None,
+                "log": lambda *_a, **_kw: None,
+                "telemetry": arena_core.TelemetryTracker(),
+                "agent": lambda prompt, **_kw: _FakeA(prompt),
+                "await_with_stall_watchdog": _fake_aw,
+                "_tokens_used_fn": None,
+                "_is_quota_exc": lambda _e: False,
+                "_build_quota_error_from_exc": lambda *_a, **_kw: (None, {"delay_s": 0, "resume_at_iso": "", "source": ""}, ""),
+                "quota_wait_cycles_session": 0,
+            }
+            mod_sra = self._load_temp_module(f"_foxswarm_t83_sra_{studios_val[0]}_{stall_ov}", sra_src, initial_globals=ns)
+            out = await mod_sra.safe_run_agent("stage_3_r1_improve", "Build Godot 3D scene.", {}, "R2 · Improver")
+            return out, rec
+
+        async def _check_recovery():
+            out_g, rec_g = await _run_games_recovery(["games"])
+            self.assertTrue(out_g["ok"] and out_g["recovered_from_stall"])
+            self.assertEqual(rec_g, [(600.0, 720.0, 2400.0), (600.0, 720.0, 2400.0)])
+            out_gov, rec_gov = await _run_games_recovery(["games"], stall_ov=0.4, hard_ov=1.0)
+            self.assertTrue(out_gov["ok"] and out_gov["recovered_from_stall"])
+            self.assertEqual(rec_gov, [(0.4, 0.4, 1.0), (0.3, 0.3, 0.75)])
+            out_mob, rec_mob = await _run_games_recovery(["mobile_native"])
+            self.assertTrue(out_mob["ok"] and out_mob["recovered_from_stall"])
+            self.assertEqual(rec_mob, [(270.0, 360.0, 1200.0), (202.5, 202.5, 900.0)])
+
+        asyncio.run(_check_recovery())
+
+        # 5. await_with_stall_watchdog extends active games worker across steps up to ceiling, skips explicit hard_override
+        poller_defs = [
+            n for n in wf_ast.body[0].body
+            if isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef))
+            and n.name in ("SharedTranscriptPoller", "await_with_stall_watchdog")
+        ]
+        poller_src = ast.unparse(ast.Module(body=poller_defs, type_ignores=[]))
+        tmp_brain = tempfile.mkdtemp(prefix="foxswarm_t83_brain_")
+        tmp_ws = tempfile.mkdtemp(prefix="foxswarm_t83_ws_")
+        tmp_runs = tempfile.mkdtemp(prefix="foxswarm_t83_runs_")
+        try:
+            logs_games = []
+            ns_g = {
+                "asyncio": asyncio,
+                "time": time,
+                "arena_core": arena_core,
+                "active_studios": ["games"],
+                "agent_stall_timeout_override": None,
+                "agent_hard_timeout_override": None,
+                "agent_watchdog_poll_override": None,
+                "log": logs_games.append,
+            }
+            mod_g = self._load_temp_module("_foxswarm_t83_games_wd", poller_src, initial_globals=ns_g)
+            cid = "a8311111-2222-3333-4444-555566667777"
+            logs_dir = os.path.join(tmp_brain, cid, ".system_generated", "logs")
+            tasks_dir = os.path.join(tmp_brain, cid, ".system_generated", "tasks")
+            os.makedirs(logs_dir, exist_ok=True)
+            os.makedirs(tasks_dir, exist_ok=True)
+            with open(os.path.join(logs_dir, "transcript.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "USER_INPUT", "content": "[ARENA_TAG run=run_t83 agent=a_godot]"}) + "\n")
+
+            async def _check_games_watchdog():
+                pol = mod_g.SharedTranscriptPoller(run_id="run_t83", brain_dir=tmp_brain)
+                mod_g.transcript_poller = pol
+                aw = mod_g.await_with_stall_watchdog
+                try:
+                    task_log = os.path.join(tasks_dir, "task-godot-bake.log")
+
+                    async def _active_godot_build():
+                        with open(task_log, "w", encoding="utf-8") as fh:
+                            for step in range(14):
+                                await asyncio.sleep(0.03)
+                                fh.write(f"godot bake step={step}\n")
+                                fh.flush()
+                        return "GODOT_BUILD_OK"
+
+                    res = await aw(
+                        _active_godot_build(),
+                        "stage_2_compete",
+                        "Focused · Godot 3D",
+                        "a_godot",
+                        is_focused=True,
+                        stall_timeout_s=0.14,
+                        initial_think_timeout_s=0.14,
+                        hard_timeout_s=0.16,
+                        hard_override_explicit=False,
+                        heavy_media_hard_step_s=0.14,
+                        heavy_media_hard_ceiling_s=0.60,
+                        heavy_media_active_idle_s=120.0,
+                        poll_interval_s=0.02,
+                        poller=pol,
+                    )
+                    self.assertEqual(res, "GODOT_BUILD_OK")
+                    self.assertGreaterEqual(
+                        sum(1 for m in logs_games if "Heavy-media agent" in m and "extending hard limit" in m),
+                        2,
+                        logs_games,
+                    )
+
+                    # Explicit hard_override skips heavy-media extension on games too
+                    logs_games.clear()
+
+                    async def _runaway_godot():
+                        i = 0
+                        with open(task_log, "w", encoding="utf-8") as fh:
+                            while True:
+                                await asyncio.sleep(0.025)
+                                i += 1
+                                fh.write(f"tick={i}\n")
+                                fh.flush()
+
+                    with self.assertRaises(arena_core.AgentStallError) as ov_ctx:
+                        await aw(
+                            _runaway_godot(),
+                            "stage_2_compete",
+                            "Focused · Godot Override",
+                            "a_godot",
+                            is_focused=True,
+                            stall_timeout_s=0.14,
+                            initial_think_timeout_s=0.14,
+                            hard_timeout_s=0.16,
+                            hard_grace_extension_s=0.0,
+                            heavy_media_hard_step_s=0.30,
+                            heavy_media_hard_ceiling_s=1.0,
+                            heavy_media_active_idle_s=120.0,
+                            poll_interval_s=0.02,
+                            poller=pol,
+                        )
+                    self.assertEqual(ov_ctx.exception.kind, "hard_timeout")
+                    self.assertFalse(any("Heavy-media agent" in m for m in logs_games))
+                finally:
+                    await pol.aclose()
+
+            asyncio.run(_check_games_watchdog())
+
+            # 6. End-to-end Godot workflow: prompt injects render hint + run-dir screenshot rule;
+            #    cleaned project screenshot recovers via surviving run_dir rendered_artifact, while missing screenshot still caps at 80
+            with open(os.path.join(tmp_ws, "project.godot"), "w", encoding="utf-8") as fh:
+                fh.write("[application]\n")
+            with open(os.path.join(tmp_ws, "main.gd"), "w", encoding="utf-8") as fh:
+                fh.write("extends Node3D\n")
+
+            seen_godot_prompts = []
+
+            async def _cap_godot(a_obj):
+                seen_godot_prompts.append((a_obj.role, a_obj.prompt))
+
+            def _reply_godot_surviving(_key, _role, rep):
+                if _key.startswith(("stage_2_compete", "stage_2_synth")):
+                    latest_p = os.path.join(tmp_runs, "latest_run.json")
+                    with open(latest_p, encoding="utf-8") as fh:
+                        cur_rid = json.load(fh)["run_id"]
+                    cur_rdir = os.path.join(tmp_runs, cur_rid)
+                    surviving_png = os.path.join(cur_rdir, "godot_launch.png")
+                    with open(surviving_png, "wb") as fh:
+                        fh.write(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+                    # Launch proof points to a project path deleted by pre-finish cleanup; surviving copy is in run_dir
+                    with open(os.path.join(cur_rdir, "launch_proof.json"), "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "kind": "godot",
+                                "command": "godot_console --headless --quit",
+                                "exit_code": 0,
+                                "opened": True,
+                                "screenshot": "qa/godot_launch.png",
+                                "errors": [],
+                                "limits": "",
+                            },
+                            fh,
+                        )
+                    rep["files_touched"] = ["main.gd"]
+                    rep["rendered_artifacts"] = [surviving_png]
+
+            r_ok = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Build Godot 3D platformer scene and verify launch",
+                    "studios": "games",
+                    "work_dir": tmp_ws,
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {
+                            "name": "GodotWorld",
+                            "strategy": "Update main.gd and capture launch frame",
+                            "owned_scope": "main.gd",
+                            "deliverable_contract": "Ship Godot 3D scene.",
+                        }
+                    ],
+                },
+                stub_overrides={"judge_scores": [95], "on_await": _cap_godot, "on_reply": _reply_godot_surviving},
+            )
+            s2_prompts = [p for r, p in seen_godot_prompts if "GodotWorld" in (r or "")]
+            self.assertTrue(s2_prompts)
+            self.assertIn("python -u", s2_prompts[0])
+            self.assertIn("flush=True", s2_prompts[0])
+            self.assertIn("launch_proof.png", s2_prompts[0])
+            self.assertIn("outside the Git project tree", s2_prompts[0])
+            self.assertEqual(r_ok["result"]["best_min_score"], 95)
+            self.assertTrue(r_ok["result"]["blind_audit"]["approved"])
+            self.assertNotIn("launch_proof_cap_80", r_ok["result"]["best_verdicts"][0]["caps_applied"])
+            self.assertTrue(
+                os.path.isfile(os.path.join(tmp_runs, r_ok["result"]["run_id"], "launch_proof_screenshot.png"))
+            )
+
+            # Strict negative case: no real screenshot ever produced -> still capped at 80/100
+            def _reply_godot_missing_shot(_key, _role, rep):
+                if _key.startswith(("stage_2_compete", "stage_2_synth")):
+                    latest_p = os.path.join(tmp_runs, "latest_run.json")
+                    with open(latest_p, encoding="utf-8") as fh:
+                        cur_rid = json.load(fh)["run_id"]
+                    cur_rdir = os.path.join(tmp_runs, cur_rid)
+                    with open(os.path.join(cur_rdir, "launch_proof.json"), "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "kind": "godot",
+                                "command": "godot_console --headless --quit",
+                                "exit_code": 0,
+                                "opened": True,
+                                "screenshot": "qa/never_created.png",
+                                "errors": [],
+                                "limits": "",
+                            },
+                            fh,
+                        )
+                    rep["files_touched"] = ["main.gd"]
+                    rep["rendered_artifacts"] = []
+
+            r_fail = self._run_workflow_harness(
+                {
+                    **self._sharpened_fast_fields(),
+                    "task": "Build Godot 3D platformer scene without screenshot",
+                    "studios": "games",
+                    "work_dir": tmp_ws,
+                    "apply_to_workspace": True,
+                    "git_safety": False,
+                    "backup_safety": False,
+                    "save_memory": False,
+                    "use_trajectory": False,
+                    "judges_count": 1,
+                    "max_rounds": 1,
+                    "runs_dir": tmp_runs,
+                    "tracks": [
+                        {
+                            "name": "GodotMissingShot",
+                            "strategy": "Update main.gd without capturing screenshot",
+                            "owned_scope": "main.gd",
+                            "deliverable_contract": "Ship Godot 3D scene.",
+                        }
+                    ],
+                },
+                stub_overrides={"judge_scores": [95], "on_reply": _reply_godot_missing_shot},
+            )
+            self.assertEqual(r_fail["result"]["best_min_score"], 80)
+            self.assertFalse(r_fail["result"]["blind_audit"]["approved"])
+            self.assertIn("launch_proof_cap_80", r_fail["result"]["best_verdicts"][0]["caps_applied"])
+        finally:
+            shutil.rmtree(tmp_brain, ignore_errors=True)
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            shutil.rmtree(tmp_runs, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

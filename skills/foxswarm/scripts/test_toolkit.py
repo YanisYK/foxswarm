@@ -221,6 +221,196 @@ class TestLaunchProof(unittest.TestCase):
         clean = core.enforce_dual_caps([dict(verdict)], launch_proof={"required": True, "ok": True})[0]
         self.assertEqual(clean["score"], 97)
 
+    def test_launch_proof_rule_directs_screenshot_to_run_dir(self):
+        run_dir = os.path.join(self.root, "runs", "20261230_demo")
+        proof_path = os.path.join(run_dir, "launch_proof.json")
+        rule = tk.launch_proof_rule(proof_path, "godot")
+        self.assertIn(os.path.join(run_dir, "launch_proof.png"), rule)
+        self.assertIn("outside the Git project tree", rule)
+        self.assertFalse(core.detect_long_dashes(rule)["found"])
+        bare_rule = tk.launch_proof_rule("launch_proof.json", "web")
+        self.assertIn("runs/<run_id>/launch_proof.png", bare_rule)
+        self.assertFalse(core.detect_long_dashes(bare_rule)["found"])
+
+    def test_relative_screenshot_in_run_dir_and_traversal_blocking(self):
+        proj = os.path.join(self.root, "game_proj")
+        run_dir = os.path.join(self.root, "runs", "20261230_run1")
+        self._write("game_proj/project.godot", "[application]\n")
+        self._write("game_proj/main.gd", "extends Node\n")
+        self._write("runs/20261230_run1/launch_proof.png", "\x89PNG\r\n\x1a\nDATA")
+        self._write("runs/20261230_run1/captures/frame.png", "\x89PNG\r\n\x1a\nDATA")
+        self._write("runs/outside.png", "\x89PNG\r\n\x1a\nOUTSIDE")
+        self._write("runs/20261230_run1/empty.png", "")
+        self._write("runs/20261230_run1/notes.txt", "not an image")
+
+        target = tk.find_runnable_target(proj, ["main.gd"])
+        proof_path = os.path.join(run_dir, "launch_proof.json")
+        for valid_shot in (
+            "launch_proof.png",
+            "./launch_proof.png",
+            "captures/frame.png",
+            "runs/20261230_run1/launch_proof.png",
+            "./runs/20261230_run1/launch_proof.png",
+        ):
+            with open(proof_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": valid_shot, "errors": []},
+                    f,
+                )
+            res = tk.check_launch_proof(proof_path, target)
+            self.assertTrue(res["ok"], (valid_shot, res))
+            self.assertTrue(os.path.isfile(res["screenshot"]))
+
+        for bad_shot in (
+            "../outside.png",
+            "../20261230_run1/launch_proof.png",
+            "runs/20261230_run1/../../outside.png",
+            "empty.png",
+            "notes.txt",
+            "missing.png",
+        ):
+            with open(proof_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": bad_shot, "errors": []},
+                    f,
+                )
+            res = tk.check_launch_proof(proof_path, target)
+            self.assertFalse(res["ok"], (bad_shot, res))
+            self.assertIn("screenshot does not exist", res["reason"])
+
+    def test_project_screenshot_archived_to_run_dir_survives_cleanup_and_rollback(self):
+        proj = os.path.join(self.root, "godot_game")
+        run_dir = os.path.join(self.root, "runs", "20261230_run2")
+        os.makedirs(run_dir, exist_ok=True)
+        self._write("godot_game/project.godot", "[application]\n")
+        self._write("godot_game/scripts/player.gd", "extends CharacterBody3D\n")
+        proj_shot = self._write("godot_game/qa/launch_frame.png", "\x89PNG\r\n\x1a\nFRAME1")
+        target = tk.find_runnable_target(proj, ["scripts/player.gd"])
+        proof_path = os.path.join(run_dir, "launch_proof.json")
+        with open(proof_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/launch_frame.png", "errors": []},
+                f,
+            )
+        proof_mtime_before = os.path.getmtime(proof_path)
+
+        archived_paths = tk.archive_launch_proof_screenshots(proof_path, [target])
+        self.assertEqual(len(archived_paths), 1)
+        expected_archive = os.path.join(run_dir, "launch_proof_screenshot.png")
+        self.assertTrue(os.path.isfile(expected_archive))
+        self.assertEqual(os.path.getmtime(proof_path), proof_mtime_before)
+
+        # Simulate pre-finish Git cleanup or Round 2 rollback deleting project untracked PNG
+        os.remove(proj_shot)
+        self.assertFalse(os.path.exists(proj_shot))
+        res_after_cleanup = tk.check_launch_proof(proof_path, target)
+        self.assertTrue(res_after_cleanup["ok"], res_after_cleanup)
+        self.assertEqual(os.path.realpath(res_after_cleanup["screenshot"]), os.path.realpath(expected_archive))
+
+        # Rewriting launch_proof.json later with a newer mtime and missing screenshot must still fail strictly
+        later = proof_mtime_before + 10.0
+        with open(proof_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/launch_frame.png", "errors": []},
+                f,
+            )
+        os.utime(proof_path, (later, later))
+        res_fake_new = tk.check_launch_proof(proof_path, target)
+        self.assertFalse(res_fake_new["ok"], res_fake_new)
+        self.assertIn("screenshot does not exist", res_fake_new["reason"])
+
+    def test_surviving_rendered_artifact_in_run_dir_recovers_cleaned_screenshot_strictly(self):
+        proj = os.path.join(self.root, "godot_3d")
+        run_dir = os.path.join(self.root, "runs", "20261230_run3")
+        os.makedirs(run_dir, exist_ok=True)
+        self._write("godot_3d/project.godot", "[application]\n")
+        game_gd = self._write("godot_3d/main.gd", "extends Node3D\n")
+        surviving_exact = self._write("runs/20261230_run3/godot_launch.png", "\x89PNG\r\n\x1a\nSURVIVING")
+        outside_shot = self._write("outside/godot_launch.png", "\x89PNG\r\n\x1a\nOUTSIDE")
+        backstage_shot = self._write("runs/20261230_run3/tracks/round_visuals/r1.png", "\x89PNG\r\n\x1a\nBACKSTAGE")
+        stale_shot = self._write("runs/20261230_run3/stale_old.png", "\x89PNG\r\n\x1a\nOLD")
+        stale_exact = self._write("runs/20261230_run3/old_sub/godot_launch.png", "\x89PNG\r\n\x1a\nSTALE_EXACT")
+        unrelated_fresh = self._write("runs/20261230_run3/blender_turntable_front.png", "\x89PNG\r\n\x1a\nTURNTABLE")
+        old_t = os.path.getmtime(game_gd) - 120.0
+        os.utime(stale_shot, (old_t, old_t))
+        os.utime(stale_exact, (old_t, old_t))
+
+        target = tk.find_runnable_target(proj, ["main.gd"])
+        proof_path = os.path.join(run_dir, "launch_proof.json")
+        with open(proof_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/godot_launch.png", "errors": []},
+                f,
+            )
+
+        # Without fresh matching run_dir rendered_artifacts (or only outside/backstage/stale/unrelated), check fails strictly
+        for bad_arts in ([], [outside_shot], [backstage_shot], [stale_shot], [stale_exact], [unrelated_fresh]):
+            res_fail = tk.check_launch_proof(proof_path, target, rendered_artifacts=bad_arts)
+            self.assertFalse(res_fail["ok"], (bad_arts, res_fail))
+            self.assertIn("screenshot does not exist", res_fail["reason"])
+
+        # Unrelated fresh artifact also never satisfies a fabricated missing screenshot name
+        with open(proof_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/never_created.png", "errors": []},
+                f,
+            )
+        res_unrelated = tk.check_launch_proof(proof_path, target, rendered_artifacts=[unrelated_fresh])
+        self.assertFalse(res_unrelated["ok"], res_unrelated)
+        self.assertIn("screenshot does not exist", res_unrelated["reason"])
+
+        # Restore qa/godot_launch.png proof and verify fresh surviving exact-basename match succeeds and mirrors
+        with open(proof_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/godot_launch.png", "errors": []},
+                f,
+            )
+        res_ok = tk.check_launch_proof(proof_path, target, rendered_artifacts=[surviving_exact])
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertTrue(os.path.isfile(os.path.join(run_dir, "launch_proof_screenshot.png")))
+
+        # Fresh launch-named surviving artifact in a clean run_dir also recovers when exact file was cleaned up
+        run_dir_stem = os.path.join(self.root, "runs", "20261230_run3b")
+        surviving_launch = self._write("runs/20261230_run3b/launch_capture.png", "\x89PNG\r\n\x1a\nLAUNCH_CAP")
+        proof_stem = os.path.join(run_dir_stem, "launch_proof.json")
+        with open(proof_stem, "w", encoding="utf-8") as f:
+            json.dump(
+                {"kind": "godot", "command": "godot --headless --quit", "exit_code": 0, "opened": True, "screenshot": "qa/tmp_frame.png", "errors": []},
+                f,
+            )
+        res_launch = tk.check_launch_proof(proof_stem, target, rendered_artifacts=[unrelated_fresh, surviving_launch])
+        self.assertTrue(res_launch["ok"], res_launch)
+        self.assertTrue(os.path.isfile(os.path.join(run_dir_stem, "launch_proof_screenshot.png")))
+
+        # Multi-app archival keeps distinct archived copies and strictly rejects an uncaptured second app
+        self._write("multi/site/index.html", "<h1>Hi</h1>")
+        self._write("multi/game/project.godot", "[application]\n")
+        self._write("multi/game/main.gd", "extends Node\n")
+        site_shot = self._write("multi/site/tmp_site.png", "\x89PNG\r\n\x1a\nSITE")
+        game_shot = self._write("multi/game/tmp_game.png", "\x89PNG\r\n\x1a\nGAME")
+        multi_run = os.path.join(self.root, "runs", "20261230_multi")
+        os.makedirs(multi_run, exist_ok=True)
+        multi_proof = os.path.join(multi_run, "launch_proof.json")
+        targets = tk.find_runnable_targets(os.path.join(self.root, "multi"), ["site/index.html", "game/main.gd"])
+        with open(multi_proof, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "proofs": [
+                        {"root": "site", "command": "open site", "exit_code": 0, "opened": True, "screenshot": "tmp_site.png", "errors": []},
+                        {"root": "game", "command": "godot", "exit_code": 0, "opened": True, "screenshot": "tmp_game.png", "errors": []},
+                    ]
+                },
+                f,
+            )
+        r_multi_1 = tk.check_launch_proofs(multi_proof, targets)
+        self.assertTrue(r_multi_1["ok"], r_multi_1)
+        os.remove(site_shot)
+        os.remove(game_shot)
+        r_multi_2 = tk.check_launch_proofs(multi_proof, targets)
+        self.assertTrue(r_multi_2["ok"], r_multi_2)
+        archived_set = {os.path.realpath(a["screenshot"]) for a in r_multi_2["apps"]}
+        self.assertEqual(len(archived_set), 2)
+
 
 class TestStudioDetection(unittest.TestCase):
     def test_everyday_requests_reach_the_right_studio(self):

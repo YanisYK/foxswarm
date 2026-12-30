@@ -796,7 +796,7 @@ async def await_with_stall_watchdog(
     hard_lim = bounds["hard_timeout_s"]
     poll_s = bounds["poll_interval_s"]
     grace_used = False
-    heavy_media = bool({str(s).lower() for s in (active_studios or [])} & {"video_motion", "3d_webgl"})
+    heavy_media = arena_core.is_heavy_media_studios(active_studios)
     if hard_override_explicit is None:
         hard_was_overridden = (hard_timeout_s is not None) or (agent_hard_timeout_override is not None)
     else:
@@ -1247,9 +1247,7 @@ async def safe_run_agent(
             if recover_on_stall and stall_recovery_attempt < 1:
                 stall_recovery_attempt += 1
                 active_tag_key = f"{agent_key}_rec{stall_recovery_attempt}"
-                is_heavy_media = bool(
-                    {str(s).lower() for s in (active_studios or [])} & {"video_motion", "3d_webgl"}
-                )
+                is_heavy_media = arena_core.is_heavy_media_studios(active_studios)
                 if not (is_heavy_media and agent_stall_timeout_override is None):
                     cur_stall_lim = round(max(0.05, cur_stall_lim * 0.75), 3)
                     cur_init_lim = cur_stall_lim
@@ -2275,18 +2273,39 @@ launch_check = {"required": False, "ok": True, "reason": "", "limits": "", "kind
 best_launch_check = state.get("best_launch_check")  # belongs to the kept champion, not to the last candidate
 
 
-def _check_launch(candidate):
-    """Launch proof verdict for the files the candidate really changed."""
+def _launch_targets_for(candidate):
+    """Filtered runnable targets owned by the candidate's changed files."""
     if not require_launch_proof:
-        return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
+        return []
     touched = (candidate.get("files_touched") if isinstance(candidate, dict) else None) or []
     raw_targets = _toolkit_mod.find_runnable_targets(cwd, touched)
-    targets = arena_core.filter_runnable_targets_for_launch_proof(
+    return arena_core.filter_runnable_targets_for_launch_proof(
         raw_targets,
         active_studios=active_studios,
         explicit_require_launch_proof=_explicit_require_launch_proof,
     )
-    return _toolkit_mod.check_launch_proofs(launch_proof_path, targets)
+
+
+def _archive_launch_proof(candidate):
+    """Mirror any valid project-side launch proof screenshot into run_dir before cleanup or rollback."""
+    if not require_launch_proof or not os.path.isfile(launch_proof_path):
+        return []
+    if not hasattr(_toolkit_mod, "archive_launch_proof_screenshots"):
+        return []
+    targets = _launch_targets_for(candidate)
+    if not targets:
+        return []
+    rendered = (candidate.get("rendered_artifacts") if isinstance(candidate, dict) else None) or []
+    return _toolkit_mod.archive_launch_proof_screenshots(launch_proof_path, targets, rendered_artifacts=rendered)
+
+
+def _check_launch(candidate):
+    """Launch proof verdict for the files the candidate really changed."""
+    if not require_launch_proof:
+        return {"required": False, "ok": True, "reason": "", "limits": "", "kind": ""}
+    targets = _launch_targets_for(candidate)
+    rendered = (candidate.get("rendered_artifacts") if isinstance(candidate, dict) else None) or []
+    return _toolkit_mod.check_launch_proofs(launch_proof_path, targets, rendered_artifacts=rendered)
 _run_ledger = (
     _harness_guards_mod.RunLedger()
     if (
@@ -4769,6 +4788,7 @@ Constraints & Isolation
             probe_cache=preflight_probe_cache,
         )
         if round_idx == 1 and not pre_jury_fix_used and apply_to_workspace:
+            _archive_launch_proof(current_candidate)
             mech_gate = arena_core.classify_mechanical_preflight_blockers(preflight)
             if isinstance(mech_gate, dict) and mech_gate.get("has_mechanical_blockers"):
                 pre_jury_fix_used = True

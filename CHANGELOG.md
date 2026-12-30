@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Native Mobile Studio (Issue #21)**: Added a dedicated React Native, Expo, SwiftUI, Kotlin, Jetpack Compose and Capacitor profile with native workspace signals, safe-area and accessible touch-target checks, offline/error-state verification, and platform build evidence. Native-only UI requests avoid unrelated browser checks, and project inference distinguishes actual Android/iOS metadata from generic Gradle or macOS workspaces while keeping backend-only tasks nonvisual.
 
+### Fixed
+
+- **3D Game Heavy-Media Timeouts & Active-Progress Extension (`foxswarm_core.py`, `foxswarm_workflow.py`)**: Included `games` alongside `video_motion` and `3d_webgl` in `HEAVY_MEDIA_STUDIOS` so Godot and 3D game builders, integrators, and improvers receive extended stall/hard ceilings, keep `1.0x` timeout on unoverridden recovery, receive the unbuffered progress-logging hint, and automatically extend `hard_timeout` in `+900s` steps up to `4500s` while actively making progress (`idle < 120s`, no explicit `hard_override`), leaving non-heavy studios and test overrides untouched.
+- **Launch Proof Screenshot Preservation (`foxswarm_toolkit.py`, `foxswarm_workflow.py`)**: Updated launch-proof guidance to save screenshots directly inside `runs/<run_id>/` (outside the Git project tree), safely resolved relative screenshot paths against `run_dir` as well as `target["root"]` (blocking `..` traversal), and mirrored verified project-side or surviving `rendered_artifacts` screenshots into `run_dir` (`launch_proof_screenshot.<ext>`) so workspace Git cleanup or Round 2 rollback never triggers a false `launch_proof_cap_80` while strictly rejecting missing or fabricated screenshots.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added

@@ -5845,13 +5845,21 @@ def filter_runnable_targets_for_launch_proof(targets, active_studios=None, expli
     return [t for t in (targets or []) if not is_remotion_video_target(t)]
 
 
-def format_heavy_media_render_hint(active_studios):
-    """Return a concise unbuffered-output hint for heavy-media render prompts, or ''."""
+HEAVY_MEDIA_STUDIOS = frozenset({"video_motion", "3d_webgl", "games"})
+
+
+def is_heavy_media_studios(active_studios):
+    """Return True when active_studios includes a heavy-media, 3D, or game render studio."""
     studios = {str(s).strip().lower() for s in (active_studios or []) if str(s).strip()}
-    if not (studios & {"video_motion", "3d_webgl"}):
+    return bool(studios & HEAVY_MEDIA_STUDIOS)
+
+
+def format_heavy_media_render_hint(active_studios):
+    """Return a concise unbuffered-output hint for heavy-media/3D/game render prompts, or ''."""
+    if not is_heavy_media_studios(active_studios):
         return ""
     return (
-        "Heavy-media progress logging: For long Blender/FFmpeg/Remotion/Python render scripts, "
+        "Heavy-media progress logging: For long Blender/Godot/FFmpeg/Remotion/Python render or build scripts, "
         "run Python unbuffered (`python -u` or `PYTHONUNBUFFERED=1`) and print per-frame or per-pass "
         "milestones with `flush=True` so live progress continuously reaches `tasks/*.log`."
     )
@@ -9322,8 +9330,7 @@ def resolve_agent_timeouts(
 ):
     """Return stage- and studio-calibrated anti-hang stall and hard timeout ceilings in seconds."""
     p = str(phase_name or "").lower()
-    studios = {str(s).lower() for s in (active_studios or [])}
-    heavy_media = bool(studios & {"video_motion", "3d_webgl"})
+    heavy_media = is_heavy_media_studios(active_studios)
     focused = bool(is_focused) or ("focused" in p)
 
     if "judge" in p:
