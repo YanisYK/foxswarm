@@ -27,6 +27,21 @@ npm install
 python -m pip install pyyaml pillow
 ```
 
+### Previewing the Monitor
+
+Preview the monitor in a browser, without the Antigravity App. No local run is needed with `--demo`:
+
+```bash
+node sidecars/foxswarm/main.mjs --standalone --demo
+```
+
+| Flag | Effect |
+| :--- | :--- |
+| `--port <number>` | Port to listen on (default `4389`, `0` picks a free port). An invalid port falls back to `4389`. |
+| `--host <address>` | IP address to bind, or `localhost` (default `127.0.0.1`). Any other address lets other devices read your runs and chats, so a warning is printed. |
+| `--demo` | Also print the URL of the built-in demo run (`/?run=demo_live_studio`), to inspect every monitor tab. |
+| `-h`, `--help` | Show the usage and exit. |
+
 ## Development Workflow
 
 1. Create a focused branch off `main`.

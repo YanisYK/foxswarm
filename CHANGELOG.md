@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Standalone Monitor Flags (`sidecars/foxswarm/main.mjs`, Issue #23)**: `--help` prints the usage and exits, `--demo` also prints the URL of the built-in demo run, and `--host <address>` binds another address than `127.0.0.1`, with a warning outside loopback. Host and Origin checks follow the bound address and still refuse any other name. `--standalone --port` works as before.
 - **Native Mobile Studio (Issue #21)**: Added a dedicated React Native, Expo, SwiftUI, Kotlin, Jetpack Compose and Capacitor profile with native workspace signals, safe-area and accessible touch-target checks, offline/error-state verification, and platform build evidence. Native-only UI requests avoid unrelated browser checks, and project inference distinguishes actual Android/iOS metadata from generic Gradle or macOS workspaces while keeping backend-only tasks nonvisual.
 
 ### Fixed

@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { get as httpGet } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -2225,6 +2225,109 @@ describe('FoxSwarm v21 - bundle budget, new-launch epoch, MCP stdio & Sidecar HT
 
       const rootHtml = await (await fetch(`${base}/`)).text();
       assert.ok(rootHtml.includes('__ARENA_VIDEO_MASCOTS__') && rootHtml.includes('"directeur"'));
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  const startStandalone = async (args, nodeArgs = []) => {
+    const child = spawn(process.execPath, [...nodeArgs, sidecarMainPath, '--standalone', ...args], {
+      cwd: pluginRoot,
+      env: childEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const out = { stdout: '', stderr: '' };
+    child.stdout.on('data', (c) => { out.stdout += c.toString('utf8'); });
+    child.stderr.on('data', (c) => { out.stderr += c.toString('utf8'); });
+    for (let i = 0; i < 100 && !out.stdout.includes('standalone listening on') && child.exitCode === null; i += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    // Lines printed right after the listening one.
+    await new Promise((r) => setTimeout(r, 100));
+    return { child, out };
+  };
+  const statusFor = (port, headers) =>
+    new Promise((resolve, reject) => {
+      httpGet({ host: '127.0.0.1', port, path: '/api/health', headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject);
+    });
+
+  it('(d2) prints the standalone usage for --help and -h, and exits 0', async () => {
+    for (const args of [['--standalone', '--help'], ['-h']]) {
+      const child = spawn(process.execPath, [sidecarMainPath, ...args], { cwd: pluginRoot, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let stdout = '';
+      child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+      const [code] = await once(child, 'close');
+      assert.equal(code, 0);
+      for (const flag of ['--standalone', '--port', '--host', '--demo', '--help']) assert.ok(stdout.includes(flag), `usage lists ${flag}`);
+      assert.equal(stdout.includes('listening'), false);
+    }
+  });
+
+  it('(d3) --demo prints the demo run URL, and the default host stays 127.0.0.1', async () => {
+    const port = await findFreePort();
+    const { child, out } = await startStandalone(['--demo', '--port', String(port)]);
+    try {
+      assert.ok(out.stdout.includes(`http://127.0.0.1:${port}/?run=demo_live_studio`), out.stdout + out.stderr);
+      assert.equal(out.stderr.includes('[foxswarm] warning'), false);
+      assert.equal((await fetch(`http://127.0.0.1:${port}/api/run?runId=demo_live_studio`)).status, 200);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(d4) an invalid --host falls back to 127.0.0.1 and says so', async () => {
+    const port = await findFreePort();
+    const { child, out } = await startStandalone(['--host', 'example.com', '--port', String(port)]);
+    try {
+      assert.ok(out.stdout.includes(`listening on http://127.0.0.1:${port}`), out.stdout + out.stderr);
+      assert.match(out.stderr, /--host needs an IP address or localhost, got "example\.com"/);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(d5) --host 0.0.0.0 warns, answers on the machine addresses and refuses other names and origins', async () => {
+    const port = await findFreePort();
+    const { child, out } = await startStandalone(['--host', '0.0.0.0', '--port', String(port)]);
+    try {
+      assert.match(out.stderr, /outside loopback/);
+      assert.equal(await statusFor(port, { Host: `127.0.0.1:${port}` }), 200);
+      const lan = Object.values(networkInterfaces()).flat().find((a) => a && !a.internal && a.family === 'IPv4');
+      if (lan) {
+        const own = `${lan.address}:${port}`;
+        assert.equal(await statusFor(port, { Host: own, Origin: `http://${own}` }), 200);
+        assert.equal(await statusFor(port, { Host: own, Origin: 'http://evil.example' }), 403);
+      }
+      assert.equal(await statusFor(port, { Host: `evil.example:${port}` }), 400);
+      assert.equal(await statusFor(port, { Host: `203.0.113.7:${port}` }), 400);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(d6) --host ::0 is the same wildcard as ::, and an address the machine gets later is accepted', async () => {
+    // The first read of the interfaces finds nothing, later ones a new address.
+    const preload = `import os from 'node:os';
+      import { syncBuiltinESMExports } from 'node:module';
+      let reads = 0;
+      os.networkInterfaces = () => (reads++ ? { en9: [{ address: '203.0.113.9' }] } : {});
+      syncBuiltinESMExports();`;
+    const port = await findFreePort();
+    const { child, out } = await startStandalone(
+      ['--host', '::0', '--port', String(port)],
+      ['--import', `data:text/javascript,${encodeURIComponent(preload)}`],
+    );
+    try {
+      if (/EAFNOSUPPORT|EADDRNOTAVAIL/.test(out.stderr)) return; // no IPv6 on this machine
+      assert.ok(out.stdout.includes(`listening on http://127.0.0.1:${port}`), out.stdout + out.stderr);
+      const added = { Host: `203.0.113.9:${port}` };
+      assert.equal(await statusFor(port, added), 400);
+      assert.equal(await statusFor(port, added), 200);
+      assert.equal(await statusFor(port, { Host: `evil.example:${port}` }), 400);
     } finally {
       await stopChild(child);
     }

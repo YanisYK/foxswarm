@@ -213,7 +213,7 @@ All local probe subprocesses execute through `run_subprocess_bounded()` with `CR
 
 `sidecars/foxswarm/main.mjs` runs in two modes from the same route handlers:
 - **Native Antigravity Sidecar mode (default)**: Imports `SidecarApp` and `Response` from `sidecar_sdk`, configured by `sidecars/foxswarm/sidecar.json` (`restart_policy: "always"`, `has_web_ui: true`, `agent_permissions.allows_user_interactions: false`, and `views[0].entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE"`).
-- **Standalone HTTP mode**: `node sidecars/foxswarm/main.mjs --standalone --port 4389` binds a standard Node.js `http.createServer` instance on `127.0.0.1` for isolated local QA and visual captures.
+- **Standalone HTTP mode**: `node sidecars/foxswarm/main.mjs --standalone --port 4389` binds a standard Node.js `http.createServer` instance on `127.0.0.1` for isolated local QA and visual captures. `--demo` also prints the URL of the built-in demo run, `--host <address>` binds another address (with a warning outside loopback), and `--help` lists the flags.
 
 ### Zero-I/O Static RAM Preloading
 

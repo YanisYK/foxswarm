@@ -9,7 +9,8 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { isIP } from 'node:net';
+import { homedir, networkInterfaces } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -503,13 +504,68 @@ function handleApiRoute(pathname, params, defaultConvId = '', reqHeaders = null,
   return null;
 }
 
-function isAllowedLocalHostHeader(hostHeader, expectedPort) {
+const DEFAULT_STANDALONE_HOST = '127.0.0.1';
+const DEFAULT_STANDALONE_PORT = 4389;
+const DEMO_RUN_PATH = '/?run=demo_live_studio';
+
+const STANDALONE_USAGE = `Usage: node sidecars/foxswarm/main.mjs --standalone [options]
+
+Preview the FoxSwarm monitor in a browser, without the Antigravity App.
+
+Options:
+  --port <number>   Port to listen on (default: ${DEFAULT_STANDALONE_PORT}, 0 picks a free port)
+  --host <address>  IP address to bind, or localhost (default: ${DEFAULT_STANDALONE_HOST}).
+                    Any other address lets other devices read your runs and chats.
+  --demo            Also print the URL of the built-in demo run
+  -h, --help        Show this help and exit`;
+
+/** Host as browsers write it in a URL or a Host header: IPv6 shortened and in brackets. */
+function formatUrlHost(host) {
+  return isIP(host) === 6 ? new URL(`http://[${host}]`).hostname : host;
+}
+
+function isLoopbackHost(host) {
+  return host === 'localhost' || formatUrlHost(host) === '[::1]' || (isIP(host) === 4 && host.startsWith('127.'));
+}
+
+function isWildcardHost(host) {
+  return host === '0.0.0.0' || formatUrlHost(host) === '[::]';
+}
+
+/** Extra Host header values accepted when bound beyond the default. Names stay refused, which blocks DNS rebinding. */
+function allowedHostsFor(host) {
+  if (!isWildcardHost(host)) return new Set([formatUrlHost(host)]);
+  const addresses = Object.values(networkInterfaces()).flat().filter(Boolean).map((a) => a.address);
+  return new Set(addresses.filter((a) => !a.includes('%')).map(formatUrlHost));
+}
+
+function parseStandaloneArgs(argv) {
+  const valueOf = (flag) => {
+    const idx = argv.indexOf(flag);
+    const value = idx === -1 ? undefined : argv[idx + 1];
+    return value === undefined || value.startsWith('-') ? undefined : value.trim();
+  };
+  const rawPort = valueOf('--port');
+  const port = rawPort ? Number(rawPort) : DEFAULT_STANDALONE_PORT;
+  const rawHost = (valueOf('--host') ?? (argv.includes('--host') ? '' : DEFAULT_STANDALONE_HOST)).replace(/^\[(.*)\]$/, '$1').toLowerCase();
+  const hostOk = rawHost === 'localhost' || (isIP(rawHost) !== 0 && !rawHost.includes('%'));
+  return {
+    help: argv.includes('--help') || argv.includes('-h'),
+    demo: argv.includes('--demo'),
+    port: Number.isInteger(port) && port >= 0 && port <= 65535 ? port : DEFAULT_STANDALONE_PORT,
+    host: hostOk ? rawHost : DEFAULT_STANDALONE_HOST,
+    invalidHost: hostOk ? null : rawHost,
+  };
+}
+
+function isAllowedLocalHostHeader(hostHeader, expectedPort, extraHosts = null) {
   if (hostHeader === undefined) return true;
   if (typeof hostHeader !== 'string') return false;
   const trimmed = hostHeader.trim().toLowerCase();
   if (!trimmed || /[\s/\\@]/.test(trimmed)) return false;
-  const m = trimmed.match(/^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/);
+  const m = trimmed.match(/^(\[[0-9a-f:.]+\]|[^:[\]]+)(?::(\d{1,5}))?$/);
   if (!m) return false;
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(m[1]) && !extraHosts?.has(m[1])) return false;
   if (m[2] !== undefined) {
     const p = Number(m[2]);
     if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
@@ -518,7 +574,7 @@ function isAllowedLocalHostHeader(hostHeader, expectedPort) {
   return true;
 }
 
-function isAllowedLocalOriginHeader(originHeader, expectedPort) {
+function isAllowedLocalOriginHeader(originHeader, expectedPort, extraHosts = null) {
   if (originHeader === undefined) return true;
   if (typeof originHeader !== 'string') return false;
   const trimmed = originHeader.trim();
@@ -530,7 +586,7 @@ function isAllowedLocalOriginHeader(originHeader, expectedPort) {
       const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
       if (effectivePort !== expectedPort) return false;
     }
-    return isAllowedLocalHostHeader(parsed.host, expectedPort);
+    return isAllowedLocalHostHeader(parsed.host, expectedPort, extraHosts);
   } catch {
     return false;
   }
@@ -1004,7 +1060,7 @@ function handleSseStream(req, res, params, method, activeStreams, watcherHub) {
   ping.unref?.();
 }
 
-async function runStandalone(port) {
+async function runStandalone({ port, host, demo }) {
   await ensureSqliteReady();
   const staticMap = buildStaticAssets(false);
   // Warm run index cache immediately on startup
@@ -1013,9 +1069,12 @@ async function runStandalone(port) {
   const sseWatcherHub = createSseWatcherHub();
   let activeJuryNoteUploads = 0;
 
-  let boundPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 4389;
+  let boundPort = port;
+  const urlHost = isWildcardHost(host) ? DEFAULT_STANDALONE_HOST : formatUrlHost(host);
   const server = createServer((req, res) => {
-    if (!isAllowedLocalHostHeader(req.headers?.host, boundPort)) {
+    // Read per request: a wildcard bind also covers addresses the machine gets later.
+    const allowedHosts = allowedHostsFor(host);
+    if (!isAllowedLocalHostHeader(req.headers?.host, boundPort, allowedHosts)) {
       res.writeHead(400, {
         'Content-Type': 'application/json; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
@@ -1039,7 +1098,7 @@ async function runStandalone(port) {
 
     const rawUrl = typeof req.url === 'string' && req.url.length > 0 ? req.url : '/';
     const rawPathPart = rawUrl.split('?')[0];
-    const baseOrigin = `http://127.0.0.1:${boundPort || 4389}`;
+    const baseOrigin = new URL(`http://${urlHost}:${boundPort || DEFAULT_STANDALONE_PORT}`).origin;
     let url;
     try {
       if (
@@ -1144,11 +1203,11 @@ async function runStandalone(port) {
       const isMutation = method === 'POST' || method === 'DELETE';
       const fetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
       const badFetchSite = fetchSite === 'cross-site' || (isMutation && fetchSite === 'same-site');
-      const badOrigin = !isAllowedLocalOriginHeader(req.headers?.origin, boundPort);
+      const badOrigin = !isAllowedLocalOriginHeader(req.headers?.origin, boundPort, allowedHosts);
       const badReferer =
         isMutation &&
         req.headers?.referer !== undefined &&
-        !isAllowedLocalOriginHeader(req.headers.referer, boundPort);
+        !isAllowedLocalOriginHeader(req.headers.referer, boundPort, allowedHosts);
       if (badFetchSite || badOrigin || badReferer) {
         res.writeHead(403, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -1391,13 +1450,20 @@ async function runStandalone(port) {
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 
-  await new Promise((resolve) => {
-    server.listen(boundPort, '127.0.0.1', () => {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(boundPort, host, () => {
+      server.off('error', reject);
       const addr = server.address();
       if (addr && typeof addr === 'object' && addr.port) {
         boundPort = addr.port;
       }
-      console.log(`[foxswarm] standalone listening on http://127.0.0.1:${boundPort}`);
+      const base = `http://${urlHost}:${boundPort}`;
+      console.log(`[foxswarm] standalone listening on ${base}`);
+      if (demo) console.log(`[foxswarm] demo run: ${base}${DEMO_RUN_PATH}`);
+      if (!isLoopbackHost(host)) {
+        console.warn(`[foxswarm] warning: bound to ${host}, outside loopback. Any device that can reach this address can read your runs and chats, without a password.`);
+      }
       resolve();
     });
   });
@@ -1551,12 +1617,16 @@ async function runAntigravitySidecar() {
   await app.run();
 }
 
+const cliArgs = parseStandaloneArgs(process.argv.slice(2));
 const isStandalone = process.argv.includes('--standalone');
-if (isStandalone) {
-  const portIdx = process.argv.indexOf('--port');
-  const parsedPort = portIdx !== -1 && process.argv[portIdx + 1] ? Number(process.argv[portIdx + 1]) : 4389;
-  const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 4389;
-  runStandalone(port).catch((err) => {
+if (cliArgs.help) {
+  console.log(STANDALONE_USAGE);
+} else if (isStandalone) {
+  const { port, host, demo, invalidHost } = cliArgs;
+  if (invalidHost !== null) {
+    console.warn(`[foxswarm] warning: --host needs an IP address or localhost, got "${invalidHost}": using ${host}.`);
+  }
+  runStandalone({ port, host, demo }).catch((err) => {
     console.error('[foxswarm] fatal standalone error:', err);
     process.exit(1);
   });
